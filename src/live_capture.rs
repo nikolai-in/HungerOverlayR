@@ -83,6 +83,7 @@ impl LiveCapture {
                     game_in_front: true,
                     front_candidate: None,
                     last_frame_at: None,
+                    last_relayout: None,
                     last_start_attempt: Instant::now() - Duration::from_secs(3),
                     tx: handler_tx,
                     status: thread_status,
@@ -202,6 +203,7 @@ struct Supervisor {
     game_in_front: bool,
     front_candidate: Option<(bool, Instant)>,
     last_frame_at: Option<Instant>,
+    last_relayout: Option<Instant>,
     last_start_attempt: Instant,
     tx: mpsc::SyncSender<LiveMessage>,
     status: Arc<Mutex<LiveCaptureStatus>>,
@@ -458,7 +460,17 @@ impl Supervisor {
         }
 
         let vision_frame = VisionFrame::new(&frame.data, frame.width, frame.height);
-        let result = recogniser.recognise(&vision_frame, index, false, false, None);
+        // Re-search the grid about once a second, like the Electron scanner:
+        // a relayout scan matches changed cells eagerly, while cheap re-reads
+        // in between reuse the cache. Without it the layout (and pending
+        // two-scan debounce) never refreshes on live, animated frames.
+        let relayout = self
+            .last_relayout
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        if relayout {
+            self.last_relayout = Some(Instant::now());
+        }
+        let result = recogniser.recognise(&vision_frame, index, false, relayout, None);
         if !result.open {
             self.controller
                 .lock()
