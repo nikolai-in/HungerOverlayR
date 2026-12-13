@@ -73,15 +73,17 @@ fn main() {
     let (marker_window, marker_surface, marker_context) =
         hunger_overlay_native::in_game_window::create_marker_surface(&event_loop, marker_bounds);
     let marker_window_id = marker_window.id();
-    let (mut marker_platform, mut marker_imgui) =
-        initialize_marker_imgui(&marker_window, initial_font_scale);
+    // Dear ImGui allows only one global context, so markers are drawn as a
+    // second frame of the main context and rendered into the marker GL
+    // context with its own renderer (its own copy of the font atlas).
     let marker_gl = unsafe {
         glow::Context::from_loader_function_cstr(|name| {
             marker_context.display().get_proc_address(name).cast()
         })
     };
-    let mut marker_renderer = AutoRenderer::new(marker_gl, &mut marker_imgui)
-        .expect("failed to initialize marker renderer");
+    let mut marker_renderer =
+        AutoRenderer::new(marker_gl, &mut imgui).expect("failed to initialize marker renderer");
+    let mut marker_size = (marker_bounds.2, marker_bounds.3);
     if let Err(error) = platform::set_click_through(&marker_window, true) {
         eprintln!("Couldn't enable marker click-through: {error}");
     }
@@ -228,56 +230,16 @@ fn main() {
                     window_id,
                     event: marker_event,
                 } if window_id == marker_window_id => match marker_event {
-                    WindowEvent::RedrawRequested => {
-                        if let Err(error) = marker_context.make_current(&marker_surface) {
-                            eprintln!("Couldn't make marker context current: {error}");
-                            return;
-                        }
-                        let [width, height] = marker_imgui.io().display_size;
-                        unsafe {
-                            marker_renderer.gl_context().viewport(
-                                0,
-                                0,
-                                width.max(1.0) as i32,
-                                height.max(1.0) as i32,
-                            );
-                            marker_renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
-                            marker_renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
-                        }
-                        if let Err(error) =
-                            marker_platform.prepare_frame(marker_imgui.io_mut(), &marker_window)
-                        {
-                            eprintln!("Couldn't prepare marker frame: {error}");
-                            return;
-                        }
-                        let ui = marker_imgui.frame();
-                        if let Some(frame) = app.live_visible_frame() {
-                            draw_markers(ui, &frame);
-                        }
-                        marker_platform.prepare_render(ui, &marker_window);
-                        let draw_data = marker_imgui.render();
-                        if let Err(error) = marker_renderer.render(draw_data) {
-                            eprintln!("Marker render error: {error}");
-                            return;
-                        }
-                        if let Err(error) = marker_surface.swap_buffers(&marker_context) {
-                            eprintln!("Marker buffer swap failed: {error}");
-                        }
-                    }
+                    // Marker frames are rendered from the main window's
+                    // redraw (single ImGui context); nothing to do here.
+                    WindowEvent::RedrawRequested => {}
                     WindowEvent::Resized(size) => {
+                        marker_size = (size.width, size.height);
                         if let (Some(width), Some(height)) =
                             (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
                         {
                             marker_surface.resize(&marker_context, width, height);
                         }
-                        marker_platform.handle_event(
-                            marker_imgui.io_mut(),
-                            &marker_window,
-                            &Event::<PlatformEvent>::WindowEvent {
-                                window_id,
-                                event: WindowEvent::Resized(size),
-                            },
-                        );
                     }
                     WindowEvent::CloseRequested => {
                         marker_visible = false;
@@ -326,13 +288,10 @@ fn main() {
                             last_bounds_save = Instant::now();
                         }
                     }
-                    let desired_marker_visible = app.live_visible_frame().is_some();
+                    let desired_marker_visible = visible && app.live_visible_frame().is_some();
                     if desired_marker_visible != marker_visible {
                         marker_window.set_visible(desired_marker_visible);
                         marker_visible = desired_marker_visible;
-                    }
-                    if marker_visible {
-                        marker_window.request_redraw();
                     }
                     if platform.prepare_frame(imgui.io_mut(), &window).is_ok() && visible {
                         window.request_redraw();
@@ -384,6 +343,34 @@ fn main() {
                     if let Err(error) = surface.swap_buffers(&gl_context) {
                         eprintln!("OpenGL buffer swap failed: {error}");
                         target.exit();
+                    }
+                    if marker_visible {
+                        if let Some(frame) = app.live_visible_frame() {
+                            if marker_context.make_current(&marker_surface).is_ok() {
+                                let [mw, mh] = [marker_size.0 as f32, marker_size.1 as f32];
+                                imgui.io_mut().display_size = [mw, mh];
+                                unsafe {
+                                    marker_renderer.gl_context().viewport(
+                                        0,
+                                        0,
+                                        mw.max(1.0) as i32,
+                                        mh.max(1.0) as i32,
+                                    );
+                                    marker_renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
+                                    marker_renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
+                                }
+                                let marker_ui = imgui.frame();
+                                draw_markers(marker_ui, &frame);
+                                let marker_draw_data = imgui.render();
+                                if let Err(error) = marker_renderer.render(marker_draw_data) {
+                                    eprintln!("Marker render error: {error}");
+                                } else if let Err(error) =
+                                    marker_surface.swap_buffers(&marker_context)
+                                {
+                                    eprintln!("Marker buffer swap failed: {error}");
+                                }
+                            }
+                        }
                     }
                 }
                 Event::WindowEvent {
@@ -544,24 +531,6 @@ fn logical_bounds(
         width: (size.width as f64 / scale).round() as i32,
         height: (size.height as f64 / scale).round() as i32,
     }
-}
-
-fn initialize_marker_imgui(window: &Window, font_scale: f32) -> (WinitPlatform, Context) {
-    let mut imgui = Context::create();
-    imgui.set_ini_filename(None);
-    let mut platform = WinitPlatform::new(&mut imgui);
-    platform.attach_window(imgui.io_mut(), window, HiDpiMode::Rounded);
-    imgui
-        .fonts()
-        .add_font(&[FontSource::DefaultFontData { config: None }]);
-    {
-        let style = imgui.style_mut();
-        style.window_rounding = 0.0;
-        style.window_border_size = 0.0;
-        style.window_padding = [0.0, 0.0];
-    }
-    imgui.io_mut().font_global_scale = (1.0 / platform.hidpi_factor()) as f32 * font_scale;
-    (platform, imgui)
 }
 
 fn draw_markers(ui: &imgui::Ui, frame: &hunger_overlay_native::markers::MarkerFrame) {
