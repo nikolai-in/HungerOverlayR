@@ -28,10 +28,8 @@ use winit::{
 
 fn main() {
     let initial_app = App::load();
-    let initial_bounds = initial_app.saved_bounds();
-    let initial_opacity = initial_app.opacity();
     let initial_font_scale = initial_app.font_scale();
-    let (event_loop, window, surface, gl_context) = create_window(initial_bounds, initial_opacity);
+    let (event_loop, window, surface, gl_context) = create_window();
     let event_proxy = event_loop.create_proxy();
     let (mut platform, mut imgui) = initialize_imgui(&window);
     let gl = unsafe {
@@ -168,8 +166,8 @@ fn main() {
                 app.save_bounds(hunger_overlay_native::window_bounds::Rect {
                     x: pos.x,
                     y: pos.y,
-                    width: (size.width as i32).clamp(300, 1600),
-                    height: (size.height as i32).clamp(360, 1000),
+                    width: size.width as i32,
+                    height: size.height as i32,
                 });
             }
             Event::WindowEvent {
@@ -197,10 +195,7 @@ fn main() {
         .expect("winit event loop failed");
 }
 
-fn create_window(
-    saved_bounds: Option<hunger_overlay_native::window_bounds::Rect>,
-    _initial_opacity: f32,
-) -> (
+fn create_window() -> (
     EventLoop<PlatformEvent>,
     Window,
     Surface<WindowSurface>,
@@ -209,16 +204,9 @@ fn create_window(
     let event_loop = EventLoop::<PlatformEvent>::with_user_event()
         .build()
         .expect("failed to create event loop");
-    let (initial_width, initial_height) = saved_bounds
-        .map(|b| (b.width as f64, b.height as f64))
-        .unwrap_or((360.0, 520.0));
-    let initial_width = initial_width.clamp(360.0, 1600.0);
-    let initial_height = initial_height.clamp(520.0, 1000.0);
     let attributes = WindowAttributes::default()
         .with_title("HUNGER Overlay")
-        .with_inner_size(LogicalSize::new(initial_width, initial_height))
-        .with_min_inner_size(LogicalSize::new(300.0, 360.0))
-        .with_max_inner_size(LogicalSize::new(1600.0, 1000.0))
+        .with_inner_size(LogicalSize::new(360.0, 520.0))
         .with_transparent(true)
         .with_decorations(false)
         .with_resizable(true)
@@ -242,14 +230,16 @@ fn create_window(
         )
         .expect("failed to create native window");
     let window = window.expect("window creation returned no window");
-    if let Some(bounds) = saved_bounds {
-        window.set_outer_position(PhysicalPosition::new(bounds.x, bounds.y));
-    } else if let Some(monitor) = window.current_monitor() {
+    if let Some(monitor) = window.current_monitor() {
         let origin = monitor.position();
         let size = monitor.size();
+        let scale = monitor.scale_factor();
+        let logical_width = size.width as f64 / scale;
+        let x = origin.x as f64 + logical_width - 380.0;
+        let y = origin.y as f64 + 80.0;
         window.set_outer_position(PhysicalPosition::new(
-            origin.x + size.width as i32 - 380,
-            origin.y + 80,
+            (x * scale).round() as i32,
+            (y * scale).round() as i32,
         ));
     }
 
