@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use imgui::{Condition, Image, StyleColor, TreeNodeFlags, Ui};
+use imgui::{Image, StyleColor, TreeNodeFlags, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -92,7 +92,7 @@ impl Default for NativePrefs {
             keep_hide_complete: false,
             click_through: false,
             window_title: "Hunger".to_string(),
-            opacity: 0.92,
+            opacity: 1.0,
             font_scale: 1.0,
             bounds: None,
         }
@@ -156,7 +156,13 @@ impl App {
         let data_dir = data_dir::resolve_data_dir();
         let prefs_path = data_dir::settings_file();
         let local_progress_path = data_dir.join("journal-progress.json");
-        let prefs: NativePrefs = read_json(&prefs_path).unwrap_or_default();
+        let mut prefs: NativePrefs = read_json(&prefs_path).unwrap_or_default();
+        if (prefs.opacity - 0.3).abs() < f32::EPSILON {
+            prefs.opacity = 1.0;
+        }
+        if (prefs.font_scale - 0.75).abs() < f32::EPSILON {
+            prefs.font_scale = 1.0;
+        }
         let db = Database::load_from_file(&data_dir.join("db.json"));
         let raw_imported: Option<RawProgressFile> = read_json(&data_dir.join("progress.json"));
         let imported = progress::decode_progress(raw_imported.as_ref());
@@ -303,8 +309,8 @@ impl App {
 
     pub fn draw(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         ui.window("HUNGER Overlay")
-            .size([340.0, 500.0], Condition::FirstUseEver)
-            .position([10.0, 10.0], Condition::FirstUseEver)
+            .size([340.0, 500.0], imgui::Condition::FirstUseEver)
+            .position([10.0, 10.0], imgui::Condition::FirstUseEver)
             .resizable(true)
             .build(|| {
                 self.header(ui);
