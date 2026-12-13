@@ -27,6 +27,13 @@ use winit::{
     window::{Window, WindowAttributes, WindowLevel},
 };
 
+struct PointerGesture {
+    edges: hunger_overlay_native::window_bounds::ResizeEdges,
+    start_cursor: (i32, i32),
+    start_bounds: hunger_overlay_native::window_bounds::Rect,
+    drag_offset: Option<(i32, i32)>,
+}
+
 fn main() {
     let initial_app = App::load();
     let initial_font_scale = initial_app.font_scale();
@@ -63,6 +70,10 @@ fn main() {
     let mut visible = true;
     let mut last_frame = Instant::now();
     let mut cursor_pos: Option<(i32, i32)> = None;
+    let mut pointer_down = false;
+    let mut pointer_gesture: Option<PointerGesture> = None;
+    let mut pending_bounds: Option<hunger_overlay_native::window_bounds::Rect> = None;
+    let mut last_bounds_save = Instant::now() - Duration::from_secs(1);
     let mut last_game_window_check = Instant::now() - Duration::from_secs(3);
 
     #[allow(deprecated)]
@@ -75,37 +86,94 @@ fn main() {
             {
                 match window_event {
                     WindowEvent::CursorMoved { position, .. } => {
-                        cursor_pos = Some((position.x.round() as i32, position.y.round() as i32));
+                        let cursor = (position.x.round() as i32, position.y.round() as i32);
+                        cursor_pos = Some(cursor);
+                        if pointer_down && !app.click_through_enabled() {
+                            if let Some(gesture) = &pointer_gesture {
+                                if gesture.edges.any() {
+                                    let scale = window.scale_factor().max(0.01);
+                                    let min_width = (300.0 * scale).ceil() as i32;
+                                    let min_height = (360.0 * scale).ceil() as i32;
+                                    let bounds =
+                                        hunger_overlay_native::window_bounds::resized_bounds(
+                                            gesture.start_bounds,
+                                            gesture.start_cursor,
+                                            cursor,
+                                            gesture.edges,
+                                            min_width,
+                                            min_height,
+                                        );
+                                    window.set_outer_position(PhysicalPosition::new(
+                                        bounds.x, bounds.y,
+                                    ));
+                                    let _ = window.request_inner_size(PhysicalSize::new(
+                                        bounds.width.max(1) as u32,
+                                        bounds.height.max(1) as u32,
+                                    ));
+                                } else if let Some(offset) = gesture.drag_offset {
+                                    window.set_outer_position(PhysicalPosition::new(
+                                        cursor.0 - offset.0,
+                                        cursor.1 - offset.1,
+                                    ));
+                                }
+                            }
+                        }
                     }
                     WindowEvent::MouseInput {
                         state,
                         button: MouseButton::Left,
                         ..
-                    } if *state == ElementState::Pressed && !app.click_through_enabled() => {
-                        if let Some(cursor) = cursor_pos {
-                            if let Ok(outer) = window.outer_position() {
-                                let scale = window.scale_factor().max(0.01);
-                                let inner = window.inner_size();
-                                let local_x = cursor.0 - outer.x;
-                                let local_y = cursor.1 - outer.y;
-                                let threshold = (8.0 * scale).ceil() as i32;
-                                let edges = hunger_overlay_native::window_bounds::resize_edges(
-                                    local_x,
-                                    local_y,
-                                    inner.width,
-                                    inner.height,
-                                    threshold,
-                                );
-                                let result = if edges.any() {
-                                    platform::start_native_resize(&window, edges)
-                                } else if local_y <= (34.0 * scale).ceil() as i32 {
-                                    platform::start_native_drag(&window)
-                                } else {
-                                    Ok(())
-                                };
-                                if let Err(error) = result {
-                                    eprintln!("Couldn't start native window frame action: {error}");
+                    } => {
+                        pointer_down = *state == ElementState::Pressed;
+                        if pointer_down {
+                            if !app.click_through_enabled() {
+                                if let Some(cursor) = cursor_pos {
+                                    if let Ok(outer) = window.outer_position() {
+                                        let scale = window.scale_factor().max(0.01);
+                                        let inner = window.inner_size();
+                                        let local_x = cursor.0 - outer.x;
+                                        let local_y = cursor.1 - outer.y;
+                                        let threshold = (8.0 * scale).ceil() as i32;
+                                        let edges =
+                                            hunger_overlay_native::window_bounds::resize_edges(
+                                                local_x,
+                                                local_y,
+                                                inner.width,
+                                                inner.height,
+                                                threshold,
+                                            );
+                                        let start_bounds =
+                                            hunger_overlay_native::window_bounds::Rect {
+                                                x: outer.x,
+                                                y: outer.y,
+                                                width: inner.width as i32,
+                                                height: inner.height as i32,
+                                            };
+                                        let drag_offset = if edges.any() {
+                                            None
+                                        } else if local_y <= (34.0 * scale).ceil() as i32 {
+                                            Some((local_x, local_y))
+                                        } else {
+                                            None
+                                        };
+                                        pointer_gesture = if edges.any() || drag_offset.is_some() {
+                                            Some(PointerGesture {
+                                                edges,
+                                                start_cursor: cursor,
+                                                start_bounds,
+                                                drag_offset,
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                    }
                                 }
+                            }
+                        } else {
+                            pointer_gesture = None;
+                            if let Some(bounds) = pending_bounds.take() {
+                                app.save_bounds(bounds);
+                                last_bounds_save = Instant::now();
                             }
                         }
                     }
@@ -147,6 +215,13 @@ fn main() {
                     let font_scale = app.font_scale();
                     imgui.io_mut().font_global_scale =
                         (1.0 / platform.hidpi_factor()) as f32 * font_scale;
+                    if let Some(bounds) = pending_bounds {
+                        if last_bounds_save.elapsed() >= Duration::from_millis(250) {
+                            app.save_bounds(bounds);
+                            pending_bounds = None;
+                            last_bounds_save = Instant::now();
+                        }
+                    }
                     if platform.prepare_frame(imgui.io_mut(), &window).is_ok() && visible {
                         window.request_redraw();
                     }
@@ -203,7 +278,7 @@ fn main() {
                     event: WindowEvent::Moved(pos),
                     ..
                 } => {
-                    app.save_bounds(logical_bounds(&window, pos, window.inner_size()));
+                    pending_bounds = Some(logical_bounds(&window, pos, window.inner_size()));
                 }
                 Event::WindowEvent {
                     event: WindowEvent::Resized(size),
@@ -214,7 +289,7 @@ fn main() {
                     {
                         surface.resize(&gl_context, width, height);
                         if let Ok(pos) = window.outer_position() {
-                            app.save_bounds(logical_bounds(&window, pos, size));
+                            pending_bounds = Some(logical_bounds(&window, pos, size));
                         }
                     }
                     platform.handle_event(imgui.io_mut(), &window, &event);

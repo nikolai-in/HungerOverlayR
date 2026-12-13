@@ -60,6 +60,39 @@ pub fn resize_edges(
     }
 }
 
+/// Resize `start` by moving the selected edges to `cursor`.
+/// All coordinates use the same units; minimum dimensions are also in those units.
+pub fn resized_bounds(
+    start: Rect,
+    start_cursor: (i32, i32),
+    cursor: (i32, i32),
+    edges: ResizeEdges,
+    min_width: i32,
+    min_height: i32,
+) -> Rect {
+    let dx = cursor.0 - start_cursor.0;
+    let dy = cursor.1 - start_cursor.1;
+    let right = start.x + start.width;
+    let bottom = start.y + start.height;
+    let mut result = start;
+
+    if edges.left {
+        result.width = (start.width - dx).max(min_width);
+        result.x = right - result.width;
+    } else if edges.right {
+        result.width = (start.width + dx).max(min_width);
+    }
+
+    if edges.top {
+        result.height = (start.height - dy).max(min_height);
+        result.y = bottom - result.height;
+    } else if edges.bottom {
+        result.height = (start.height + dy).max(min_height);
+    }
+
+    result
+}
+
 pub fn pick_bounds(saved: Option<Rect>, work_areas: &[Rect], primary: Rect) -> Rect {
     let Some(saved) = saved else {
         return default_bounds(primary);
@@ -124,6 +157,79 @@ mod tests {
             }
         );
         assert!(!resize_edges(180, 260, 360, 520, 8).any());
+    }
+
+    #[test]
+    fn resized_bounds_moves_selected_edges_and_respects_minimum() {
+        let start = Rect {
+            x: 100,
+            y: 80,
+            width: 360,
+            height: 520,
+        };
+        assert_eq!(
+            resized_bounds(
+                start,
+                (460, 600),
+                (520, 680),
+                ResizeEdges {
+                    left: false,
+                    right: true,
+                    top: false,
+                    bottom: true
+                },
+                300,
+                360,
+            ),
+            Rect {
+                x: 100,
+                y: 80,
+                width: 420,
+                height: 600
+            }
+        );
+        assert_eq!(
+            resized_bounds(
+                start,
+                (100, 80),
+                (40, 20),
+                ResizeEdges {
+                    left: true,
+                    right: false,
+                    top: true,
+                    bottom: false
+                },
+                300,
+                360,
+            ),
+            Rect {
+                x: 40,
+                y: 20,
+                width: 420,
+                height: 580
+            }
+        );
+        assert_eq!(
+            resized_bounds(
+                start,
+                (460, 340),
+                (0, 340),
+                ResizeEdges {
+                    left: false,
+                    right: true,
+                    top: false,
+                    bottom: false
+                },
+                300,
+                360,
+            ),
+            Rect {
+                x: 100,
+                y: 80,
+                width: 300,
+                height: 520
+            }
+        );
     }
 
     #[test]
