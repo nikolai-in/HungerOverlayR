@@ -1,6 +1,12 @@
-use hunger_overlay_native::app::App;
+use hunger_overlay_native::{
+    app::App,
+    platform::{self, HotkeyEvent, PlatformEvent},
+};
 
-use std::{num::NonZeroU32, time::Instant};
+use std::{
+    num::NonZeroU32,
+    time::{Duration, Instant},
+};
 
 use glow::HasContext;
 use glutin::{
@@ -16,12 +22,13 @@ use raw_window_handle::HasWindowHandle;
 use winit::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::EventLoop,
+    event_loop::{ControlFlow, EventLoop},
     window::{Window, WindowAttributes, WindowLevel},
 };
 
 fn main() {
     let (event_loop, window, surface, gl_context) = create_window();
+    let event_proxy = event_loop.create_proxy();
     let (mut platform, mut imgui) = initialize_imgui(&window);
     let gl = unsafe {
         glow::Context::from_loader_function_cstr(|name| {
@@ -31,7 +38,24 @@ fn main() {
     let mut renderer =
         AutoRenderer::new(gl, &mut imgui).expect("failed to initialize ImGui renderer");
     let mut app = App::load();
+    let _hotkeys = match platform::Hotkeys::start(event_proxy) {
+        Ok(hotkeys) => {
+            eprintln!("Registered Ctrl+Shift+H and Ctrl+Shift+L.");
+            Some(hotkeys)
+        }
+        Err(error) => {
+            eprintln!("Global hotkeys unavailable: {error}");
+            None
+        }
+    };
+    if app.click_through_enabled() {
+        if let Err(error) = platform::set_click_through(&window, true) {
+            eprintln!("Couldn't enable click-through: {error}");
+        }
+    }
+    let mut visible = true;
     let mut last_frame = Instant::now();
+    let mut last_game_window_check = Instant::now() - Duration::from_secs(3);
 
     #[allow(deprecated)]
     event_loop
@@ -43,8 +67,31 @@ fn main() {
                     .update_delta_time(now.duration_since(last_frame));
                 last_frame = now;
             }
+            Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleOverlay)) => {
+                visible = !visible;
+                window.set_visible(visible);
+            }
+            Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleClickThrough)) => {
+                app.toggle_click_through();
+                let enabled = app.click_through_enabled();
+                let _ = app.take_click_through_changed();
+                if let Err(error) = platform::set_click_through(&window, enabled) {
+                    eprintln!("Couldn't change click-through: {error}");
+                }
+            }
             Event::AboutToWait => {
-                if platform.prepare_frame(imgui.io_mut(), &window).is_ok() {
+                let delay = if visible {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_secs(2)
+                };
+                target.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
+                if last_game_window_check.elapsed() >= Duration::from_secs(2) {
+                    let title = app.game_window_title().to_string();
+                    app.set_game_window_found(platform::find_window_title(&title));
+                    last_game_window_check = Instant::now();
+                }
+                if platform.prepare_frame(imgui.io_mut(), &window).is_ok() && visible {
                     window.request_redraw();
                 }
             }
@@ -67,6 +114,11 @@ fn main() {
                 let ui = imgui.frame();
                 app.draw(ui);
                 platform.prepare_render(ui, &window);
+                if let Some(enabled) = app.take_click_through_changed() {
+                    if let Err(error) = platform::set_click_through(&window, enabled) {
+                        eprintln!("Couldn't change click-through: {error}");
+                    }
+                }
                 let draw_data = imgui.render();
                 if let Err(error) = renderer.render(draw_data) {
                     eprintln!("ImGui render error: {error}");
@@ -99,12 +151,14 @@ fn main() {
 }
 
 fn create_window() -> (
-    EventLoop<()>,
+    EventLoop<PlatformEvent>,
     Window,
     Surface<WindowSurface>,
     PossiblyCurrentContext,
 ) {
-    let event_loop = EventLoop::new().expect("failed to create event loop");
+    let event_loop = EventLoop::<PlatformEvent>::with_user_event()
+        .build()
+        .expect("failed to create event loop");
     let attributes = WindowAttributes::default()
         .with_title("HUNGER Overlay — Rust")
         .with_inner_size(LogicalSize::new(1000.0, 720.0))

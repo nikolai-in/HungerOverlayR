@@ -66,6 +66,10 @@ struct NativePrefs {
     min_chance: f64,
     keep_tab: String,
     keep_hide_complete: bool,
+    #[serde(rename = "clickThrough")]
+    click_through: bool,
+    #[serde(rename = "windowTitle")]
+    window_title: String,
 }
 
 impl Default for NativePrefs {
@@ -79,6 +83,8 @@ impl Default for NativePrefs {
             min_chance: 0.1,
             keep_tab: "all".to_string(),
             keep_hide_complete: false,
+            click_through: false,
+            window_title: "HUNGER".to_string(),
         }
     }
 }
@@ -126,6 +132,8 @@ pub struct App {
     keep_hide_complete: bool,
     startup_error: Option<String>,
     dirty_message: Option<String>,
+    click_through_changed: Option<bool>,
+    game_window_found: bool,
 }
 
 impl App {
@@ -180,11 +188,36 @@ impl App {
             keep_hide_complete: false,
             startup_error,
             dirty_message: None,
+            click_through_changed: None,
+            game_window_found: false,
         };
         app.ensure_character();
         app.keep_tab = app.prefs.keep_tab();
         app.keep_hide_complete = app.prefs.keep_hide_complete;
         app
+    }
+
+    pub fn click_through_enabled(&self) -> bool {
+        self.prefs.click_through
+    }
+
+    pub fn take_click_through_changed(&mut self) -> Option<bool> {
+        self.click_through_changed.take()
+    }
+
+    pub fn toggle_click_through(&mut self) -> bool {
+        self.prefs.click_through = !self.prefs.click_through;
+        self.click_through_changed = Some(self.prefs.click_through);
+        self.save_prefs();
+        self.prefs.click_through
+    }
+
+    pub fn game_window_title(&self) -> &str {
+        &self.prefs.window_title
+    }
+
+    pub fn set_game_window_found(&mut self, found: bool) {
+        self.game_window_found = found;
     }
 
     pub fn draw(&mut self, ui: &Ui) {
@@ -915,6 +948,37 @@ impl App {
     }
 
     fn settings(&mut self, ui: &Ui) {
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Overlay controls");
+        if ui.checkbox(
+            "Click-through (mouse passes to the game)",
+            &mut self.prefs.click_through,
+        ) {
+            self.click_through_changed = Some(self.prefs.click_through);
+            self.save_prefs();
+        }
+        ui.text_disabled(
+            "Ctrl+Shift+H shows/hides the overlay · Ctrl+Shift+L toggles click-through",
+        );
+        ui.input_text("Game window title", &mut self.prefs.window_title)
+            .hint("HUNGER")
+            .build();
+        if ui.is_item_deactivated_after_edit() {
+            self.prefs.window_title = self.prefs.window_title.trim().to_string();
+            self.save_prefs();
+        }
+        ui.text(if self.game_window_found {
+            format!(
+                "Found a visible window titled \\\"{}\\\".",
+                self.prefs.window_title
+            )
+        } else {
+            format!(
+                "No visible window titled \\\"{}\\\" found.",
+                self.prefs.window_title
+            )
+        });
+
+        ui.spacing();
         ui.text_colored([0.96, 0.79, 0.4, 1.0], "Local data");
         ui.text_wrapped(format!("Game data: {}", self.data_dir.display()));
         ui.text(format!(
