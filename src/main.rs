@@ -288,7 +288,10 @@ fn main() {
                             last_bounds_save = Instant::now();
                         }
                     }
-                    let desired_marker_visible = visible && app.live_visible_frame().is_some();
+                    let desired_marker_visible = visible
+                        && app
+                            .live_visible_frame()
+                            .is_some_and(|f| !f.badges.is_empty() || !f.quests.is_empty());
                     if desired_marker_visible != marker_visible {
                         marker_window.set_visible(desired_marker_visible);
                         marker_visible = desired_marker_visible;
@@ -346,9 +349,16 @@ fn main() {
                     }
                     if marker_visible {
                         if let Some(frame) = app.live_visible_frame() {
-                            if marker_context.make_current(&marker_surface).is_ok() {
-                                let [mw, mh] = [marker_size.0 as f32, marker_size.1 as f32];
-                                imgui.io_mut().display_size = [mw, mh];
+                            let [mw, mh] = [marker_size.0 as f32, marker_size.1 as f32];
+                            imgui.io_mut().display_size = [mw, mh];
+                            let marker_ui = imgui.frame();
+                            draw_markers(marker_ui, &frame);
+                            let marker_draw_data = imgui.render();
+                            // Empty DrawData has a null CmdLists array and
+                            // crashes the glow renderer; skip it.
+                            if marker_draw_data.draw_lists_count() > 0
+                                && marker_context.make_current(&marker_surface).is_ok()
+                            {
                                 unsafe {
                                     marker_renderer.gl_context().viewport(
                                         0,
@@ -359,9 +369,6 @@ fn main() {
                                     marker_renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
                                     marker_renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
                                 }
-                                let marker_ui = imgui.frame();
-                                draw_markers(marker_ui, &frame);
-                                let marker_draw_data = imgui.render();
                                 if let Err(error) = marker_renderer.render(marker_draw_data) {
                                     eprintln!("Marker render error: {error}");
                                 } else if let Err(error) =
@@ -397,6 +404,10 @@ fn main() {
                     }
                     platform.handle_event(imgui.io_mut(), &window, &event);
                 }
+                Event::WindowEvent {
+                    event: WindowEvent::MouseInput { button, .. },
+                    ..
+                } if platform::imgui_mouse_button(button).is_none() => {}
                 event => platform.handle_event(imgui.io_mut(), &window, &event),
             }
         })
@@ -538,9 +549,33 @@ fn draw_markers(ui: &imgui::Ui, frame: &hunger_overlay_native::markers::MarkerFr
     if frame.width <= 0 || frame.height <= 0 || display_size[0] <= 0.0 || display_size[1] <= 0.0 {
         return;
     }
+    // Draw inside a real (invisible) window: a frame with no window at all
+    // produces empty DrawData, which crashes the glow renderer.
+    ui.window("##markers")
+        .position([0.0, 0.0], imgui::Condition::Always)
+        .size(display_size, imgui::Condition::Always)
+        .flags(
+            imgui::WindowFlags::NO_BACKGROUND
+                | imgui::WindowFlags::NO_TITLE_BAR
+                | imgui::WindowFlags::NO_INPUTS
+                | imgui::WindowFlags::NO_SAVED_SETTINGS
+                | imgui::WindowFlags::NO_FOCUS_ON_APPEARING,
+        )
+        .build(|| {
+            let draw_list = ui.get_window_draw_list();
+            draw_markers_inner(ui, frame, display_size, &draw_list);
+        });
+}
+
+fn draw_markers_inner(
+    ui: &imgui::Ui,
+    frame: &hunger_overlay_native::markers::MarkerFrame,
+    display_size: [f32; 2],
+    draw_list: &imgui::DrawListMut<'_>,
+) {
     let sx = display_size[0] / frame.width as f32;
     let sy = display_size[1] / frame.height as f32;
-    let draw_list = ui.get_foreground_draw_list();
+    let _ = ui;
 
     for badge in &frame.badges {
         let x = badge.frame_x as f32 * sx;
