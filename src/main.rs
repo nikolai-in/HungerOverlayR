@@ -20,16 +20,18 @@ use imgui_glow_renderer::AutoRenderer;
 use imgui_winit_support::{winit, HiDpiMode, WinitPlatform};
 use raw_window_handle::HasWindowHandle;
 use winit::{
-    dpi::{LogicalSize, PhysicalPosition},
-    event::{Event, WindowEvent},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    event::{ElementState, Event, MouseButton, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
+    monitor::MonitorHandle,
     window::{Window, WindowAttributes, WindowLevel},
 };
 
 fn main() {
     let initial_app = App::load();
     let initial_font_scale = initial_app.font_scale();
-    let (event_loop, window, surface, gl_context) = create_window();
+    let initial_bounds = initial_app.saved_bounds();
+    let (event_loop, window, surface, gl_context) = create_window(initial_bounds);
     let event_proxy = event_loop.create_proxy();
     let (mut platform, mut imgui) = initialize_imgui(&window);
     let gl = unsafe {
@@ -53,9 +55,6 @@ fn main() {
             None
         }
     };
-    let initial_opacity = app.opacity();
-    window.set_transparent(false);
-    let _ = initial_opacity;
     if app.click_through_enabled() {
         if let Err(error) = platform::set_click_through(&window, true) {
             eprintln!("Couldn't enable click-through: {error}");
@@ -63,120 +62,172 @@ fn main() {
     }
     let mut visible = true;
     let mut last_frame = Instant::now();
+    let mut cursor_pos: Option<(i32, i32)> = None;
     let mut last_game_window_check = Instant::now() - Duration::from_secs(3);
 
     #[allow(deprecated)]
     event_loop
-        .run(move |event, target| match event {
-            Event::NewEvents(_) => {
-                let now = Instant::now();
-                imgui
-                    .io_mut()
-                    .update_delta_time(now.duration_since(last_frame));
-                last_frame = now;
-            }
-            Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleOverlay)) => {
-                visible = !visible;
-                window.set_visible(visible);
-            }
-            Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleClickThrough)) => {
-                app.toggle_click_through();
-                let enabled = app.click_through_enabled();
-                let _ = app.take_click_through_changed();
-                if let Err(error) = platform::set_click_through(&window, enabled) {
-                    eprintln!("Couldn't change click-through: {error}");
-                }
-            }
-            Event::AboutToWait => {
-                let delay = if visible {
-                    Duration::from_millis(16)
-                } else {
-                    Duration::from_secs(2)
-                };
-                target.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
-                if last_game_window_check.elapsed() >= Duration::from_secs(2) {
-                    let title = app.game_window_title().to_string();
-                    app.set_game_window_found(platform::find_window_title(&title));
-                    last_game_window_check = Instant::now();
-                }
-                let font_scale = app.font_scale();
-                imgui.io_mut().font_global_scale =
-                    (1.0 / platform.hidpi_factor()) as f32 * font_scale;
-                if platform.prepare_frame(imgui.io_mut(), &window).is_ok() && visible {
-                    window.request_redraw();
-                }
-            }
-            Event::WindowEvent {
-                event: WindowEvent::RedrawRequested,
+        .run(move |event, target| {
+            if let Event::WindowEvent {
+                event: window_event,
                 ..
-            } => {
-                let [width, height] = imgui.io().display_size;
-                unsafe {
-                    renderer.gl_context().viewport(
-                        0,
-                        0,
-                        width.max(1.0) as i32,
-                        height.max(1.0) as i32,
-                    );
-                    renderer.gl_context().clear_color(0.02, 0.03, 0.04, 1.0);
-                    renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
+            } = &event
+            {
+                match window_event {
+                    WindowEvent::CursorMoved { position, .. } => {
+                        cursor_pos = Some((position.x.round() as i32, position.y.round() as i32));
+                    }
+                    WindowEvent::MouseInput {
+                        state,
+                        button: MouseButton::Left,
+                        ..
+                    } if *state == ElementState::Pressed && !app.click_through_enabled() => {
+                        if let Some(cursor) = cursor_pos {
+                            if let Ok(outer) = window.outer_position() {
+                                let scale = window.scale_factor().max(0.01);
+                                let inner = window.inner_size();
+                                let local_x = cursor.0 - outer.x;
+                                let local_y = cursor.1 - outer.y;
+                                let threshold = (8.0 * scale).ceil() as i32;
+                                let edges = hunger_overlay_native::window_bounds::resize_edges(
+                                    local_x,
+                                    local_y,
+                                    inner.width,
+                                    inner.height,
+                                    threshold,
+                                );
+                                let result = if edges.any() {
+                                    platform::start_native_resize(&window, edges)
+                                } else if local_y <= (34.0 * scale).ceil() as i32 {
+                                    platform::start_native_drag(&window)
+                                } else {
+                                    Ok(())
+                                };
+                                if let Err(error) = result {
+                                    eprintln!("Couldn't start native window frame action: {error}");
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-
-                let ui = imgui.frame();
-                app.draw(ui, &gl_for_ui, &mut images);
-                if app.take_quit_requested() {
-                    target.exit();
-                    return;
+            }
+            match event {
+                Event::NewEvents(_) => {
+                    let now = Instant::now();
+                    imgui
+                        .io_mut()
+                        .update_delta_time(now.duration_since(last_frame));
+                    last_frame = now;
                 }
-                if app.take_hide_requested() {
-                    visible = false;
-                    window.set_visible(false);
-                    return;
+                Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleOverlay)) => {
+                    visible = !visible;
+                    window.set_visible(visible);
                 }
-                platform.prepare_render(ui, &window);
-                if let Some(enabled) = app.take_click_through_changed() {
+                Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleClickThrough)) => {
+                    app.toggle_click_through();
+                    let enabled = app.click_through_enabled();
+                    let _ = app.take_click_through_changed();
                     if let Err(error) = platform::set_click_through(&window, enabled) {
                         eprintln!("Couldn't change click-through: {error}");
                     }
                 }
-                let draw_data = imgui.render();
-                if let Err(error) = renderer.render(draw_data) {
-                    eprintln!("ImGui render error: {error}");
-                    target.exit();
-                    return;
+                Event::AboutToWait => {
+                    let delay = if visible {
+                        Duration::from_millis(16)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    target.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
+                    if last_game_window_check.elapsed() >= Duration::from_secs(2) {
+                        let title = app.game_window_title().to_string();
+                        app.set_game_window_found(platform::find_window_title(&title));
+                        last_game_window_check = Instant::now();
+                    }
+                    let font_scale = app.font_scale();
+                    imgui.io_mut().font_global_scale =
+                        (1.0 / platform.hidpi_factor()) as f32 * font_scale;
+                    if platform.prepare_frame(imgui.io_mut(), &window).is_ok() && visible {
+                        window.request_redraw();
+                    }
                 }
-                if let Err(error) = surface.swap_buffers(&gl_context) {
-                    eprintln!("OpenGL buffer swap failed: {error}");
-                    target.exit();
+                Event::WindowEvent {
+                    event: WindowEvent::RedrawRequested,
+                    ..
+                } => {
+                    let [width, height] = imgui.io().display_size;
+                    unsafe {
+                        renderer.gl_context().viewport(
+                            0,
+                            0,
+                            width.max(1.0) as i32,
+                            height.max(1.0) as i32,
+                        );
+                        renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
+                        renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
+                    }
+
+                    let ui = imgui.frame();
+                    app.draw(ui, &gl_for_ui, &mut images);
+                    if app.take_quit_requested() {
+                        target.exit();
+                        return;
+                    }
+                    if app.take_hide_requested() {
+                        visible = false;
+                        window.set_visible(false);
+                        return;
+                    }
+                    platform.prepare_render(ui, &window);
+                    if let Some(enabled) = app.take_click_through_changed() {
+                        if let Err(error) = platform::set_click_through(&window, enabled) {
+                            eprintln!("Couldn't change click-through: {error}");
+                        }
+                    }
+                    let draw_data = imgui.render();
+                    if let Err(error) = renderer.render(draw_data) {
+                        eprintln!("ImGui render error: {error}");
+                        target.exit();
+                        return;
+                    }
+                    if let Err(error) = surface.swap_buffers(&gl_context) {
+                        eprintln!("OpenGL buffer swap failed: {error}");
+                        target.exit();
+                    }
                 }
-            }
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => target.exit(),
-            Event::WindowEvent {
-                event: WindowEvent::Moved(pos),
-                ..
-            } => {
-                let _ = pos;
-            }
-            Event::WindowEvent {
-                event: WindowEvent::Resized(size),
-                ..
-            } => {
-                if let (Some(width), Some(height)) =
-                    (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-                {
-                    surface.resize(&gl_context, width, height);
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    ..
+                } => target.exit(),
+                Event::WindowEvent {
+                    event: WindowEvent::Moved(pos),
+                    ..
+                } => {
+                    app.save_bounds(logical_bounds(&window, pos, window.inner_size()));
                 }
-                platform.handle_event(imgui.io_mut(), &window, &event);
+                Event::WindowEvent {
+                    event: WindowEvent::Resized(size),
+                    ..
+                } => {
+                    if let (Some(width), Some(height)) =
+                        (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                    {
+                        surface.resize(&gl_context, width, height);
+                        if let Ok(pos) = window.outer_position() {
+                            app.save_bounds(logical_bounds(&window, pos, size));
+                        }
+                    }
+                    platform.handle_event(imgui.io_mut(), &window, &event);
+                }
+                event => platform.handle_event(imgui.io_mut(), &window, &event),
             }
-            event => platform.handle_event(imgui.io_mut(), &window, &event),
         })
         .expect("winit event loop failed");
 }
 
-fn create_window() -> (
+fn create_window(
+    saved_bounds: Option<hunger_overlay_native::window_bounds::Rect>,
+) -> (
     EventLoop<PlatformEvent>,
     Window,
     Surface<WindowSurface>,
@@ -188,7 +239,7 @@ fn create_window() -> (
     let attributes = WindowAttributes::default()
         .with_title("HUNGER Overlay")
         .with_inner_size(LogicalSize::new(360.0, 520.0))
-        .with_transparent(false)
+        .with_transparent(true)
         .with_decorations(false)
         .with_resizable(true)
         .with_window_level(WindowLevel::AlwaysOnTop);
@@ -211,18 +262,40 @@ fn create_window() -> (
         )
         .expect("failed to create native window");
     let window = window.expect("window creation returned no window");
-    if let Some(monitor) = window.current_monitor() {
-        let origin = monitor.position();
-        let size = monitor.size();
-        let scale = monitor.scale_factor();
-        let logical_width = size.width as f64 / scale;
-        let x = origin.x as f64 + logical_width - 380.0;
-        let y = origin.y as f64 + 80.0;
-        window.set_outer_position(PhysicalPosition::new(
-            (x * scale).round() as i32,
-            (y * scale).round() as i32,
-        ));
-    }
+    let areas: Vec<hunger_overlay_native::window_bounds::Rect> = window
+        .available_monitors()
+        .map(|monitor| logical_monitor_rect(&monitor))
+        .collect();
+    let primary = window
+        .primary_monitor()
+        .map(|monitor| logical_monitor_rect(&monitor))
+        .unwrap_or_else(|| {
+            areas
+                .first()
+                .copied()
+                .unwrap_or(hunger_overlay_native::window_bounds::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                })
+        });
+    let fallback_areas = [primary];
+    let work_areas: &[hunger_overlay_native::window_bounds::Rect] = if areas.is_empty() {
+        &fallback_areas
+    } else {
+        &areas
+    };
+    let picked =
+        hunger_overlay_native::window_bounds::pick_bounds(saved_bounds, work_areas, primary);
+    let picked_width = picked.width.max(300);
+    let picked_height = picked.height.max(360);
+    let scale = window.scale_factor().max(0.01);
+    window.set_outer_position(PhysicalPosition::new(
+        (picked.x as f64 * scale).round() as i32,
+        (picked.y as f64 * scale).round() as i32,
+    ));
+    let _ = window.request_inner_size(LogicalSize::new(picked_width as f64, picked_height as f64));
 
     let raw_window = window
         .window_handle()
@@ -254,6 +327,32 @@ fn create_window() -> (
         .expect("failed to make OpenGL context current");
 
     (event_loop, window, surface, context)
+}
+
+fn logical_monitor_rect(monitor: &MonitorHandle) -> hunger_overlay_native::window_bounds::Rect {
+    let scale = monitor.scale_factor().max(0.01);
+    let position = monitor.position();
+    let size = monitor.size();
+    hunger_overlay_native::window_bounds::Rect {
+        x: (position.x as f64 / scale).round() as i32,
+        y: (position.y as f64 / scale).round() as i32,
+        width: (size.width as f64 / scale).round() as i32,
+        height: (size.height as f64 / scale).round() as i32,
+    }
+}
+
+fn logical_bounds(
+    window: &Window,
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+) -> hunger_overlay_native::window_bounds::Rect {
+    let scale = window.scale_factor().max(0.01);
+    hunger_overlay_native::window_bounds::Rect {
+        x: (position.x as f64 / scale).round() as i32,
+        y: (position.y as f64 / scale).round() as i32,
+        width: (size.width as f64 / scale).round() as i32,
+        height: (size.height as f64 / scale).round() as i32,
+    }
 }
 
 fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {

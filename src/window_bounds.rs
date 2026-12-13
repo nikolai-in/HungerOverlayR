@@ -28,6 +28,38 @@ pub fn default_bounds(work_area: Rect) -> Rect {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResizeEdges {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+impl ResizeEdges {
+    pub fn any(self) -> bool {
+        self.left || self.right || self.top || self.bottom
+    }
+}
+
+/// Hit-test the native window border. Coordinates and threshold use the same units.
+pub fn resize_edges(
+    local_x: i32,
+    local_y: i32,
+    width: u32,
+    height: u32,
+    threshold: i32,
+) -> ResizeEdges {
+    let width = width as i32;
+    let height = height as i32;
+    ResizeEdges {
+        left: local_x <= threshold,
+        right: local_x >= width - threshold,
+        top: local_y <= threshold,
+        bottom: local_y >= height - threshold,
+    }
+}
+
 pub fn pick_bounds(saved: Option<Rect>, work_areas: &[Rect], primary: Rect) -> Rect {
     let Some(saved) = saved else {
         return default_bounds(primary);
@@ -69,6 +101,29 @@ mod tests {
             pick_bounds(None, &[PRIMARY], PRIMARY),
             default_bounds(PRIMARY)
         );
+    }
+
+    #[test]
+    fn resize_edges_detect_borders_and_corners() {
+        assert_eq!(
+            resize_edges(3, 100, 360, 520, 8),
+            ResizeEdges {
+                left: true,
+                right: false,
+                top: false,
+                bottom: false
+            }
+        );
+        assert_eq!(
+            resize_edges(358, 518, 360, 520, 8),
+            ResizeEdges {
+                left: false,
+                right: true,
+                top: false,
+                bottom: true
+            }
+        );
+        assert!(!resize_edges(180, 260, 360, 520, 8).any());
     }
 
     #[test]

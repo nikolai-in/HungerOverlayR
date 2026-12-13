@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use imgui::{Image, StyleColor, TreeNodeFlags, Ui};
+use imgui::{Condition, Image, StyleColor, StyleVar, TreeNodeFlags, Ui, WindowFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -308,32 +308,49 @@ impl App {
     }
 
     pub fn draw(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        self.header(ui);
-        ui.separator();
-        self.navigation(ui);
-        ui.separator();
+        let display_size = ui.io().display_size;
+        let _alpha = ui.push_style_var(StyleVar::Alpha(self.opacity()));
+        ui.window("HUNGER Overlay")
+            .position([0.0, 0.0], Condition::Always)
+            .size(
+                [display_size[0].max(1.0), display_size[1].max(1.0)],
+                Condition::Always,
+            )
+            .flags(
+                WindowFlags::NO_TITLE_BAR
+                    | WindowFlags::NO_RESIZE
+                    | WindowFlags::NO_MOVE
+                    | WindowFlags::NO_COLLAPSE
+                    | WindowFlags::NO_SAVED_SETTINGS,
+            )
+            .build(|| {
+                self.header(ui);
+                ui.separator();
+                self.navigation(ui);
+                ui.separator();
 
-        if let Some(error) = &self.startup_error {
-            ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
-            return;
-        }
+                if let Some(error) = &self.startup_error {
+                    ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
+                    return;
+                }
 
-        if let Some(index) = self.selected {
-            self.detail(ui, index, gl, images);
-            return;
-        }
+                if let Some(index) = self.selected {
+                    self.detail(ui, index, gl, images);
+                    return;
+                }
 
-        match self.section {
-            Section::Search => self.search(ui, gl, images),
-            Section::Quests => self.quests(ui, gl, images),
-            Section::Keep => self.keep_items(ui, gl, images),
-            Section::Map => self.map(ui, gl, images),
-            Section::Settings => self.settings(ui),
-        }
-        if let Some(message) = &self.dirty_message {
-            ui.separator();
-            ui.text_disabled(message);
-        }
+                match self.section {
+                    Section::Search => self.search(ui, gl, images),
+                    Section::Quests => self.quests(ui, gl, images),
+                    Section::Keep => self.keep_items(ui, gl, images),
+                    Section::Map => self.map(ui, gl, images),
+                    Section::Settings => self.settings(ui),
+                }
+                if let Some(message) = &self.dirty_message {
+                    ui.separator();
+                    ui.text_disabled(message);
+                }
+            });
     }
 
     fn header(&mut self, ui: &Ui) {

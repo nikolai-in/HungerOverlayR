@@ -41,19 +41,22 @@ mod native {
         System::Threading::GetCurrentThreadId,
         UI::{
             Input::KeyboardAndMouse::{
-                RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_H, VK_L,
+                RegisterHotKey, ReleaseCapture, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT,
+                MOD_SHIFT, VK_H, VK_L,
             },
             WindowsAndMessaging::{
                 EnumWindows, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-                IsWindowVisible, PeekMessageW, PostThreadMessageW, SetWindowLongPtrW, SetWindowPos,
-                GWL_EXSTYLE, HWND_TOPMOST, MSG, PM_NOREMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, WM_HOTKEY, WM_QUIT, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TRANSPARENT,
+                IsWindowVisible, PeekMessageW, PostThreadMessageW, SendMessageW, SetWindowLongPtrW,
+                SetWindowPos, GWL_EXSTYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+                HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, MSG, PM_NOREMOVE,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_HOTKEY,
+                WM_NCLBUTTONDOWN, WM_QUIT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
             },
         },
     };
 
     use super::{EventLoopProxy, HotkeyEvent, PlatformEvent, Window};
+    use crate::window_bounds::ResizeEdges;
 
     const HOTKEY_TOGGLE: i32 = 1;
     const HOTKEY_CLICK_THROUGH: i32 = 2;
@@ -161,6 +164,41 @@ mod native {
         }
     }
 
+    fn start_native_frame_action(window: &Window, hit_code: u32) -> Result<(), String> {
+        let raw = window
+            .window_handle()
+            .map_err(|e| format!("couldn't get overlay HWND: {e}"))?
+            .as_raw();
+        let hwnd = match raw {
+            raw_window_handle::RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
+            _ => return Err("overlay doesn't have a Win32 window handle".to_string()),
+        };
+        unsafe {
+            let _ = ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit_code as usize, 0isize);
+        }
+        Ok(())
+    }
+
+    pub fn start_native_drag(window: &Window) -> Result<(), String> {
+        start_native_frame_action(window, HTCAPTION)
+    }
+
+    pub fn start_native_resize(window: &Window, edges: ResizeEdges) -> Result<(), String> {
+        let hit_code = match (edges.left, edges.right, edges.top, edges.bottom) {
+            (true, _, true, _) => HTTOPLEFT,
+            (_, true, true, _) => HTTOPRIGHT,
+            (true, _, _, true) => HTBOTTOMLEFT,
+            (_, true, _, true) => HTBOTTOMRIGHT,
+            (true, _, _, _) => HTLEFT,
+            (_, true, _, _) => HTRIGHT,
+            (_, _, true, _) => HTTOP,
+            (_, _, _, true) => HTBOTTOM,
+            (false, false, false, false) => return Ok(()),
+        };
+        start_native_frame_action(window, hit_code)
+    }
+
     pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
         let raw = window
             .window_handle()
@@ -247,6 +285,7 @@ mod native {
 #[cfg(not(windows))]
 mod native {
     use super::{EventLoopProxy, PlatformEvent, Window};
+    use crate::window_bounds::ResizeEdges;
 
     pub struct Hotkeys;
 
@@ -254,6 +293,14 @@ mod native {
         pub fn start(_proxy: EventLoopProxy<PlatformEvent>) -> Result<Self, String> {
             Err("global hotkeys are only supported on Windows".to_string())
         }
+    }
+
+    pub fn start_native_drag(_window: &Window) -> Result<(), String> {
+        Err("native window dragging is only supported on Windows".to_string())
+    }
+
+    pub fn start_native_resize(_window: &Window, _edges: ResizeEdges) -> Result<(), String> {
+        Err("native window resizing is only supported on Windows".to_string())
     }
 
     pub fn set_click_through(_window: &Window, _enabled: bool) -> Result<(), String> {
@@ -266,6 +313,17 @@ mod native {
 }
 
 pub use native::Hotkeys;
+
+pub fn start_native_drag(window: &Window) -> Result<(), String> {
+    native::start_native_drag(window)
+}
+
+pub fn start_native_resize(
+    window: &Window,
+    edges: crate::window_bounds::ResizeEdges,
+) -> Result<(), String> {
+    native::start_native_resize(window, edges)
+}
 
 pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
     native::set_click_through(window, enabled)
