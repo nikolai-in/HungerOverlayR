@@ -11,6 +11,7 @@ pub mod map_capture;
 pub mod platform;
 pub mod progress;
 pub mod quest_markers;
+pub mod ui_images;
 pub mod updater;
 pub mod vision;
 pub mod window_bounds;

@@ -1,4 +1,4 @@
-use winit::{event_loop::EventLoopProxy, window::Window};
+use winit::{event::MouseButton, event_loop::EventLoopProxy, window::Window};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyEvent {
@@ -9,6 +9,19 @@ pub enum HotkeyEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformEvent {
     Hotkey(HotkeyEvent),
+}
+
+/// Restrict platform mouse input to ImGui's five supported button indices.
+/// Some mice report extra buttons beyond X1/X2; never pass those raw indices to Dear ImGui.
+pub fn imgui_mouse_button(button: MouseButton) -> Option<imgui::MouseButton> {
+    match button {
+        MouseButton::Left => Some(imgui::MouseButton::Left),
+        MouseButton::Right => Some(imgui::MouseButton::Right),
+        MouseButton::Middle => Some(imgui::MouseButton::Middle),
+        MouseButton::Other(3) => Some(imgui::MouseButton::Extra1),
+        MouseButton::Other(4) => Some(imgui::MouseButton::Extra2),
+        _ => None,
+    }
 }
 
 #[cfg(windows)]
@@ -260,4 +273,36 @@ pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
 
 pub fn find_window_title(title: &str) -> bool {
     native::find_window_title(title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_mouse_button_indices_outside_imgui_range() {
+        assert_eq!(
+            imgui_mouse_button(MouseButton::Left),
+            Some(imgui::MouseButton::Left)
+        );
+        assert_eq!(
+            imgui_mouse_button(MouseButton::Right),
+            Some(imgui::MouseButton::Right)
+        );
+        assert_eq!(
+            imgui_mouse_button(MouseButton::Middle),
+            Some(imgui::MouseButton::Middle)
+        );
+        assert_eq!(
+            imgui_mouse_button(MouseButton::Other(3)),
+            Some(imgui::MouseButton::Extra1)
+        );
+        assert_eq!(
+            imgui_mouse_button(MouseButton::Other(4)),
+            Some(imgui::MouseButton::Extra2)
+        );
+        assert_eq!(imgui_mouse_button(MouseButton::Other(5)), None);
+        assert_eq!(imgui_mouse_button(MouseButton::Back), None);
+        assert_eq!(imgui_mouse_button(MouseButton::Forward), None);
+    }
 }

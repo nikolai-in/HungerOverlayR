@@ -21,7 +21,7 @@ use imgui_winit_support::{winit, HiDpiMode, WinitPlatform};
 use raw_window_handle::HasWindowHandle;
 use winit::{
     dpi::LogicalSize,
-    event::{Event, WindowEvent},
+    event::{ElementState, Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
     window::{Window, WindowAttributes, WindowLevel},
 };
@@ -37,6 +37,8 @@ fn main() {
     };
     let mut renderer =
         AutoRenderer::new(gl, &mut imgui).expect("failed to initialize ImGui renderer");
+    let gl_for_ui = renderer.gl_context().clone();
+    let mut images = hunger_overlay_native::ui_images::UiImages::default();
     let mut app = App::load();
     let _hotkeys = match platform::Hotkeys::start(event_proxy) {
         Ok(hotkeys) => {
@@ -79,6 +81,16 @@ fn main() {
                     eprintln!("Couldn't change click-through: {error}");
                 }
             }
+            Event::WindowEvent {
+                event: WindowEvent::MouseInput { state, button, .. },
+                ..
+            } => {
+                if let Some(button) = platform::imgui_mouse_button(button) {
+                    imgui
+                        .io_mut()
+                        .add_mouse_button_event(button, state == ElementState::Pressed);
+                }
+            }
             Event::AboutToWait => {
                 let delay = if visible {
                     Duration::from_millis(16)
@@ -112,7 +124,7 @@ fn main() {
                 }
 
                 let ui = imgui.frame();
-                app.draw(ui);
+                app.draw(ui, &gl_for_ui, &mut images);
                 platform.prepare_render(ui, &window);
                 if let Some(enabled) = app.take_click_through_changed() {
                     if let Err(error) = platform::set_click_through(&window, enabled) {

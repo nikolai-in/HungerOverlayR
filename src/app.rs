@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use imgui::{Condition, TreeNodeFlags, Ui};
+use imgui::{Condition, Image, StyleColor, TreeNodeFlags, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -14,6 +14,7 @@ use crate::{
     keep::{self, KeepEntry, KeepTabEntry},
     progress::{self, CharacterProgress, DecodedProgress, LocalProgress, RawProgressFile},
     quest_markers::RawQuestsFile,
+    ui_images::UiImages,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,6 +131,7 @@ pub struct App {
     keep_query: String,
     keep_tab: KeepTab,
     keep_hide_complete: bool,
+    map_selected: String,
     startup_error: Option<String>,
     dirty_message: Option<String>,
     click_through_changed: Option<bool>,
@@ -186,6 +188,7 @@ impl App {
             keep_query: String::new(),
             keep_tab: KeepTab::All,
             keep_hide_complete: false,
+            map_selected: String::new(),
             startup_error,
             dirty_message: None,
             click_through_changed: None,
@@ -220,7 +223,7 @@ impl App {
         self.game_window_found = found;
     }
 
-    pub fn draw(&mut self, ui: &Ui) {
+    pub fn draw(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         ui.window("HUNGER Overlay")
             .size([920.0, 650.0], Condition::FirstUseEver)
             .position([24.0, 24.0], Condition::FirstUseEver)
@@ -236,11 +239,16 @@ impl App {
                     return;
                 }
 
+                if let Some(index) = self.selected {
+                    self.detail(ui, index, gl, images);
+                    return;
+                }
+
                 match self.section {
-                    Section::Search => self.search(ui),
-                    Section::Quests => self.quests(ui),
-                    Section::Keep => self.keep_items(ui),
-                    Section::Map => self.map(ui),
+                    Section::Search => self.search(ui, gl, images),
+                    Section::Quests => self.quests(ui, gl, images),
+                    Section::Keep => self.keep_items(ui, gl, images),
+                    Section::Map => self.map(ui, gl, images),
                     Section::Settings => self.settings(ui),
                 }
                 if let Some(message) = &self.dirty_message {
@@ -261,27 +269,36 @@ impl App {
     }
 
     fn navigation(&mut self, ui: &Ui) {
-        for (label, section) in [
+        let tabs = [
             ("Search", Section::Search),
             ("Quests", Section::Quests),
             ("Keep", Section::Keep),
             ("Map", Section::Map),
             ("Settings", Section::Settings),
-        ] {
-            if ui
-                .selectable_config(label)
-                .selected(self.section == section)
-                .build()
-            {
+        ];
+        let spacing = ui.clone_style().item_spacing[0];
+        let width = ((ui.content_region_avail()[0] - spacing * (tabs.len() - 1) as f32)
+            / tabs.len() as f32)
+            .max(1.0);
+        for (index, (label, section)) in tabs.into_iter().enumerate() {
+            let selected = self.section == section;
+            let color = if selected {
+                [0.20, 0.39, 0.58, 1.0]
+            } else {
+                [0.13, 0.16, 0.20, 1.0]
+            };
+            let _button_color = ui.push_style_color(StyleColor::Button, color);
+            if ui.button_with_size(label, [width, 34.0]) {
                 self.section = section;
                 self.selected = None;
             }
-            ui.same_line();
+            if index + 1 < tabs.len() {
+                ui.same_line();
+            }
         }
-        ui.new_line();
     }
 
-    fn search(&mut self, ui: &Ui) {
+    fn search(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         ui.input_text("Search", &mut self.query)
             .hint("Items, creatures, NPCs, quests...")
             .build();
@@ -307,11 +324,6 @@ impl App {
         }
         ui.separator();
 
-        if let Some(index) = self.selected {
-            self.detail(ui, index);
-            return;
-        }
-
         let Some(db) = &self.db else {
             ui.text_disabled("No game data loaded.");
             return;
@@ -330,6 +342,14 @@ impl App {
                 .build(|| {
                     for index in hits {
                         let r = &db.records[index];
+                        if let Some(texture) = r
+                            .image
+                            .as_deref()
+                            .and_then(|path| images.get(gl, &self.data_dir, path, 64))
+                        {
+                            Image::new(texture, [32.0, 32.0]).build(ui);
+                            ui.same_line();
+                        }
                         let rarity = r
                             .rarity
                             .as_deref()
@@ -352,7 +372,7 @@ impl App {
         }
     }
 
-    fn detail(&mut self, ui: &Ui, index: usize) {
+    fn detail(&mut self, ui: &Ui, index: usize, gl: &glow::Context, images: &mut UiImages) {
         let Some(db) = &self.db else {
             return;
         };
@@ -368,6 +388,14 @@ impl App {
         ui.same_line();
         ui.text_disabled(format!("{} / {}", record.section, record.id));
         ui.separator();
+        if let Some(texture) = record
+            .image
+            .as_deref()
+            .and_then(|path| images.get(gl, &self.data_dir, path, 256))
+        {
+            Image::new(texture, [96.0, 96.0]).build(ui);
+            ui.same_line();
+        }
         ui.text_colored([0.96, 0.79, 0.4, 1.0], &record.title);
         let meta = [
             record.kind.as_deref(),
@@ -538,7 +566,7 @@ impl App {
         }
     }
 
-    fn quests(&mut self, ui: &Ui) {
+    fn quests(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         self.character_picker(ui);
         let Some(db) = &self.db else {
             ui.text_disabled("Game data is unavailable.");
@@ -589,7 +617,16 @@ impl App {
                 if pinned.is_empty() {
                     ui.text_disabled("Pin a quest to keep it at the top of this list.");
                 } else {
-                    self.quest_rows(ui, db, &pinned, &pinned_ids, &mut selected, &mut actions);
+                    self.quest_rows(
+                        ui,
+                        db,
+                        gl,
+                        images,
+                        &pinned,
+                        &pinned_ids,
+                        &mut selected,
+                        &mut actions,
+                    );
                 }
                 ui.spacing();
                 ui.text_colored(
@@ -599,6 +636,8 @@ impl App {
                 self.quest_rows(
                     ui,
                     db,
+                    gl,
+                    images,
                     &story_available,
                     &pinned_ids,
                     &mut selected,
@@ -613,6 +652,8 @@ impl App {
                     self.quest_rows(
                         ui,
                         db,
+                        gl,
+                        images,
                         &standalone_available,
                         &pinned_ids,
                         &mut selected,
@@ -663,10 +704,14 @@ impl App {
         }
     }
 
+    // A row needs both the shared UI context and the per-frame action collectors.
+    #[allow(clippy::too_many_arguments)]
     fn quest_rows(
         &self,
         ui: &Ui,
         db: &Database,
+        gl: &glow::Context,
+        images: &mut UiImages,
         rows: &[usize],
         pinned_ids: &[String],
         selected: &mut Option<usize>,
@@ -687,6 +732,14 @@ impl App {
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ");
+            if let Some(texture) = q
+                .image
+                .as_deref()
+                .and_then(|path| images.get(gl, &self.data_dir, path, 64))
+            {
+                Image::new(texture, [24.0, 24.0]).build(ui);
+                ui.same_line();
+            }
             if ui
                 .selectable_config(format!("{}##quest-{}", q.title, q.id))
                 .build()
@@ -716,7 +769,7 @@ impl App {
         }
     }
 
-    fn keep_items(&mut self, ui: &Ui) {
+    fn keep_items(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         self.character_picker(ui);
         let Some(db) = self.db.clone() else {
             ui.text_disabled("Game data is unavailable.");
@@ -809,7 +862,16 @@ impl App {
                     );
                 }
                 for row in &rows {
-                    self.keep_row(ui, &db, row, &stock, &mut stock_updates, &mut selected);
+                    self.keep_row(
+                        ui,
+                        &db,
+                        row,
+                        &stock,
+                        &mut stock_updates,
+                        &mut selected,
+                        gl,
+                        images,
+                    );
                 }
             });
         let stock_changed = !stock_updates.is_empty();
@@ -830,6 +892,8 @@ impl App {
         }
     }
 
+    // A row needs shared image access plus the stock-update and detail-selection outputs.
+    #[allow(clippy::too_many_arguments)]
     fn keep_row(
         &self,
         ui: &Ui,
@@ -838,6 +902,8 @@ impl App {
         stock: &BTreeMap<String, i32>,
         updates: &mut Vec<(String, i32)>,
         selected: &mut Option<usize>,
+        gl: &glow::Context,
+        images: &mut UiImages,
     ) {
         let title = item_title(db, &row.path);
         let have = stock.get(&row.path).copied().unwrap_or(0);
@@ -860,6 +926,14 @@ impl App {
         let badge_text = keep::badge_for(std::slice::from_ref(&row.path), &badge, &kinds)
             .map(|b| b.text)
             .unwrap_or_default();
+        if let Some(texture) = db
+            .record_by_path(&row.path)
+            .and_then(|(_, item)| item.image.as_deref())
+            .and_then(|path| images.get(gl, &self.data_dir, path, 64))
+        {
+            Image::new(texture, [40.0, 40.0]).build(ui);
+            ui.same_line();
+        }
         ui.text_colored([0.93, 0.87, 0.7, 1.0], title);
         if !badge_text.is_empty() {
             ui.same_line();
@@ -892,7 +966,7 @@ impl App {
         }
     }
 
-    fn map(&mut self, ui: &Ui) {
+    fn map(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         if !self.map_markers_loaded {
             self.map_markers = crate::quest_markers::load_quest_markers(
                 &self.data_dir.join("maps").join("raw"),
@@ -913,6 +987,46 @@ impl App {
             ui.text_disabled(format!("Expected {}", quest_file.display()));
             return;
         };
+        if !markers.maps.iter().any(|map| map.slug == self.map_selected) {
+            self.map_selected = markers
+                .maps
+                .first()
+                .map(|map| map.slug.clone())
+                .unwrap_or_default();
+        }
+        let map_name = markers
+            .maps
+            .iter()
+            .find(|map| map.slug == self.map_selected)
+            .map(|map| map.name.as_str())
+            .unwrap_or("No map selected");
+        if let Some(combo) = ui.begin_combo("Map", map_name) {
+            for map in &markers.maps {
+                if ui
+                    .selectable_config(&map.name)
+                    .selected(map.slug == self.map_selected)
+                    .build()
+                {
+                    self.map_selected = map.slug.clone();
+                }
+            }
+            drop(combo);
+        }
+        if let Some(map) = markers
+            .maps
+            .iter()
+            .find(|map| map.slug == self.map_selected)
+        {
+            if let Some(texture) = map
+                .image
+                .as_deref()
+                .and_then(|path| images.get(gl, &self.data_dir, path, 512))
+            {
+                Image::new(texture, [320.0, 320.0]).build(ui);
+            } else {
+                ui.text_disabled("Map image isn't in data/images yet.");
+            }
+        }
         ui.text(format!(
             "{} maps · {} quests with marker metadata",
             markers.maps.len(),

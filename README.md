@@ -7,10 +7,10 @@ This repository is a new implementation; it does not change or replace the exist
 
 The native app now loads the existing local `data/db.json` and provides:
 
-- Search across the game catalog with category filters and record detail views.
+- Search across the game catalog with category filters, image thumbnails, and record detail views.
 - Per-character quest progress from imported site progress and read-only game save files.
 - Local quest done/pin controls and Items-to-Keep counts with editable carried stock.
-- A map-data status view based on captured quest/map files.
+- A map-data status view with captured map-image previews.
 - Persistent local preferences and quest progress.
 - Windows global shortcuts: `Ctrl+Shift+H` show/hide and `Ctrl+Shift+L` mouse click-through.
 - Exact-title game-window discovery for the Settings status view.
