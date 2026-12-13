@@ -27,7 +27,11 @@ use winit::{
 };
 
 fn main() {
-    let (event_loop, window, surface, gl_context) = create_window();
+    let initial_app = App::load();
+    let initial_bounds = initial_app.saved_bounds();
+    let initial_opacity = initial_app.opacity();
+    let initial_font_scale = initial_app.font_scale();
+    let (event_loop, window, surface, gl_context) = create_window(initial_bounds, initial_opacity);
     let event_proxy = event_loop.create_proxy();
     let (mut platform, mut imgui) = initialize_imgui(&window);
     let gl = unsafe {
@@ -39,7 +43,8 @@ fn main() {
         AutoRenderer::new(gl, &mut imgui).expect("failed to initialize ImGui renderer");
     let gl_for_ui = renderer.gl_context().clone();
     let mut images = hunger_overlay_native::ui_images::UiImages::default();
-    let mut app = App::load();
+    let mut app = initial_app;
+    imgui.io_mut().font_global_scale = (1.0 / platform.hidpi_factor()) as f32 * initial_font_scale;
     let _hotkeys = match platform::Hotkeys::start(event_proxy) {
         Ok(hotkeys) => {
             eprintln!("Registered Ctrl+Shift+H and Ctrl+Shift+L.");
@@ -50,12 +55,16 @@ fn main() {
             None
         }
     };
+    let initial_opacity = app.opacity();
+    window.set_transparent(true);
+    let _ = initial_opacity;
     if app.click_through_enabled() {
         if let Err(error) = platform::set_click_through(&window, true) {
             eprintln!("Couldn't enable click-through: {error}");
         }
     }
     let mut visible = true;
+    let mut window_opacity = app.opacity();
     let mut last_frame = Instant::now();
     let mut last_game_window_check = Instant::now() - Duration::from_secs(3);
 
@@ -93,6 +102,10 @@ fn main() {
                     app.set_game_window_found(platform::find_window_title(&title));
                     last_game_window_check = Instant::now();
                 }
+                let font_scale = app.font_scale();
+                window_opacity = app.opacity();
+                imgui.io_mut().font_global_scale =
+                    (1.0 / platform.hidpi_factor()) as f32 * font_scale;
                 if platform.prepare_frame(imgui.io_mut(), &window).is_ok() && visible {
                     window.request_redraw();
                 }
@@ -109,7 +122,9 @@ fn main() {
                         width.max(1.0) as i32,
                         height.max(1.0) as i32,
                     );
-                    renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
+                    renderer
+                        .gl_context()
+                        .clear_color(0.0, 0.0, 0.0, window_opacity);
                     renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
                 }
 
@@ -146,6 +161,18 @@ fn main() {
                 ..
             } => target.exit(),
             Event::WindowEvent {
+                event: WindowEvent::Moved(pos),
+                ..
+            } => {
+                let size = window.inner_size();
+                app.save_bounds(hunger_overlay_native::window_bounds::Rect {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width as i32,
+                    height: size.height as i32,
+                });
+            }
+            Event::WindowEvent {
                 event: WindowEvent::Resized(size),
                 ..
             } => {
@@ -153,6 +180,15 @@ fn main() {
                     (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
                 {
                     surface.resize(&gl_context, width, height);
+                    let pos = window
+                        .outer_position()
+                        .unwrap_or(PhysicalPosition::new(0, 0));
+                    app.save_bounds(hunger_overlay_native::window_bounds::Rect {
+                        x: pos.x,
+                        y: pos.y,
+                        width: size.width as i32,
+                        height: size.height as i32,
+                    });
                 }
                 platform.handle_event(imgui.io_mut(), &window, &event);
             }
@@ -161,7 +197,10 @@ fn main() {
         .expect("winit event loop failed");
 }
 
-fn create_window() -> (
+fn create_window(
+    saved_bounds: Option<hunger_overlay_native::window_bounds::Rect>,
+    _initial_opacity: f32,
+) -> (
     EventLoop<PlatformEvent>,
     Window,
     Surface<WindowSurface>,
@@ -170,11 +209,16 @@ fn create_window() -> (
     let event_loop = EventLoop::<PlatformEvent>::with_user_event()
         .build()
         .expect("failed to create event loop");
+    let (initial_width, initial_height) = saved_bounds
+        .map(|b| (b.width as f64, b.height as f64))
+        .unwrap_or((360.0, 520.0));
     let attributes = WindowAttributes::default()
         .with_title("HUNGER Overlay")
-        .with_inner_size(LogicalSize::new(360.0, 520.0))
+        .with_inner_size(LogicalSize::new(initial_width, initial_height))
+        .with_min_inner_size(LogicalSize::new(300.0, 360.0))
         .with_transparent(true)
         .with_decorations(false)
+        .with_resizable(true)
         .with_window_level(WindowLevel::AlwaysOnTop);
     let (window, config) = glutin_winit::DisplayBuilder::new()
         .with_window_attributes(Some(attributes))
@@ -195,7 +239,9 @@ fn create_window() -> (
         )
         .expect("failed to create native window");
     let window = window.expect("window creation returned no window");
-    if let Some(monitor) = window.current_monitor() {
+    if let Some(bounds) = saved_bounds {
+        window.set_outer_position(PhysicalPosition::new(bounds.x, bounds.y));
+    } else if let Some(monitor) = window.current_monitor() {
         let origin = monitor.position();
         let size = monitor.size();
         window.set_outer_position(PhysicalPosition::new(

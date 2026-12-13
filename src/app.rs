@@ -71,6 +71,12 @@ struct NativePrefs {
     click_through: bool,
     #[serde(rename = "windowTitle")]
     window_title: String,
+    #[serde(default)]
+    opacity: f32,
+    #[serde(default)]
+    font_scale: f32,
+    #[serde(default)]
+    bounds: Option<crate::window_bounds::Rect>,
 }
 
 impl Default for NativePrefs {
@@ -86,6 +92,9 @@ impl Default for NativePrefs {
             keep_hide_complete: false,
             click_through: false,
             window_title: "Hunger".to_string(),
+            opacity: 0.92,
+            font_scale: 1.0,
+            bounds: None,
         }
     }
 }
@@ -255,6 +264,33 @@ impl App {
             self.refresh_progress();
         }
         self.capture = Some(service);
+    }
+
+    pub fn opacity(&self) -> f32 {
+        self.prefs.opacity.clamp(0.3, 1.0)
+    }
+
+    pub fn set_opacity_from_ui(&mut self, opacity: f32) {
+        self.prefs.opacity = opacity.clamp(0.3, 1.0);
+        self.save_prefs();
+    }
+
+    pub fn font_scale(&self) -> f32 {
+        self.prefs.font_scale.clamp(0.75, 1.75)
+    }
+
+    pub fn set_font_scale(&mut self, font_scale: f32) {
+        self.prefs.font_scale = font_scale.clamp(0.75, 1.75);
+        self.save_prefs();
+    }
+
+    pub fn saved_bounds(&self) -> Option<crate::window_bounds::Rect> {
+        self.prefs.bounds
+    }
+
+    pub fn save_bounds(&mut self, bounds: crate::window_bounds::Rect) {
+        self.prefs.bounds = Some(bounds);
+        self.save_prefs();
     }
 
     pub fn game_window_title(&self) -> &str {
@@ -1112,6 +1148,14 @@ impl App {
 
     fn settings(&mut self, ui: &Ui) {
         ui.text_colored([0.96, 0.79, 0.4, 1.0], "Overlay controls");
+        let mut opacity = self.prefs.opacity.clamp(0.3, 1.0);
+        if ui.slider("Opacity", 0.3, 1.0, &mut opacity) {
+            self.set_opacity_from_ui(opacity);
+        }
+        let mut font_scale = self.prefs.font_scale.clamp(0.75, 1.75);
+        if ui.slider("Font size", 0.75, 1.75, &mut font_scale) {
+            self.set_font_scale(font_scale);
+        }
         if ui.checkbox(
             "Click-through (mouse passes to the game)",
             &mut self.prefs.click_through,
