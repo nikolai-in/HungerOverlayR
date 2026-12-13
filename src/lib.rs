@@ -8,6 +8,7 @@ pub mod game_saves;
 pub mod image_path;
 pub mod journal;
 pub mod keep;
+pub mod live_capture;
 pub mod map_capture;
 pub mod marker_surface;
 pub mod marker_window;
