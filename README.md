@@ -5,10 +5,18 @@ This repository is a new implementation; it does not change or replace the exist
 
 ## Status
 
-The first milestone is an ImGui application shell with Search, Quests, Keep, Map, and Settings
-sections. Search currently uses a tiny built-in preview catalog. Game data, progress tracking,
-screen capture, OCR, marker rendering, settings persistence, global hotkeys, and release packaging
-have **not** been ported yet.
+The native app now loads the existing local `data/db.json` and provides:
+
+- Search across the game catalog with category filters and record detail views.
+- Per-character quest progress from imported site progress and read-only game save files.
+- Local quest done/pin controls and Items-to-Keep counts with editable carried stock.
+- A map-data status view based on captured quest/map files.
+- Persistent local preferences and quest progress.
+
+Core Rust modules also cover map-response indexing, map/quest spot data, item icon recognition,
+Journal text matching, and updater version selection. The live screen capture pipeline, Windows
+OCR invocation, global hotkeys, marker drawing over the game, interactive map UI, and release
+packaging are **not** active yet.
 
 The intended safety model stays the same as the original: an ordinary topmost window, no process
 injection, no DLL loading into the game, and no game-memory reads.

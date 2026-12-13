@@ -1,6 +1,20 @@
-use imgui::{Condition, Ui};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
 
-use crate::catalog::{self, CatalogEntry};
+use imgui::{Condition, TreeNodeFlags, Ui};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    data_dir,
+    db::{self, Database, Record},
+    game_saves::{self, GameSavesState, HeroProgress},
+    keep::{self, KeepEntry, KeepTabEntry},
+    progress::{self, CharacterProgress, DecodedProgress, LocalProgress, RawProgressFile},
+    quest_markers::RawQuestsFile,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Section {
@@ -12,48 +26,205 @@ enum Section {
     Settings,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum KeepTab {
+    #[default]
+    All,
+    Pinned,
+    Story,
+    Repeat,
+}
+
+impl KeepTab {
+    fn name(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Pinned => "Pinned",
+            Self::Story => "Story",
+            Self::Repeat => "Repeatables",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Pinned => "pinned",
+            Self::Story => "story",
+            Self::Repeat => "repeat",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct NativePrefs {
+    character: Option<String>,
+    pinned: BTreeMap<String, Vec<String>>,
+    stock: BTreeMap<String, BTreeMap<String, i32>>,
+    map_pins: Vec<String>,
+    map_hidden: Vec<String>,
+    min_chance: f64,
+    keep_tab: String,
+    keep_hide_complete: bool,
+}
+
+impl Default for NativePrefs {
+    fn default() -> Self {
+        Self {
+            character: None,
+            pinned: BTreeMap::new(),
+            stock: BTreeMap::new(),
+            map_pins: Vec::new(),
+            map_hidden: Vec::new(),
+            min_chance: 0.1,
+            keep_tab: "all".to_string(),
+            keep_hide_complete: false,
+        }
+    }
+}
+
+impl NativePrefs {
+    fn keep_tab(&self) -> KeepTab {
+        match self.keep_tab.as_str() {
+            "pinned" => KeepTab::Pinned,
+            "story" => KeepTab::Story,
+            "repeat" => KeepTab::Repeat,
+            _ => KeepTab::All,
+        }
+    }
+
+    fn set_keep_tab(&mut self, tab: KeepTab) {
+        self.keep_tab = tab.key().to_string();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum QuestAction {
+    MarkDone(usize),
+    TogglePin(usize),
+}
+
 pub struct App {
+    data_dir: PathBuf,
+    prefs_path: PathBuf,
+    local_progress_path: PathBuf,
+    db: Option<Database>,
+    imported: Option<DecodedProgress>,
+    local: LocalProgress,
+    game: BTreeMap<String, HeroProgress>,
+    game_saves: GameSavesState,
+    map_markers: Option<crate::quest_markers::QuestMarkersData>,
+    map_markers_loaded: bool,
+    progress: DecodedProgress,
+    prefs: NativePrefs,
     section: Section,
     query: String,
+    active_section: Option<String>,
     selected: Option<usize>,
+    keep_query: String,
+    keep_tab: KeepTab,
+    keep_hide_complete: bool,
+    startup_error: Option<String>,
+    dirty_message: Option<String>,
 }
 
 impl App {
+    pub fn load() -> Self {
+        let data_dir = data_dir::resolve_data_dir();
+        let prefs_path = data_dir::settings_file();
+        let local_progress_path = data_dir.join("journal-progress.json");
+        let prefs: NativePrefs = read_json(&prefs_path).unwrap_or_default();
+        let db = Database::load_from_file(&data_dir.join("db.json"));
+        let raw_imported: Option<RawProgressFile> = read_json(&data_dir.join("progress.json"));
+        let imported = progress::decode_progress(raw_imported.as_ref());
+        let local: LocalProgress = read_json(&local_progress_path).unwrap_or_default();
+
+        let raw_quests: Option<RawQuestsFile> = read_json(
+            &data_dir
+                .join("maps")
+                .join("raw")
+                .join("expedition")
+                .join("quests.en.json"),
+        );
+        let game_saves = game_saves::read_game_saves(&game_saves::default_saved_dir());
+        let game = game_saves::game_progress(&game_saves, raw_quests.as_ref());
+        let merged = progress::merge_progress(imported.as_ref(), Some(&local), Some(&game));
+
+        let startup_error = if db.is_none() {
+            Some(format!(
+                "Couldn't load data/db.json from {}. Set HUNGER_OVERLAY_DATA to your HungerOverlay data folder.",
+                data_dir.display()
+            ))
+        } else {
+            None
+        };
+        let mut app = Self {
+            data_dir,
+            prefs_path,
+            local_progress_path,
+            db,
+            imported,
+            local,
+            game,
+            game_saves,
+            map_markers: None,
+            map_markers_loaded: false,
+            progress: merged,
+            prefs,
+            section: Section::Search,
+            query: String::new(),
+            active_section: None,
+            selected: None,
+            keep_query: String::new(),
+            keep_tab: KeepTab::All,
+            keep_hide_complete: false,
+            startup_error,
+            dirty_message: None,
+        };
+        app.ensure_character();
+        app.keep_tab = app.prefs.keep_tab();
+        app.keep_hide_complete = app.prefs.keep_hide_complete;
+        app
+    }
+
     pub fn draw(&mut self, ui: &Ui) {
         ui.window("HUNGER Overlay")
             .size([920.0, 650.0], Condition::FirstUseEver)
             .position([24.0, 24.0], Condition::FirstUseEver)
             .resizable(true)
             .build(|| {
-                ui.text_colored([0.85, 0.91, 1.0, 1.0], "HUNGER Overlay");
-                ui.same_line();
-                ui.text_disabled("native Rust preview");
+                self.header(ui);
                 ui.separator();
-
                 self.navigation(ui);
                 ui.separator();
 
+                if let Some(error) = &self.startup_error {
+                    ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
+                    return;
+                }
+
                 match self.section {
                     Section::Search => self.search(ui),
-                    Section::Quests => self.not_ported(
-                        ui,
-                        "Quest progress",
-                        "Pinned quests, Journal sync, and per-character progress are not ported yet.",
-                    ),
-                    Section::Keep => self.not_ported(
-                        ui,
-                        "Items to keep",
-                        "Quest-driven have / need counts and inventory tracking are not ported yet.",
-                    ),
-                    Section::Map => self.not_ported(
-                        ui,
-                        "Quest map",
-                        "Map data, quest pins, and in-game map markers are not ported yet.",
-                    ),
+                    Section::Quests => self.quests(ui),
+                    Section::Keep => self.keep_items(ui),
+                    Section::Map => self.map(ui),
                     Section::Settings => self.settings(ui),
                 }
+                if let Some(message) = &self.dirty_message {
+                    ui.separator();
+                    ui.text_disabled(message);
+                }
             });
+    }
+
+    fn header(&self, ui: &Ui) {
+        ui.text_colored([0.85, 0.91, 1.0, 1.0], "HUNGER Overlay");
+        ui.same_line();
+        ui.text_disabled("native Rust / Dear ImGui port");
+        if let Some(db) = &self.db {
+            ui.same_line();
+            ui.text_disabled(format!("{} records", db.records.len()));
+        }
     }
 
     fn navigation(&mut self, ui: &Ui) {
@@ -74,60 +245,906 @@ impl App {
             }
             ui.same_line();
         }
+        ui.new_line();
     }
 
     fn search(&mut self, ui: &Ui) {
-        ui.text_wrapped("Search the local game catalog. The current catalog is sample data only.");
         ui.input_text("Search", &mut self.query)
-            .hint("Items, creatures, NPCs, quests…")
+            .hint("Items, creatures, NPCs, quests...")
             .build();
+
+        if let Some(db) = &self.db {
+            let current = self.active_section.as_deref().unwrap_or("All categories");
+            if let Some(combo) = ui.begin_combo("Category", current) {
+                if ui
+                    .selectable_config("All categories")
+                    .selected(self.active_section.is_none())
+                    .build()
+                {
+                    self.active_section = None;
+                }
+                for section in &db.section_names {
+                    let selected = self.active_section.as_deref() == Some(section.as_str());
+                    if ui.selectable_config(section).selected(selected).build() {
+                        self.active_section = Some(section.clone());
+                    }
+                }
+                drop(combo);
+            }
+        }
         ui.separator();
 
         if let Some(index) = self.selected {
-            if let Some(entry) = catalog::entry(index) {
-                if ui.button("< Back to results") {
-                    self.selected = None;
-                }
-                ui.spacing();
-                Self::show_entry(ui, entry);
-                return;
-            }
-            self.selected = None;
-        }
-
-        let matches = catalog::search(&self.query);
-        if matches.is_empty() {
-            ui.text_disabled("No preview entries match this search.");
+            self.detail(ui, index);
             return;
         }
-        for (index, entry) in matches {
-            if ui
-                .selectable_config(format!("{}  —  {}", entry.name, entry.category))
-                .build()
-            {
+
+        let Some(db) = &self.db else {
+            ui.text_disabled("No game data loaded.");
+            return;
+        };
+        let hits = db.search(&self.query, self.active_section.as_deref(), 200);
+        if self.query.trim().is_empty() && self.active_section.is_none() {
+            ui.text_disabled("Type a name or choose a category to search the local game database.");
+        } else if hits.is_empty() {
+            ui.text_disabled("No matching entries.");
+        } else {
+            ui.text_disabled(format!("{} results (up to 200)", hits.len()));
+            let mut selected = None;
+            ui.child_window("search-results")
+                .size([0.0, 0.0])
+                .border(true)
+                .build(|| {
+                    for index in hits {
+                        let r = &db.records[index];
+                        let rarity = r
+                            .rarity
+                            .as_deref()
+                            .map(|s| format!(" · {s}"))
+                            .unwrap_or_default();
+                        if ui
+                            .selectable_config(format!(
+                                "{}  —  {}{}##search-{index}",
+                                r.title, r.section, rarity
+                            ))
+                            .build()
+                        {
+                            selected = Some(index);
+                        }
+                    }
+                });
+            if let Some(index) = selected {
                 self.selected = Some(index);
             }
         }
     }
 
-    fn show_entry(ui: &Ui, entry: &CatalogEntry) {
-        ui.text_colored([0.95, 0.78, 0.38, 1.0], entry.name);
-        ui.text(format!("Category: {}", entry.category));
-        ui.spacing();
-        ui.text_wrapped(entry.description);
+    fn detail(&mut self, ui: &Ui, index: usize) {
+        let Some(db) = &self.db else {
+            return;
+        };
+        let Some(record) = db.records.get(index) else {
+            self.selected = None;
+            return;
+        };
+        let record = record.clone();
+        if ui.button("< Back") {
+            self.selected = None;
+            return;
+        }
+        ui.same_line();
+        ui.text_disabled(format!("{} / {}", record.section, record.id));
+        ui.separator();
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], &record.title);
+        let meta = [
+            record.kind.as_deref(),
+            record.rarity.as_deref(),
+            record.record_type.as_deref(),
+            record.difficulty.as_deref(),
+            record.giver_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        if !meta.is_empty() {
+            ui.text_disabled(meta);
+        }
+        if let Some(lore) = &record.lore {
+            ui.text_wrapped(lore);
+        }
+        if let Some(location) = &record.location {
+            ui.text(format!("Location: {location}"));
+        }
+        if let Some(map) = &record.map {
+            ui.text(format!("Map: {}", map.replace('-', " ")));
+        }
+
+        if !record.facts.is_empty() {
+            ui.spacing();
+            ui.text_colored([0.6, 0.8, 1.0, 1.0], "Details");
+            for (key, value) in &record.facts {
+                ui.bullet_text(format!("{key}: {}", db::value_to_display(value)));
+            }
+        }
+        if !record.highlights.is_empty() {
+            ui.spacing();
+            for h in &record.highlights {
+                ui.bullet_text(h);
+            }
+        }
+
+        let mut navigate_to = None;
+        if !record.objectives.is_empty() {
+            ui.spacing();
+            ui.text_colored([0.6, 0.8, 1.0, 1.0], "Objectives");
+            for (i, o) in record.objectives.iter().enumerate() {
+                let done = self
+                    .current_character()
+                    .is_some_and(|c| o.key.as_ref().is_some_and(|k| c.obj_done.contains(k)));
+                ui.bullet_text(format!(
+                    "{}{}{}",
+                    if done { "[x] " } else { "[ ] " },
+                    o.text,
+                    o.kind
+                        .as_deref()
+                        .map(|k| format!("  ({k})"))
+                        .unwrap_or_default()
+                ));
+                if let Some(best) = &o.best {
+                    let label = best.name.as_deref().unwrap_or("Best source");
+                    if let Some(href) = &best.href {
+                        if let Some((target, _)) =
+                            self.db.as_ref().and_then(|d| d.record_by_path(href))
+                        {
+                            if ui.small_button(format!("{label}##best-{i}")) {
+                                navigate_to = Some(target);
+                            }
+                            ui.same_line();
+                        } else {
+                            ui.same_line();
+                            ui.text_disabled(label);
+                        }
+                    }
+                    if let Some(odds) = &best.odds {
+                        ui.same_line();
+                        ui.text_disabled(db::value_to_display(odds));
+                    }
+                }
+            }
+        }
+
+        if !record.rewards.is_empty() {
+            ui.spacing();
+            ui.text_colored([0.6, 0.8, 1.0, 1.0], "Rewards");
+            for (i, row) in record.rewards.iter().enumerate() {
+                let label = format!(
+                    "{}{}",
+                    row.name,
+                    row.sub
+                        .as_deref()
+                        .map(|s| format!(" · {s}"))
+                        .unwrap_or_default()
+                );
+                if let Some(href) = &row.href {
+                    if let Some((target, _)) = self.db.as_ref().and_then(|d| d.record_by_path(href))
+                    {
+                        if ui.small_button(format!("{label}##reward-{i}")) {
+                            navigate_to = Some(target);
+                        }
+                    } else {
+                        ui.bullet_text(label);
+                    }
+                } else {
+                    ui.bullet_text(label);
+                }
+            }
+        }
+
+        for block in &record.essentials {
+            ui.spacing();
+            ui.text_colored([0.6, 0.8, 1.0, 1.0], &block.heading);
+            if let Some(text) = &block.text {
+                ui.text_wrapped(text);
+            }
+            for row in &block.rows {
+                let mut label = row.title.clone();
+                if let Some(detail) = &row.detail {
+                    label.push_str(" — ");
+                    label.push_str(detail);
+                }
+                if let Some(value) = &row.value {
+                    label.push_str(" · ");
+                    label.push_str(&db::value_to_display(value));
+                }
+                ui.bullet_text(label);
+            }
+        }
+
+        for (tab, groups) in &record.tabs {
+            ui.spacing();
+            ui.text_colored([0.6, 0.8, 1.0, 1.0], tab);
+            for (group, rows) in groups {
+                if !ui.collapsing_header(group, TreeNodeFlags::empty()) {
+                    continue;
+                }
+                for (i, row) in rows.iter().enumerate() {
+                    let mut label = row.name.clone();
+                    if let Some(sub) = &row.sub {
+                        label.push_str(" · ");
+                        label.push_str(sub);
+                    }
+                    if let Some(odds) = &row.odds {
+                        if let Some(s) = odds.format_text() {
+                            label.push_str(" · ");
+                            label.push_str(&s);
+                        }
+                    }
+                    if let Some(qty) = &row.qty {
+                        label.push_str(" · ");
+                        label.push_str(&db::value_to_display(qty));
+                    }
+                    if let Some(href) = &row.href {
+                        if let Some((target, _)) =
+                            self.db.as_ref().and_then(|d| d.record_by_path(href))
+                        {
+                            if ui.small_button(format!("{label}##{tab}-{group}-{i}")) {
+                                navigate_to = Some(target);
+                            }
+                        } else {
+                            ui.bullet_text(label);
+                        }
+                    } else {
+                        ui.bullet_text(label);
+                    }
+                }
+            }
+        }
+        if let Some(target) = navigate_to {
+            self.selected = Some(target);
+        }
     }
 
-    fn not_ported(&self, ui: &Ui, heading: &str, description: &str) {
-        ui.text_colored([0.95, 0.78, 0.38, 1.0], heading);
-        ui.spacing();
-        ui.text_wrapped(description);
+    fn quests(&mut self, ui: &Ui) {
+        self.character_picker(ui);
+        let Some(db) = &self.db else {
+            ui.text_disabled("Game data is unavailable.");
+            return;
+        };
+        let quests: Vec<Record> = db.quests().cloned().collect();
+        let character = self.current_character().cloned().unwrap_or_default();
+        let done: HashSet<&str> = character.done.iter().map(String::as_str).collect();
+        let available: Vec<usize> = progress::available_quests(&quests, &character.done)
+            .iter()
+            .filter_map(|q| db.quests_by_id.get(&q.id).copied())
+            .collect();
+        let pinned_ids = self.pinned_ids();
+        let pinned: Vec<usize> = pinned_ids
+            .iter()
+            .filter_map(|id| db.quests_by_id.get(id).copied())
+            .filter(|&idx| !done.contains(db.records[idx].id.as_str()))
+            .collect();
+        let story_available: Vec<usize> = available
+            .iter()
+            .copied()
+            .filter(|&i| db.records[i].record_type.as_deref() != Some("Standalone"))
+            .collect();
+        let standalone_available: Vec<usize> = available
+            .iter()
+            .copied()
+            .filter(|&i| db.records[i].record_type.as_deref() == Some("Standalone"))
+            .collect();
+
+        ui.text(format!(
+            "{} of {} quests done",
+            character.done.len(),
+            quests.len()
+        ));
+        if let Some(at) = self.progress.imported_at.as_deref() {
+            ui.same_line();
+            ui.text_disabled(format!(" · updated {at}"));
+        }
+        ui.separator();
+
+        let mut actions = Vec::new();
+        let mut selected = None;
+        ui.child_window("quest-progress")
+            .size([0.0, 0.0])
+            .border(true)
+            .build(|| {
+                ui.text_colored([0.96, 0.79, 0.4, 1.0], "Pinned");
+                if pinned.is_empty() {
+                    ui.text_disabled("Pin a quest to keep it at the top of this list.");
+                } else {
+                    self.quest_rows(ui, db, &pinned, &pinned_ids, &mut selected, &mut actions);
+                }
+                ui.spacing();
+                ui.text_colored(
+                    [0.6, 0.8, 1.0, 1.0],
+                    format!("Available now ({})", story_available.len()),
+                );
+                self.quest_rows(
+                    ui,
+                    db,
+                    &story_available,
+                    &pinned_ids,
+                    &mut selected,
+                    &mut actions,
+                );
+                if !standalone_available.is_empty() {
+                    ui.spacing();
+                    ui.text_colored(
+                        [0.6, 0.8, 1.0, 1.0],
+                        format!("Standalone and repeatable ({})", standalone_available.len()),
+                    );
+                    self.quest_rows(
+                        ui,
+                        db,
+                        &standalone_available,
+                        &pinned_ids,
+                        &mut selected,
+                        &mut actions,
+                    );
+                }
+                ui.spacing();
+                ui.text_colored([0.6, 0.8, 1.0, 1.0], "Quest giver progress");
+                let mut givers: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                for q in &quests {
+                    let name = q
+                        .giver_name
+                        .as_deref()
+                        .or(q.giver.as_deref())
+                        .unwrap_or("Unknown");
+                    let entry = givers.entry(name.to_string()).or_default();
+                    entry.1 += 1;
+                    if done.contains(q.id.as_str()) {
+                        entry.0 += 1;
+                    }
+                }
+                for (giver, (n_done, total)) in givers {
+                    ui.bullet_text(format!("{giver}: {n_done}/{total}"));
+                }
+            });
+
+        for action in actions {
+            match action {
+                QuestAction::MarkDone(index) => {
+                    let id = self.db.as_ref().unwrap().records[index].id.clone();
+                    let is_done = self
+                        .current_character()
+                        .is_some_and(|c| c.done.contains(&id));
+                    if let Some(character) = &self.prefs.character {
+                        progress::set_marked(&mut self.local, character, &id, !is_done);
+                        self.refresh_progress();
+                        self.save_local_progress();
+                    }
+                }
+                QuestAction::TogglePin(index) => {
+                    let id = self.db.as_ref().unwrap().records[index].id.clone();
+                    self.toggle_pin(&id);
+                }
+            }
+        }
+        if let Some(index) = selected {
+            self.selected = Some(index);
+        }
     }
 
-    fn settings(&self, ui: &Ui) {
-        ui.text("Native overlay settings will be implemented in a later milestone.");
-        ui.bullet_text("Topmost, transparent window: initial prototype only.");
-        ui.bullet_text("Click-through and global hotkeys: not ported.");
-        ui.bullet_text("Game capture and marker controls: not ported.");
-        ui.bullet_text("Settings persistence and updates: not ported.");
+    fn quest_rows(
+        &self,
+        ui: &Ui,
+        db: &Database,
+        rows: &[usize],
+        pinned_ids: &[String],
+        selected: &mut Option<usize>,
+        actions: &mut Vec<QuestAction>,
+    ) {
+        if rows.is_empty() {
+            ui.text_disabled("None.");
+            return;
+        }
+        for &idx in rows {
+            let q = &db.records[idx];
+            let meta = [
+                q.giver_name.as_deref().or(q.giver.as_deref()),
+                q.difficulty.as_deref(),
+                q.location.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            if ui
+                .selectable_config(format!("{}##quest-{}", q.title, q.id))
+                .build()
+            {
+                *selected = Some(idx);
+            }
+            if !meta.is_empty() {
+                ui.same_line();
+                ui.text_disabled(meta);
+            }
+            ui.same_line();
+            if ui.small_button(format!("Done##done-{}", q.id)) {
+                actions.push(QuestAction::MarkDone(idx));
+            }
+            ui.same_line();
+            let pin_label = if pinned_ids.contains(&q.id) {
+                "Unpin"
+            } else {
+                "Pin"
+            };
+            if ui.small_button(format!("{pin_label}##pin-{}", q.id)) {
+                actions.push(QuestAction::TogglePin(idx));
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text("Quest actions are saved locally to this character.");
+            }
+        }
+    }
+
+    fn keep_items(&mut self, ui: &Ui) {
+        self.character_picker(ui);
+        let Some(db) = self.db.clone() else {
+            ui.text_disabled("Game data is unavailable.");
+            return;
+        };
+        let character = self.current_character().cloned().unwrap_or_default();
+        let quests: Vec<Record> = db.quests().cloned().collect();
+        let items: Vec<Record> = db.items().cloned().collect();
+        let pinned = self.pinned_ids();
+        let keep = keep::items_to_keep(
+            &quests,
+            &items,
+            &character.done,
+            &character.obj_done,
+            &pinned,
+        );
+        let stock = self
+            .prefs
+            .character
+            .as_ref()
+            .and_then(|c| self.prefs.stock.get(c))
+            .cloned()
+            .unwrap_or_default();
+
+        let all_entries = keep::keep_tab(&keep, "all");
+        let pinned_count = keep::keep_tab(&keep, "pinned").len();
+        let story_count = keep::keep_tab(&keep, "story").len();
+        let repeat_count = keep::keep_tab(&keep, "repeat").len();
+        ui.text(format!(
+            "{} items needed by unfinished quests",
+            all_entries.len()
+        ));
+        for tab in [
+            KeepTab::All,
+            KeepTab::Pinned,
+            KeepTab::Story,
+            KeepTab::Repeat,
+        ] {
+            let n = match tab {
+                KeepTab::All => all_entries.len(),
+                KeepTab::Pinned => pinned_count,
+                KeepTab::Story => story_count,
+                KeepTab::Repeat => repeat_count,
+            };
+            if ui
+                .selectable_config(format!("{} ({n})", tab.name()))
+                .selected(self.keep_tab == tab)
+                .build()
+            {
+                self.keep_tab = tab;
+                self.prefs.set_keep_tab(tab);
+                self.save_prefs();
+            }
+            ui.same_line();
+        }
+        ui.new_line();
+        ui.input_text("Filter items", &mut self.keep_query)
+            .hint("Filter by item name...")
+            .build();
+        ui.same_line();
+        if ui.checkbox("Hide complete", &mut self.keep_hide_complete) {
+            self.prefs.keep_hide_complete = self.keep_hide_complete;
+            self.save_prefs();
+        }
+        ui.separator();
+
+        let mut rows = keep::keep_tab(&keep, self.keep_tab.key());
+        rows.sort_by(|a, b| {
+            keep_rank(a)
+                .cmp(&keep_rank(b))
+                .then_with(|| item_title(&db, &a.path).cmp(&item_title(&db, &b.path)))
+        });
+        let query = self.keep_query.trim().to_lowercase();
+        rows.retain(|row| {
+            let title = item_title(&db, &row.path).to_lowercase();
+            (query.is_empty() || title.contains(&query))
+                && (!self.keep_hide_complete
+                    || stock.get(&row.path).copied().unwrap_or(0) < row.need)
+        });
+
+        let mut stock_updates = Vec::new();
+        let mut selected = None;
+        ui.child_window("items-to-keep")
+            .size([0.0, 0.0])
+            .border(true)
+            .build(|| {
+                if rows.is_empty() {
+                    ui.text_disabled(
+                        "No items match, or your unfinished quests don't require any items.",
+                    );
+                }
+                for row in &rows {
+                    self.keep_row(ui, &db, row, &stock, &mut stock_updates, &mut selected);
+                }
+            });
+        let stock_changed = !stock_updates.is_empty();
+        for (path, value) in stock_updates {
+            if let Some(character) = &self.prefs.character {
+                self.prefs
+                    .stock
+                    .entry(character.clone())
+                    .or_default()
+                    .insert(path, value.max(0));
+            }
+        }
+        if stock_changed {
+            self.save_prefs();
+        }
+        if let Some(index) = selected {
+            self.selected = Some(index);
+        }
+    }
+
+    fn keep_row(
+        &self,
+        ui: &Ui,
+        db: &Database,
+        row: &KeepTabEntry,
+        stock: &BTreeMap<String, i32>,
+        updates: &mut Vec<(String, i32)>,
+        selected: &mut Option<usize>,
+    ) {
+        let title = item_title(db, &row.path);
+        let have = stock.get(&row.path).copied().unwrap_or(0);
+        let badge = keep::badge_map(
+            &BTreeMap::from([(
+                row.path.clone(),
+                KeepEntry {
+                    need: row.need,
+                    quests: row.quests.clone(),
+                },
+            )]),
+            |p| stock.get(p).copied().unwrap_or(0),
+        );
+        let kinds = keep::MarkerKinds {
+            pinned: true,
+            story: true,
+            repeat: true,
+            done: true,
+        };
+        let badge_text = keep::badge_for(std::slice::from_ref(&row.path), &badge, &kinds)
+            .map(|b| b.text)
+            .unwrap_or_default();
+        ui.text_colored([0.93, 0.87, 0.7, 1.0], title);
+        if !badge_text.is_empty() {
+            ui.same_line();
+            ui.text_disabled(format!("[{badge_text}]"));
+        }
+        ui.same_line();
+        if ui.small_button(format!("-##stock-down-{}", row.path)) {
+            updates.push((row.path.clone(), have.saturating_sub(1)));
+        }
+        ui.same_line();
+        ui.text(format!("{have}/{}", row.need));
+        ui.same_line();
+        if ui.small_button(format!("+##stock-up-{}", row.path)) {
+            updates.push((row.path.clone(), have.saturating_add(1)));
+        }
+        ui.same_line();
+        if ui.small_button(format!("Open##item-detail-{}", row.path)) {
+            if let Some((index, _)) = db.record_by_path(&row.path) {
+                *selected = Some(index);
+            }
+        }
+        if ui.is_item_hovered() {
+            let quests = row
+                .quests
+                .iter()
+                .map(|q| format!("{}: {}", q.title, q.qty))
+                .collect::<Vec<_>>()
+                .join("\n");
+            ui.tooltip_text(quests);
+        }
+    }
+
+    fn map(&mut self, ui: &Ui) {
+        if !self.map_markers_loaded {
+            self.map_markers = crate::quest_markers::load_quest_markers(
+                &self.data_dir.join("maps").join("raw"),
+                &self.data_dir.join("db.json"),
+            );
+            self.map_markers_loaded = true;
+        }
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Map data and pins");
+        ui.text_wrapped("Quest/item marker data is read from the same captured files as the original overlay. Interactive map rendering and in-game marker placement are in a later milestone.");
+        let quest_file = self
+            .data_dir
+            .join("maps")
+            .join("raw")
+            .join("expedition")
+            .join("quests.en.json");
+        let Some(markers) = &self.map_markers else {
+            ui.text_disabled("No captured quest map data found yet.");
+            ui.text_disabled(format!("Expected {}", quest_file.display()));
+            return;
+        };
+        ui.text(format!(
+            "{} maps · {} quests with marker metadata",
+            markers.maps.len(),
+            markers.quests.len()
+        ));
+        if let Some(db) = &self.db {
+            let c = self.current_character().cloned().unwrap_or_default();
+            let active = crate::quest_markers::active_quests(
+                Some(markers),
+                &self.pinned_ids(),
+                &c.tracked,
+                &c.done,
+            );
+            ui.text(format!("{} active tracked quests", active.len()));
+            for q in active {
+                if let Some(info) = markers.quests.get(&q.slug) {
+                    ui.bullet_text(format!(
+                        "{}. {} · {} map(s)",
+                        q.n,
+                        info.title,
+                        info.maps.len()
+                    ));
+                }
+            }
+            ui.spacing();
+            ui.text_disabled(format!("Local catalog: {} entries", db.records.len()));
+        }
+        ui.text_disabled(format!("Map pins saved: {}", self.prefs.map_pins.len()));
+        ui.text_disabled(format!(
+            "Drop chance filter: {}%",
+            (self.prefs.min_chance * 100.0).round()
+        ));
+    }
+
+    fn settings(&mut self, ui: &Ui) {
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Local data");
+        ui.text_wrapped(format!("Game data: {}", self.data_dir.display()));
+        ui.text(format!(
+            "Catalog records: {}",
+            self.db.as_ref().map(|d| d.records.len()).unwrap_or(0)
+        ));
+        ui.text(format!(
+            "Imported site progress: {}",
+            if self.imported.is_some() {
+                "loaded"
+            } else {
+                "not found"
+            }
+        ));
+        ui.text(format!(
+            "Journal sync records: {}",
+            self.local.characters.len()
+        ));
+        ui.text(format!("Preferences: {}", self.prefs_path.display()));
+
+        ui.spacing();
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Game configuration (read-only)");
+        if let Some(s) = &self.game_saves.settings {
+            ui.text(format!(
+                "Resolution: {}x{} · Mode: {} · Language: {}",
+                s.width.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                s.height
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                game_saves::mode_name(s.fullscreen_mode).unwrap_or("unknown"),
+                s.culture.as_deref().unwrap_or("unknown")
+            ));
+            for warning in game_saves::settings_warnings(Some(s)) {
+                ui.text_colored([1.0, 0.55, 0.32, 1.0], warning);
+            }
+        } else {
+            ui.text_disabled(
+                "Game settings save not found. The game files are only read, never modified.",
+            );
+        }
+        ui.spacing();
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Port status");
+        ui.bullet_text("Native Dear ImGui interface and local catalog search are active.");
+        ui.bullet_text("Quest progress and item counts are saved locally.");
+        ui.bullet_text(
+            "Capture, OCR sync, global hotkeys, and in-game marker layer are not active yet.",
+        );
+    }
+
+    fn character_picker(&mut self, ui: &Ui) {
+        self.ensure_character();
+        let chars: Vec<String> = self.progress.characters.keys().cloned().collect();
+        let current = self
+            .prefs
+            .character
+            .as_deref()
+            .unwrap_or(progress::LOCAL_CHARACTER);
+        if let Some(combo) = ui.begin_combo("Character", current) {
+            let mut selected = None;
+            for name in &chars {
+                let summary = self
+                    .progress
+                    .characters
+                    .get(name)
+                    .map(|c| c.done.len())
+                    .unwrap_or(0);
+                if ui
+                    .selectable_config(format!("{} · {summary} done", title_case(name)))
+                    .selected(name == current)
+                    .build()
+                {
+                    selected = Some(name.clone());
+                }
+            }
+            drop(combo);
+            if let Some(name) = selected {
+                self.prefs.character = Some(name);
+                self.save_prefs();
+            }
+        }
+    }
+
+    fn current_character(&self) -> Option<&CharacterProgress> {
+        let name = self
+            .prefs
+            .character
+            .as_deref()
+            .unwrap_or(progress::LOCAL_CHARACTER);
+        self.progress.characters.get(name)
+    }
+
+    fn ensure_character(&mut self) {
+        if self.progress.characters.is_empty() {
+            self.progress = progress::merge_progress(None, Some(&self.local), Some(&self.game));
+        }
+        let valid = self
+            .prefs
+            .character
+            .as_ref()
+            .is_some_and(|name| self.progress.characters.contains_key(name));
+        if valid {
+            return;
+        }
+        let selected = self
+            .progress
+            .characters
+            .iter()
+            .max_by_key(|(_, c)| c.done.len())
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| progress::LOCAL_CHARACTER.to_string());
+        self.prefs.character = Some(selected);
+        self.save_prefs();
+    }
+
+    fn pinned_ids(&self) -> Vec<String> {
+        let character = self
+            .prefs
+            .character
+            .as_deref()
+            .unwrap_or(progress::LOCAL_CHARACTER);
+        let mut out = self
+            .prefs
+            .pinned
+            .get(character)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(c) = self.progress.characters.get(character) {
+            for id in &c.tracked {
+                if !out.contains(id) {
+                    out.push(id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn toggle_pin(&mut self, id: &str) {
+        let Some(character) = self.prefs.character.clone() else {
+            return;
+        };
+        let pins = self.prefs.pinned.entry(character).or_default();
+        if let Some(i) = pins.iter().position(|v| v == id) {
+            pins.remove(i);
+        } else {
+            pins.push(id.to_string());
+        }
+        self.save_prefs();
+    }
+
+    fn refresh_progress(&mut self) {
+        self.progress =
+            progress::merge_progress(self.imported.as_ref(), Some(&self.local), Some(&self.game));
+        self.ensure_character();
+    }
+
+    fn save_prefs(&mut self) {
+        match write_json_atomic(&self.prefs_path, &self.prefs) {
+            Ok(()) => self.dirty_message = None,
+            Err(e) => self.dirty_message = Some(format!("Couldn't save preferences: {e}")),
+        }
+    }
+
+    fn save_local_progress(&mut self) {
+        match write_json_atomic(&self.local_progress_path, &self.local) {
+            Ok(()) => self.dirty_message = None,
+            Err(e) => self.dirty_message = Some(format!("Couldn't save progress: {e}")),
+        }
+    }
+}
+
+fn keep_rank(row: &KeepTabEntry) -> usize {
+    if row.quests.iter().any(|q| q.pinned) {
+        0
+    } else if row.quests.iter().any(|q| q.group == "story") {
+        1
+    } else {
+        2
+    }
+}
+
+fn item_title(db: &Database, path: &str) -> String {
+    db.record_by_path(path)
+        .map(|(_, r)| r.title.clone())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn title_case(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    let contents = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&contents).ok()
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?,
+    )?;
+    fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_dir::user_data_dir;
+
+    #[test]
+    fn default_preferences_have_safe_drop_filter_and_empty_progress() {
+        let prefs = NativePrefs::default();
+        assert_eq!(prefs.min_chance, 0.1);
+        assert_eq!(prefs.keep_tab(), KeepTab::All);
+    }
+
+    #[test]
+    fn atomic_json_round_trip() {
+        let path = user_data_dir().join(format!("test-{}-settings.json", std::process::id()));
+        let prefs = NativePrefs::default();
+        write_json_atomic(&path, &prefs).unwrap();
+        let loaded: NativePrefs = read_json(&path).unwrap();
+        assert_eq!(loaded.min_chance, prefs.min_chance);
+        let _ = fs::remove_file(path);
     }
 }

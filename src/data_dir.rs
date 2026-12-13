@@ -20,7 +20,7 @@ pub fn resolve_data_dir() -> PathBuf {
     }
     for candidate in ["data", "../HungerOverlay/data", "../../HungerOverlay/data"] {
         let p = PathBuf::from(candidate);
-        if p.join("db.json").exists() || p.exists() {
+        if p.join("db.json").exists() {
             return p;
         }
     }

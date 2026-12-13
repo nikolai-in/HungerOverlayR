@@ -247,7 +247,7 @@ impl Database {
 
     pub fn from_json_str(json: &str) -> Option<Self> {
         let raw: RawDatabase = serde_json::from_str(json).ok()?;
-        let section_Order = [
+        let section_order = [
             "professions",
             "quests",
             "recipes",
@@ -262,7 +262,7 @@ impl Database {
             "containers",
         ];
         let mut section_names = Vec::new();
-        for &known in &section_Order {
+        for &known in &section_order {
             if raw.sections.contains_key(known) {
                 section_names.push(known.to_string());
             }

@@ -68,8 +68,8 @@ pub fn score(cell: &[f32], icon: &[f32], w: &[f32]) -> f64 {
     let mut sw = 0.0f64;
     let mut sx = 0.0f64;
     let mut sy = 0.0f64;
-    for p in 0..(N * N) {
-        let k = w[p] as f64;
+    for (p, &weight) in w.iter().enumerate().take(N * N) {
+        let k = weight as f64;
         if k == 0.0 {
             continue;
         }
@@ -306,12 +306,10 @@ impl<'a> CellSampler<'a> {
             xs[i] = ((bx.x + i as f64 * sx).floor() as isize - self.x0).max(0) as usize;
             ys[i] = ((bx.y + i as f64 * sy).floor() as isize - self.y0).max(0) as usize;
         }
-        for j in 0..N {
-            let y0 = ys[j];
+        for (j, &y0) in ys.iter().enumerate() {
             let y1 = (y0 + 1)
                 .max((((bx.y + (j + 1) as f64 * sy).floor() as isize) - self.y0).max(0) as usize);
-            for i in 0..N {
-                let x0 = xs[i];
+            for (i, &x0) in xs.iter().enumerate() {
                 let x1 = (x0 + 1).max(
                     (((bx.x + (i + 1) as f64 * sx).floor() as isize) - self.x0).max(0) as usize,
                 );

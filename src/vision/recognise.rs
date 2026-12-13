@@ -227,11 +227,12 @@ impl Recogniser {
         };
 
         self.cache_order.retain(|&k| k != pos);
-        if self.cache.len() >= self.cache_size && !self.cache.contains_key(&pos) {
-            if !self.cache_order.is_empty() {
-                let oldest = self.cache_order.remove(0);
-                self.cache.remove(&oldest);
-            }
+        if self.cache.len() >= self.cache_size
+            && !self.cache.contains_key(&pos)
+            && !self.cache_order.is_empty()
+        {
+            let oldest = self.cache_order.remove(0);
+            self.cache.remove(&oldest);
         }
         self.cache_order.push(pos);
         self.cache.insert(

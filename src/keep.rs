@@ -111,7 +111,7 @@ pub fn item_name_index(items: &[Record]) -> Vec<(String, String)> {
         .filter(|i| i.title.chars().count() >= 4)
         .map(|i| (i.title.to_lowercase(), path_of_url(&i.url)))
         .collect();
-    list.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    list.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     list
 }
 

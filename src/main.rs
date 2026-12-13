@@ -1,18 +1,4 @@
-mod app;
-mod catalog;
-mod data_dir;
-mod db;
-mod focus;
-mod game_saves;
-mod image_path;
-mod journal;
-mod keep;
-mod map_capture;
-mod progress;
-mod quest_markers;
-mod updater;
-mod vision;
-mod window_bounds;
+use hunger_overlay_native::app::App;
 
 use std::{num::NonZeroU32, time::Instant};
 
@@ -44,7 +30,7 @@ fn main() {
     };
     let mut renderer =
         AutoRenderer::new(gl, &mut imgui).expect("failed to initialize ImGui renderer");
-    let mut app = app::App::default();
+    let mut app = App::load();
     let mut last_frame = Instant::now();
 
     #[allow(deprecated)]
