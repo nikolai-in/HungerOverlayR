@@ -326,7 +326,7 @@ Add-Type -TypeDefinition @"
 using System;using System.Runtime.InteropServices;
 public class WCap { [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out RECT r); [StructLayout(LayoutKind.Sequential)] public struct RECT{public int Left,Top,Right,Bottom;} }
 "@
-$p=Get-Process | Where-Object {$_.MainWindowTitle -eq $Title} | Select-Object -First 1
+$p=Get-Process | Where-Object {$_.MainWindowTitle.Trim() -eq $Title.Trim()} | Select-Object -First 1
 if(-not $p){exit 2}
 $r=New-Object WCap+RECT
 [WCap]::GetWindowRect($p.MainWindowHandle,[ref]$r)|Out-Null

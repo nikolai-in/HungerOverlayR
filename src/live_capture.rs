@@ -507,7 +507,15 @@ fn start_window_capture(
         window::Window,
     };
 
-    let window = Window::from_name(title).ok()?;
+    // The game window title is "Hunger  " (trailing spaces), so exact
+    // FindWindowW matching never succeeds; match trimmed titles instead,
+    // like platform::find_window_title and the Electron original.
+    let wanted = title.trim();
+    let window = Window::enumerate().ok()?.into_iter().find(|w| {
+        w.title()
+            .map(|t| t.trim().eq_ignore_ascii_case(wanted))
+            .unwrap_or(false)
+    })?;
     let capture_window = window;
     let settings = Settings::new(
         window,
