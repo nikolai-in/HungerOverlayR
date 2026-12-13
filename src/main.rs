@@ -86,9 +86,14 @@ fn main() {
             {
                 match window_event {
                     WindowEvent::CursorMoved { position, .. } => {
-                        let cursor = (position.x.round() as i32, position.y.round() as i32);
-                        cursor_pos = Some(cursor);
+                        // Winit cursor positions are relative to the client area.
+                        let local_cursor = (position.x.round() as i32, position.y.round() as i32);
+                        cursor_pos = Some(local_cursor);
                         if pointer_down && !app.click_through_enabled() {
+                            let screen_cursor = window
+                                .outer_position()
+                                .map(|outer| (outer.x + local_cursor.0, outer.y + local_cursor.1))
+                                .unwrap_or(local_cursor);
                             if let Some(gesture) = &pointer_gesture {
                                 if gesture.edges.any() {
                                     let scale = window.scale_factor().max(0.01);
@@ -98,7 +103,7 @@ fn main() {
                                         hunger_overlay_native::window_bounds::resized_bounds(
                                             gesture.start_bounds,
                                             gesture.start_cursor,
-                                            cursor,
+                                            screen_cursor,
                                             gesture.edges,
                                             min_width,
                                             min_height,
@@ -112,8 +117,8 @@ fn main() {
                                     ));
                                 } else if let Some(offset) = gesture.drag_offset {
                                     window.set_outer_position(PhysicalPosition::new(
-                                        cursor.0 - offset.0,
-                                        cursor.1 - offset.1,
+                                        screen_cursor.0 - offset.0,
+                                        screen_cursor.1 - offset.1,
                                     ));
                                 }
                             }
@@ -131,8 +136,9 @@ fn main() {
                                     if let Ok(outer) = window.outer_position() {
                                         let scale = window.scale_factor().max(0.01);
                                         let inner = window.inner_size();
-                                        let local_x = cursor.0 - outer.x;
-                                        let local_y = cursor.1 - outer.y;
+                                        // cursor_pos is already client-local.
+                                        let local_x = cursor.0;
+                                        let local_y = cursor.1;
                                         let threshold = (8.0 * scale).ceil() as i32;
                                         let edges =
                                             hunger_overlay_native::window_bounds::resize_edges(
@@ -159,7 +165,10 @@ fn main() {
                                         pointer_gesture = if edges.any() || drag_offset.is_some() {
                                             Some(PointerGesture {
                                                 edges,
-                                                start_cursor: cursor,
+                                                start_cursor: (
+                                                    outer.x + cursor.0,
+                                                    outer.y + cursor.1,
+                                                ),
                                                 start_bounds,
                                                 drag_offset,
                                             })
