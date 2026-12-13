@@ -350,6 +350,11 @@ fn main() {
                     if marker_visible {
                         if let Some(frame) = app.live_visible_frame() {
                             let [mw, mh] = [marker_size.0 as f32, marker_size.1 as f32];
+                            // The marker frame needs the marker window's size,
+                            // but display_size is shared with the main panel:
+                            // restore it right after rendering the marker
+                            // frame so the next main frame is unaffected.
+                            let main_display_size = imgui.io().display_size;
                             imgui.io_mut().display_size = [mw, mh];
                             let marker_ui = imgui.frame();
                             draw_markers(marker_ui, &frame);
@@ -377,6 +382,7 @@ fn main() {
                                     eprintln!("Marker buffer swap failed: {error}");
                                 }
                             }
+                            imgui.io_mut().display_size = main_display_size;
                         }
                     }
                 }
