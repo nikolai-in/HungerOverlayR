@@ -77,6 +77,16 @@ struct NativePrefs {
     font_scale: f32,
     #[serde(default)]
     bounds: Option<crate::window_bounds::Rect>,
+    #[serde(default)]
+    in_game_markers: bool,
+    #[serde(default)]
+    marker_pinned: bool,
+    #[serde(default)]
+    marker_story: bool,
+    #[serde(default)]
+    marker_repeat: bool,
+    #[serde(default)]
+    marker_done: bool,
 }
 
 impl Default for NativePrefs {
@@ -95,6 +105,11 @@ impl Default for NativePrefs {
             opacity: 1.0,
             font_scale: 1.0,
             bounds: None,
+            in_game_markers: false,
+            marker_pinned: true,
+            marker_story: true,
+            marker_repeat: true,
+            marker_done: false,
         }
     }
 }
@@ -146,6 +161,8 @@ pub struct App {
     click_through_changed: Option<bool>,
     game_window_found: bool,
     capture: Option<crate::capture::CaptureService>,
+    live: crate::live_capture::LiveCapture,
+    live_badges_dirty: bool,
     journal_status: Option<String>,
     hide_requested: bool,
     quit_requested: bool,
@@ -179,6 +196,8 @@ impl App {
         let game = game_saves::game_progress(&game_saves, raw_quests.as_ref());
         let merged = progress::merge_progress(imported.as_ref(), Some(&local), Some(&game));
 
+        let live_window_title = prefs.window_title.clone();
+        let live_data_dir = data_dir.clone();
         let startup_error = if db.is_none() {
             Some(format!(
                 "Couldn't load data/db.json from {}. Set HUNGER_OVERLAY_DATA to your HungerOverlay data folder.",
@@ -213,11 +232,16 @@ impl App {
             click_through_changed: None,
             game_window_found: false,
             capture: None,
+            live: crate::live_capture::LiveCapture::start(live_window_title, live_data_dir),
+            live_badges_dirty: true,
             journal_status: None,
             hide_requested: false,
             quit_requested: false,
         };
         app.ensure_character();
+        if app.prefs.in_game_markers {
+            app.live.enable();
+        }
         app.keep_tab = app.prefs.keep_tab();
         app.keep_hide_complete = app.prefs.keep_hide_complete;
         app
@@ -272,6 +296,73 @@ impl App {
         self.capture = Some(service);
     }
 
+    pub fn poll_live(&mut self) {
+        if self.prefs.in_game_markers && self.live_badges_dirty {
+            self.refresh_live_badges();
+        }
+    }
+
+    pub fn live_visible_frame(&self) -> Option<crate::markers::MarkerFrame> {
+        self.live.visible_frame()
+    }
+
+    pub fn live_status(&self) -> crate::live_capture::LiveCaptureStatus {
+        self.live.status()
+    }
+
+    fn marker_kinds(&self) -> keep::MarkerKinds {
+        keep::MarkerKinds {
+            pinned: self.prefs.marker_pinned,
+            story: self.prefs.marker_story,
+            repeat: self.prefs.marker_repeat,
+            done: self.prefs.marker_done,
+        }
+    }
+
+    fn refresh_live_badges(&mut self) {
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        let character = self.current_character().cloned().unwrap_or_default();
+        let quests: Vec<Record> = db.quests().cloned().collect();
+        let items: Vec<Record> = db.items().cloned().collect();
+        let pinned = self.pinned_ids();
+        let stock = self
+            .prefs
+            .character
+            .as_ref()
+            .and_then(|c| self.prefs.stock.get(c))
+            .cloned()
+            .unwrap_or_default();
+        let keep_map = keep::items_to_keep(
+            &quests,
+            &items,
+            &character.done,
+            &character.obj_done,
+            &pinned,
+        );
+        let badges = keep::badge_map(&keep_map, |path| stock.get(path).copied().unwrap_or(0));
+        self.live.set_config(crate::live_capture::LiveBadgeConfig {
+            badges,
+            kinds: self.marker_kinds(),
+        });
+        self.live_badges_dirty = false;
+    }
+
+    fn set_in_game_markers(&mut self, enabled: bool) {
+        self.prefs.in_game_markers = enabled;
+        self.save_prefs();
+        if enabled {
+            let title = self.prefs.window_title.clone();
+            self.live.set_window_title(&title);
+            self.live.enable();
+            self.live_badges_dirty = true;
+            self.refresh_live_badges();
+        } else {
+            self.live.disable();
+        }
+    }
+
     pub fn opacity(&self) -> f32 {
         self.prefs.opacity.clamp(0.3, 1.0)
     }
@@ -308,6 +399,7 @@ impl App {
     }
 
     pub fn draw(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+        self.poll_live();
         let display_size = ui.io().display_size;
         let _alpha = ui.push_style_var(StyleVar::Alpha(self.opacity()));
         ui.window("HUNGER Overlay")
@@ -987,6 +1079,7 @@ impl App {
             }
         }
         if stock_changed {
+            self.live_badges_dirty = true;
             self.save_prefs();
         }
         if let Some(index) = selected {
@@ -1182,6 +1275,38 @@ impl App {
             self.click_through_changed = Some(self.prefs.click_through);
             self.save_prefs();
         }
+        let mut in_game_markers = self.prefs.in_game_markers;
+        if ui.checkbox("In-game item markers", &mut in_game_markers) {
+            self.set_in_game_markers(in_game_markers);
+        }
+        if self.prefs.in_game_markers {
+            let mut pinned = self.prefs.marker_pinned;
+            if ui.checkbox("★ pinned badges", &mut pinned) {
+                self.prefs.marker_pinned = pinned;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            let mut story = self.prefs.marker_story;
+            if ui.checkbox("Story badges", &mut story) {
+                self.prefs.marker_story = story;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            let mut repeat = self.prefs.marker_repeat;
+            if ui.checkbox("Repeatable badges", &mut repeat) {
+                self.prefs.marker_repeat = repeat;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            let mut done = self.prefs.marker_done;
+            if ui.checkbox("✓ have enough badges", &mut done) {
+                self.prefs.marker_done = done;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            let status = self.live_status();
+            ui.text_disabled(status.message);
+        }
         ui.text_disabled(
             "Ctrl+Shift+H shows/hides the overlay · Ctrl+Shift+L toggles click-through",
         );
@@ -1191,6 +1316,10 @@ impl App {
         if ui.is_item_deactivated_after_edit() {
             self.prefs.window_title = self.prefs.window_title.trim().to_string();
             self.save_prefs();
+            if self.prefs.in_game_markers {
+                let title = self.prefs.window_title.clone();
+                self.live.set_window_title(&title);
+            }
         }
         ui.text(if self.game_window_found {
             format!(
@@ -1250,8 +1379,9 @@ impl App {
         ui.bullet_text("Native Dear ImGui interface and local catalog search are active.");
         ui.bullet_text("Quest progress and item counts are saved locally.");
         ui.bullet_text(
-            "Capture, OCR sync, global hotkeys, and in-game marker layer are not active yet.",
+            "Journal OCR sync and live in-game item markers are available from Settings.",
         );
+        ui.bullet_text("Interactive quest-map rendering over the game is still in progress.");
     }
 
     fn character_picker(&mut self, ui: &Ui) {
@@ -1282,6 +1412,7 @@ impl App {
             drop(combo);
             if let Some(name) = selected {
                 self.prefs.character = Some(name);
+                self.live_badges_dirty = true;
                 self.save_prefs();
             }
         }
@@ -1316,6 +1447,7 @@ impl App {
             .map(|(name, _)| name.clone())
             .unwrap_or_else(|| progress::LOCAL_CHARACTER.to_string());
         self.prefs.character = Some(selected);
+        self.live_badges_dirty = true;
         self.save_prefs();
     }
 
@@ -1351,6 +1483,7 @@ impl App {
         } else {
             pins.push(id.to_string());
         }
+        self.live_badges_dirty = true;
         self.save_prefs();
     }
 
@@ -1358,6 +1491,7 @@ impl App {
         self.progress =
             progress::merge_progress(self.imported.as_ref(), Some(&self.local), Some(&self.game));
         self.ensure_character();
+        self.live_badges_dirty = true;
     }
 
     fn save_prefs(&mut self) {
