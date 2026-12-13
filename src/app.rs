@@ -308,38 +308,32 @@ impl App {
     }
 
     pub fn draw(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        ui.window("HUNGER Overlay")
-            .size([340.0, 500.0], imgui::Condition::FirstUseEver)
-            .position([10.0, 10.0], imgui::Condition::FirstUseEver)
-            .resizable(true)
-            .build(|| {
-                self.header(ui);
-                ui.separator();
-                self.navigation(ui);
-                ui.separator();
+        self.header(ui);
+        ui.separator();
+        self.navigation(ui);
+        ui.separator();
 
-                if let Some(error) = &self.startup_error {
-                    ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
-                    return;
-                }
+        if let Some(error) = &self.startup_error {
+            ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
+            return;
+        }
 
-                if let Some(index) = self.selected {
-                    self.detail(ui, index, gl, images);
-                    return;
-                }
+        if let Some(index) = self.selected {
+            self.detail(ui, index, gl, images);
+            return;
+        }
 
-                match self.section {
-                    Section::Search => self.search(ui, gl, images),
-                    Section::Quests => self.quests(ui, gl, images),
-                    Section::Keep => self.keep_items(ui, gl, images),
-                    Section::Map => self.map(ui, gl, images),
-                    Section::Settings => self.settings(ui),
-                }
-                if let Some(message) = &self.dirty_message {
-                    ui.separator();
-                    ui.text_disabled(message);
-                }
-            });
+        match self.section {
+            Section::Search => self.search(ui, gl, images),
+            Section::Quests => self.quests(ui, gl, images),
+            Section::Keep => self.keep_items(ui, gl, images),
+            Section::Map => self.map(ui, gl, images),
+            Section::Settings => self.settings(ui),
+        }
+        if let Some(message) = &self.dirty_message {
+            ui.separator();
+            ui.text_disabled(message);
+        }
     }
 
     fn header(&mut self, ui: &Ui) {

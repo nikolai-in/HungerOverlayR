@@ -62,7 +62,6 @@ fn main() {
         }
     }
     let mut visible = true;
-    let mut window_opacity = app.opacity();
     let mut last_frame = Instant::now();
     let mut last_game_window_check = Instant::now() - Duration::from_secs(3);
 
@@ -101,7 +100,6 @@ fn main() {
                     last_game_window_check = Instant::now();
                 }
                 let font_scale = app.font_scale();
-                window_opacity = app.opacity();
                 imgui.io_mut().font_global_scale =
                     (1.0 / platform.hidpi_factor()) as f32 * font_scale;
                 if platform.prepare_frame(imgui.io_mut(), &window).is_ok() && visible {
@@ -120,9 +118,7 @@ fn main() {
                         width.max(1.0) as i32,
                         height.max(1.0) as i32,
                     );
-                    renderer
-                        .gl_context()
-                        .clear_color(0.0, 0.0, 0.0, window_opacity);
+                    renderer.gl_context().clear_color(0.0, 0.0, 0.0, 1.0);
                     renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
                 }
 
@@ -162,13 +158,7 @@ fn main() {
                 event: WindowEvent::Moved(pos),
                 ..
             } => {
-                let size = window.inner_size();
-                app.save_bounds(hunger_overlay_native::window_bounds::Rect {
-                    x: pos.x,
-                    y: pos.y,
-                    width: size.width as i32,
-                    height: size.height as i32,
-                });
+                let _ = pos;
             }
             Event::WindowEvent {
                 event: WindowEvent::Resized(size),
@@ -178,15 +168,6 @@ fn main() {
                     (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
                 {
                     surface.resize(&gl_context, width, height);
-                    let pos = window
-                        .outer_position()
-                        .unwrap_or(PhysicalPosition::new(0, 0));
-                    app.save_bounds(hunger_overlay_native::window_bounds::Rect {
-                        x: pos.x,
-                        y: pos.y,
-                        width: size.width as i32,
-                        height: size.height as i32,
-                    });
                 }
                 platform.handle_event(imgui.io_mut(), &window, &event);
             }
