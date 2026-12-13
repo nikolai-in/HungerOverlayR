@@ -15,13 +15,13 @@ use glutin::{
     display::{GetGlDisplay, GlDisplay},
     surface::{GlSurface, Surface, SurfaceAttributesBuilder, WindowSurface},
 };
-use imgui::{Context, FontSource};
+use imgui::{Context, FontSource, StyleColor};
 use imgui_glow_renderer::AutoRenderer;
 use imgui_winit_support::{winit, HiDpiMode, WinitPlatform};
 use raw_window_handle::HasWindowHandle;
 use winit::{
-    dpi::LogicalSize,
-    event::{ElementState, Event, WindowEvent},
+    dpi::{LogicalSize, PhysicalPosition},
+    event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
     window::{Window, WindowAttributes, WindowLevel},
 };
@@ -81,16 +81,6 @@ fn main() {
                     eprintln!("Couldn't change click-through: {error}");
                 }
             }
-            Event::WindowEvent {
-                event: WindowEvent::MouseInput { state, button, .. },
-                ..
-            } => {
-                if let Some(button) = platform::imgui_mouse_button(button) {
-                    imgui
-                        .io_mut()
-                        .add_mouse_button_event(button, state == ElementState::Pressed);
-                }
-            }
             Event::AboutToWait => {
                 let delay = if visible {
                     Duration::from_millis(16)
@@ -125,6 +115,15 @@ fn main() {
 
                 let ui = imgui.frame();
                 app.draw(ui, &gl_for_ui, &mut images);
+                if app.take_quit_requested() {
+                    target.exit();
+                    return;
+                }
+                if app.take_hide_requested() {
+                    visible = false;
+                    window.set_visible(false);
+                    return;
+                }
                 platform.prepare_render(ui, &window);
                 if let Some(enabled) = app.take_click_through_changed() {
                     if let Err(error) = platform::set_click_through(&window, enabled) {
@@ -172,8 +171,8 @@ fn create_window() -> (
         .build()
         .expect("failed to create event loop");
     let attributes = WindowAttributes::default()
-        .with_title("HUNGER Overlay — Rust")
-        .with_inner_size(LogicalSize::new(1000.0, 720.0))
+        .with_title("HUNGER Overlay")
+        .with_inner_size(LogicalSize::new(360.0, 520.0))
         .with_transparent(true)
         .with_decorations(false)
         .with_window_level(WindowLevel::AlwaysOnTop);
@@ -196,6 +195,14 @@ fn create_window() -> (
         )
         .expect("failed to create native window");
     let window = window.expect("window creation returned no window");
+    if let Some(monitor) = window.current_monitor() {
+        let origin = monitor.position();
+        let size = monitor.size();
+        window.set_outer_position(PhysicalPosition::new(
+            origin.x + size.width as i32 - 380,
+            origin.y + 80,
+        ));
+    }
 
     let raw_window = window
         .window_handle()
@@ -238,6 +245,24 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
     imgui
         .fonts()
         .add_font(&[FontSource::DefaultFontData { config: None }]);
+    {
+        let style = imgui.style_mut();
+        style.window_rounding = 8.0;
+        style.frame_rounding = 4.0;
+        style.window_border_size = 1.0;
+        style.window_padding = [10.0, 8.0];
+        style.frame_padding = [7.0, 4.0];
+        style.item_spacing = [6.0, 5.0];
+        style.colors[StyleColor::WindowBg as usize] = [0.055, 0.06, 0.065, 0.94];
+        style.colors[StyleColor::TitleBg as usize] = [0.045, 0.05, 0.055, 1.0];
+        style.colors[StyleColor::TitleBgActive as usize] = [0.045, 0.05, 0.055, 1.0];
+        style.colors[StyleColor::Border as usize] = [0.17, 0.18, 0.19, 1.0];
+        style.colors[StyleColor::FrameBg as usize] = [0.09, 0.10, 0.11, 1.0];
+        style.colors[StyleColor::FrameBgHovered as usize] = [0.13, 0.15, 0.17, 1.0];
+        style.colors[StyleColor::Button as usize] = [0.11, 0.12, 0.13, 1.0];
+        style.colors[StyleColor::ButtonHovered as usize] = [0.19, 0.21, 0.23, 1.0];
+        style.colors[StyleColor::ButtonActive as usize] = [0.24, 0.29, 0.33, 1.0];
+    }
     imgui.io_mut().font_global_scale = (1.0 / platform.hidpi_factor()) as f32;
 
     (platform, imgui)

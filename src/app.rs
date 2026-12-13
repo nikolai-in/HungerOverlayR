@@ -136,6 +136,10 @@ pub struct App {
     dirty_message: Option<String>,
     click_through_changed: Option<bool>,
     game_window_found: bool,
+    capture: Option<crate::capture::CaptureService>,
+    journal_status: Option<String>,
+    hide_requested: bool,
+    quit_requested: bool,
 }
 
 impl App {
@@ -193,11 +197,23 @@ impl App {
             dirty_message: None,
             click_through_changed: None,
             game_window_found: false,
+            capture: None,
+            journal_status: None,
+            hide_requested: false,
+            quit_requested: false,
         };
         app.ensure_character();
         app.keep_tab = app.prefs.keep_tab();
         app.keep_hide_complete = app.prefs.keep_hide_complete;
         app
+    }
+
+    pub fn take_hide_requested(&mut self) -> bool {
+        std::mem::take(&mut self.hide_requested)
+    }
+
+    pub fn take_quit_requested(&mut self) -> bool {
+        std::mem::take(&mut self.quit_requested)
     }
 
     pub fn click_through_enabled(&self) -> bool {
@@ -215,6 +231,32 @@ impl App {
         self.prefs.click_through
     }
 
+    fn sync_journal(&mut self) {
+        let character = self
+            .prefs
+            .character
+            .clone()
+            .unwrap_or_else(|| crate::progress::LOCAL_CHARACTER.to_string());
+        let title = self.prefs.window_title.clone();
+        let mut service = crate::capture::CaptureService::new(
+            &self.data_dir,
+            &self.local_progress_path,
+            &character,
+            &title,
+        );
+        let result = service.sync_journal();
+        self.journal_status = Some(result.message.clone());
+        if result.ok {
+            if let Ok(local) = fs::read_to_string(&self.local_progress_path) {
+                if let Ok(parsed) = serde_json::from_str::<LocalProgress>(&local) {
+                    self.local = parsed;
+                }
+            }
+            self.refresh_progress();
+        }
+        self.capture = Some(service);
+    }
+
     pub fn game_window_title(&self) -> &str {
         &self.prefs.window_title
     }
@@ -225,8 +267,8 @@ impl App {
 
     pub fn draw(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         ui.window("HUNGER Overlay")
-            .size([920.0, 650.0], Condition::FirstUseEver)
-            .position([24.0, 24.0], Condition::FirstUseEver)
+            .size([340.0, 500.0], Condition::FirstUseEver)
+            .position([10.0, 10.0], Condition::FirstUseEver)
             .resizable(true)
             .build(|| {
                 self.header(ui);
@@ -258,13 +300,13 @@ impl App {
             });
     }
 
-    fn header(&self, ui: &Ui) {
-        ui.text_colored([0.85, 0.91, 1.0, 1.0], "HUNGER Overlay");
+    fn header(&mut self, ui: &Ui) {
+        ui.text_colored([0.93, 0.88, 0.77, 1.0], "HUNGER");
         ui.same_line();
-        ui.text_disabled("native Rust / Dear ImGui port");
+        ui.text_colored([0.80, 0.62, 0.36, 1.0], "Overlay");
         if let Some(db) = &self.db {
             ui.same_line();
-            ui.text_disabled(format!("{} records", db.records.len()));
+            ui.text_disabled(format!("{} entries", db.records.len()));
         }
     }
 
@@ -568,6 +610,13 @@ impl App {
 
     fn quests(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         self.character_picker(ui);
+        if ui.button("Sync Journal") {
+            self.sync_journal();
+        }
+        ui.same_line();
+        if let Some(status) = &self.journal_status {
+            ui.text_disabled(status);
+        }
         let Some(db) = &self.db else {
             ui.text_disabled("Game data is unavailable.");
             return;

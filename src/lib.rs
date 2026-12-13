@@ -1,4 +1,5 @@
 pub mod app;
+pub mod capture;
 pub mod catalog;
 pub mod data_dir;
 pub mod db;
@@ -8,6 +9,7 @@ pub mod image_path;
 pub mod journal;
 pub mod keep;
 pub mod map_capture;
+pub mod ocr;
 pub mod platform;
 pub mod progress;
 pub mod quest_markers;
