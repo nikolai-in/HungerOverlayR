@@ -18,9 +18,9 @@ The native app now loads the existing local `data/db.json` and provides:
 - Journal capture/OCR modules, live-capture state, and in-game marker geometry.
 
 Core Rust modules also cover map-response indexing, map/quest spot data, item icon recognition,
-Journal text matching, Windows OCR integration, and updater version selection. The live capture
-loop and marker drawing window are under implementation; interactive map rendering and release
-packaging remain.
+Journal text matching, Windows OCR integration, live Windows frame capture, marker state, and
+updater version selection. The live capture loop and marker drawing window are under implementation;
+interactive map rendering and release packaging remain.
 
 The intended safety model stays the same as the original: an ordinary topmost window, no process
 injection, no DLL loading into the game, and no game-memory reads.
@@ -43,7 +43,7 @@ above the game once the native overlay/window integration is implemented.
 3. [x] Port quest/item progress and local preference persistence.
 4. [x] Add exact-title window discovery, global hotkeys, and click-through behavior.
 5. [x] Port font, opacity, resizing, bounds persistence, OCR matching, and marker state.
-6. [ ] Connect live frame capture, icon recognition, and the second marker window.
+6. [ ] Connect icon recognition and the second marker window to live frame capture.
 7. [ ] Finish interactive map rendering, performance validation, and Windows packaging.
 
 The source Electron project remains the behavioral reference. Large generated/game datasets are
