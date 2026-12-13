@@ -9,6 +9,8 @@ pub mod image_path;
 pub mod journal;
 pub mod keep;
 pub mod map_capture;
+pub mod marker_window;
+pub mod markers;
 pub mod ocr;
 pub mod platform;
 pub mod progress;
