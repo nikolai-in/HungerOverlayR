@@ -44,6 +44,7 @@ pub enum LiveCaptureCommand {
 enum LiveMessage {
     Command(LiveCaptureCommand),
     Frame(OwnedFrame),
+    Closed,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -79,6 +80,9 @@ impl LiveCapture {
                     recogniser: None,
                     capture_control: None,
                     game_window: None,
+                    game_in_front: true,
+                    front_candidate: None,
+                    last_frame_at: None,
                     last_start_attempt: Instant::now() - Duration::from_secs(3),
                     tx: handler_tx,
                     status: thread_status,
@@ -195,6 +199,9 @@ struct Supervisor {
     recogniser: Option<Recogniser>,
     capture_control: Option<CaptureHandle>,
     game_window: Option<GameWindow>,
+    game_in_front: bool,
+    front_candidate: Option<(bool, Instant)>,
+    last_frame_at: Option<Instant>,
     last_start_attempt: Instant,
     tx: mpsc::SyncSender<LiveMessage>,
     status: Arc<Mutex<LiveCaptureStatus>>,
@@ -210,6 +217,9 @@ impl Supervisor {
                     if self.enabled && self.capture_control.is_none() && self.config.is_some() {
                         self.try_start_capture();
                     }
+                    if self.enabled {
+                        self.check_stall();
+                    }
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -217,12 +227,14 @@ impl Supervisor {
 
             match message {
                 LiveMessage::Command(command) => self.handle_command(command),
+                LiveMessage::Closed => self.handle_closed(),
                 LiveMessage::Frame(frame) => {
                     let mut latest = frame;
                     while let Ok(next) = rx.try_recv() {
                         match next {
                             LiveMessage::Frame(frame) => latest = frame,
                             LiveMessage::Command(command) => self.handle_command(command),
+                            LiveMessage::Closed => self.handle_closed(),
                         }
                     }
                     if self.enabled {
@@ -331,7 +343,61 @@ impl Supervisor {
         self.game_window = None;
     }
 
+    fn handle_closed(&mut self) {
+        // The capture session ended (game closed, window destroyed, or the
+        // session was invalidated). Drop the dead control so the retry loop
+        // in run() starts a fresh session.
+        self.stop_capture();
+        self.last_frame_at = None;
+        self.front_candidate = None;
+        self.controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if self.enabled {
+            self.last_start_attempt = Instant::now() - Duration::from_secs(3);
+            self.set_status(
+                true,
+                false,
+                format!("Looking for the game window titled \"{}\"...", self.title),
+            );
+        }
+    }
+
+    fn check_stall(&mut self) {
+        let Some(last) = self.last_frame_at else {
+            return;
+        };
+        if last.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        // Frames stopped (game minimised or not drawing): take stale badges
+        // off screen, but keep the session; it resumes when drawing does.
+        {
+            let mut controller = self.controller.lock().unwrap_or_else(|e| e.into_inner());
+            if controller.frame().is_some() {
+                controller.clear();
+                drop(controller);
+                self.set_status(true, true, "Game minimised or not drawing; waiting...");
+            }
+        }
+        if last.elapsed() >= Duration::from_secs(10) && self.capture_control.is_some() {
+            // Long stall: if the game window is gone entirely, end the
+            // session so the search for a (new) window can begin.
+            if !crate::platform::find_window_title(&self.title) {
+                self.stop_capture();
+                self.last_frame_at = None;
+                self.set_status(
+                    true,
+                    false,
+                    format!("Looking for the game window titled \"{}\"...", self.title),
+                );
+            }
+        }
+    }
+
     fn process_frame(&mut self, frame: OwnedFrame) {
+        self.last_frame_at = Some(Instant::now());
         let (Some(index), Some(recogniser), Some(config)) = (
             self.index.as_ref(),
             self.recogniser.as_mut(),
@@ -343,18 +409,44 @@ impl Supervisor {
             return;
         }
 
+        // Focus state, mirroring the Electron original: our own windows in
+        // front don't count (the watcher leaves the state as it was), and a
+        // change must persist briefly before it flips anything, so a single
+        // flapping frame can't flash the marker layer on and off.
         #[cfg(windows)]
-        let foreground = self
-            .game_window
-            .as_ref()
-            .map(|window| {
-                windows_capture::window::Window::foreground()
-                    .map(|foreground| &foreground == window)
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
+        let raw_in_front: Option<bool> = self.game_window.as_ref().and_then(|window| {
+            let foreground = windows_capture::window::Window::foreground().ok()?;
+            if &foreground == window {
+                Some(true)
+            } else if foreground.process_id().ok() == Some(std::process::id()) {
+                None
+            } else {
+                Some(false)
+            }
+        });
         #[cfg(not(windows))]
-        let foreground = true;
+        let raw_in_front: Option<bool> = Some(true);
+
+        if let Some(raw) = raw_in_front {
+            if raw == self.game_in_front {
+                self.front_candidate = None;
+            } else {
+                let sustained = match self.front_candidate {
+                    Some((candidate, since)) if candidate == raw => {
+                        since.elapsed() >= Duration::from_millis(250)
+                    }
+                    _ => {
+                        self.front_candidate = Some((raw, Instant::now()));
+                        false
+                    }
+                };
+                if sustained {
+                    self.game_in_front = raw;
+                    self.front_candidate = None;
+                }
+            }
+        }
+        let foreground = self.game_in_front;
 
         {
             let mut controller = self.controller.lock().unwrap_or_else(|e| e.into_inner());
@@ -489,6 +581,7 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
+        let _ = self.sender.try_send(LiveMessage::Closed);
         Ok(())
     }
 }
