@@ -85,7 +85,7 @@ impl Default for NativePrefs {
             keep_tab: "all".to_string(),
             keep_hide_complete: false,
             click_through: false,
-            window_title: "HUNGER".to_string(),
+            window_title: "Hunger".to_string(),
         }
     }
 }
