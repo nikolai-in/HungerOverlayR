@@ -1,0 +1,112 @@
+// Where the overlay window opens. Saved bounds are kept only while enough of the window lands on a
+// connected display; otherwise (monitor unplugged or rearranged) it falls back to the default spot
+// at the top right of the primary display.
+use serde::{Deserialize, Serialize};
+
+const MIN_VISIBLE: i32 = 80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+fn overlap_of(a: Rect, b: Rect) -> (i32, i32) {
+    let w = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+    let h = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+    (w, h)
+}
+
+pub fn default_bounds(work_area: Rect) -> Rect {
+    Rect {
+        width: 360,
+        height: 520,
+        x: work_area.x + work_area.width - 380,
+        y: work_area.y + 80,
+    }
+}
+
+pub fn pick_bounds(saved: Option<Rect>, work_areas: &[Rect], primary: Rect) -> Rect {
+    let Some(saved) = saved else {
+        return default_bounds(primary);
+    };
+    if saved.width <= 0 || saved.height <= 0 {
+        return default_bounds(primary);
+    }
+    let visible = work_areas.iter().any(|&area| {
+        let (w, h) = overlap_of(saved, area);
+        w >= MIN_VISIBLE.min(saved.width) && h >= MIN_VISIBLE.min(saved.height)
+    });
+    if visible {
+        saved
+    } else {
+        default_bounds(primary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRIMARY: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 3440,
+        height: 1400,
+    };
+    const LEFT: Rect = Rect {
+        x: -1440,
+        y: -547,
+        width: 1440,
+        height: 2520,
+    };
+
+    #[test]
+    fn no_saved_bounds_opens_at_the_default_spot() {
+        assert_eq!(
+            pick_bounds(None, &[PRIMARY], PRIMARY),
+            default_bounds(PRIMARY)
+        );
+    }
+
+    #[test]
+    fn saved_bounds_on_a_connected_secondary_display_are_kept() {
+        let saved = Rect {
+            x: -735,
+            y: 1026,
+            width: 463,
+            height: 740,
+        };
+        assert_eq!(pick_bounds(Some(saved), &[PRIMARY, LEFT], PRIMARY), saved);
+    }
+
+    #[test]
+    fn saved_bounds_on_a_display_that_is_gone_fall_back_to_primary() {
+        let saved = Rect {
+            x: -735,
+            y: 1026,
+            width: 463,
+            height: 740,
+        };
+        assert_eq!(
+            pick_bounds(Some(saved), &[PRIMARY], PRIMARY),
+            default_bounds(PRIMARY)
+        );
+    }
+
+    #[test]
+    fn window_with_only_a_sliver_on_screen_falls_back() {
+        let saved = Rect {
+            x: 3420,
+            y: 100,
+            width: 400,
+            height: 500,
+        };
+        assert_eq!(
+            pick_bounds(Some(saved), &[PRIMARY], PRIMARY),
+            default_bounds(PRIMARY)
+        );
+    }
+}

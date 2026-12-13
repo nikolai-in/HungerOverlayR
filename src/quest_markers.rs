@@ -1,0 +1,1121 @@
+// Quest markers, container spots, and item spots from data/maps/raw and data/db.json.
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    path::Path,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::db::RawDatabase;
+
+const HOW: [&str; 4] = ["objective", "container", "gather", "placed"];
+
+pub const PALETTE: [[f32; 4]; 10] = [
+    [0.914, 0.455, 0.369, 1.0], // #e9745e
+    [0.369, 0.773, 0.914, 1.0], // #5ec5e9
+    [0.494, 0.851, 0.341, 1.0], // #7ed957
+    [0.780, 0.490, 1.000, 1.0], // #c77dff
+    [1.000, 0.624, 0.263, 1.0], // #ff9f43
+    [0.306, 0.800, 0.639, 1.0], // #4ecca3
+    [0.957, 0.773, 0.259, 1.0], // #f4c542
+    [0.941, 0.384, 0.573, 1.0], // #f06292
+    [0.631, 0.533, 0.498, 1.0], // #a1887f
+    [0.149, 0.776, 0.855, 1.0], // #26c6da
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MapInfo {
+    pub key: String,
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub w: f64,
+    pub h: f64,
+    pub image: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MapQuestObjective {
+    pub okey: Option<String>,
+    pub label: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub count: Option<i32>,
+    #[serde(default)]
+    pub optional: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MapQuestInfo {
+    pub id: String,
+    pub title: String,
+    pub giver: Option<String>,
+    pub kind: Option<String>,
+    pub maps: Vec<String>,
+    pub objectives: Vec<MapQuestObjective>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestSpot {
+    pub okey: Option<String>,
+    pub x: f64,
+    pub y: f64,
+    pub how: String,
+    pub chance: Option<f64>,
+    pub source: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointXY {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContainerEntry {
+    pub label: String,
+    pub img: Option<String>,
+    pub spots: BTreeMap<String, Vec<PointXY>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ItemFixedSpot {
+    pub x: i32,
+    pub y: i32,
+    pub how: String,
+    pub chance: Option<f64>,
+    pub source: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ItemDrop {
+    pub ns: String,
+    pub chance: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ItemSpotEntry {
+    pub label: String,
+    pub img: Option<String>,
+    pub spots: BTreeMap<String, Vec<ItemFixedSpot>>,
+    pub drops: Vec<ItemDrop>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuestMarkersData {
+    pub build: Option<String>,
+    pub maps: Vec<MapInfo>,
+    pub quests: BTreeMap<String, MapQuestInfo>,
+    pub markers: BTreeMap<String, BTreeMap<String, Vec<QuestSpot>>>,
+    pub containers: BTreeMap<String, ContainerEntry>,
+    pub items: BTreeMap<String, ItemSpotEntry>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawQuestsFile {
+    pub pack_version: Option<String>,
+    #[serde(default)]
+    pub maps: Vec<RawMapDef>,
+    #[serde(default)]
+    pub quests: BTreeMap<String, RawQuestDef>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawMapDef {
+    pub key: String,
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub w: f64,
+    pub h: f64,
+    pub image: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawQuestDef {
+    pub slug: String,
+    pub title: String,
+    pub giver: Option<String>,
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub maps: Vec<String>,
+    #[serde(default)]
+    pub objectives: Vec<MapQuestObjective>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawGeoFile {
+    #[serde(default)]
+    pub obj: BTreeMap<String, Vec<Vec<Value>>>,
+    #[serde(default)]
+    pub pl: BTreeMap<String, Vec<Vec<Value>>>,
+    #[serde(default)]
+    pub s: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawStrFile {
+    #[serde(default)]
+    pub s: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawContainerDef {
+    pub label: String,
+    pub ns: Option<String>,
+    pub img: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawLooseItem {
+    pub slug: Option<String>,
+    pub prob: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawPoint {
+    pub x: f64,
+    pub y: f64,
+    pub point_type: Option<String>,
+    pub container_type: Option<String>,
+    pub item_slug: Option<String>,
+    pub loot_table: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawPointsFile {
+    #[serde(default)]
+    pub containers: BTreeMap<String, RawContainerDef>,
+    #[serde(rename = "loosePool", default)]
+    pub loose_pool: BTreeMap<String, Vec<RawLooseItem>>,
+    #[serde(default)]
+    pub points: Vec<RawPoint>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RawQuestMarkerFiles {
+    pub quests: RawQuestsFile,
+    pub geo: BTreeMap<String, RawGeoFile>,
+    pub str_files: BTreeMap<String, RawStrFile>,
+    pub points: BTreeMap<i64, RawPointsFile>,
+    pub db: Option<RawDatabase>,
+}
+
+fn clean_image(img: Option<&str>) -> Option<String> {
+    img.map(|s| s.split('?').next().unwrap_or(s).to_string())
+}
+
+pub fn load_quest_markers(raw_dir: &Path, db_file: &Path) -> Option<QuestMarkersData> {
+    let exp_dir = raw_dir.join("expedition");
+    let quests_str = fs::read_to_string(exp_dir.join("quests.en.json")).ok()?;
+    let quests: RawQuestsFile = serde_json::from_str(&quests_str).ok()?;
+    if quests.maps.is_empty() {
+        return None;
+    }
+    let mut geo = BTreeMap::new();
+    let mut str_files = BTreeMap::new();
+    let mut points = BTreeMap::new();
+    for m in &quests.maps {
+        if let Ok(s) = fs::read_to_string(exp_dir.join(format!("geo.{}.json", m.key))) {
+            if let Ok(g) = serde_json::from_str::<RawGeoFile>(&s) {
+                geo.insert(m.key.clone(), g);
+            }
+        }
+        if let Ok(s) = fs::read_to_string(exp_dir.join(format!("str.{}.en.json", m.key))) {
+            if let Ok(st) = serde_json::from_str::<RawStrFile>(&s) {
+                str_files.insert(m.key.clone(), st);
+            }
+        }
+        if let Ok(s) = fs::read_to_string(raw_dir.join("points").join(format!("{}.json", m.id))) {
+            if let Ok(pt) = serde_json::from_str::<RawPointsFile>(&s) {
+                points.insert(m.id, pt);
+            }
+        }
+    }
+    let db = fs::read_to_string(db_file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<RawDatabase>(&s).ok());
+    Some(build_quest_markers(&RawQuestMarkerFiles {
+        quests,
+        geo,
+        str_files,
+        points,
+        db,
+    }))
+}
+
+pub fn build_quest_markers(files: &RawQuestMarkerFiles) -> QuestMarkersData {
+    let q = &files.quests;
+    let maps: Vec<MapInfo> = q
+        .maps
+        .iter()
+        .map(|m| MapInfo {
+            key: m.key.clone(),
+            id: m.id,
+            slug: m.slug.clone(),
+            name: m.name.clone(),
+            w: m.w,
+            h: m.h,
+            image: clean_image(m.image.as_deref()),
+        })
+        .collect();
+    let mut quests = BTreeMap::new();
+    let mut slug_by_id = HashMap::new();
+    for (id, x) in &q.quests {
+        slug_by_id.insert(id.clone(), x.slug.clone());
+        let quest_maps = x
+            .maps
+            .iter()
+            .filter_map(|k| maps.iter().find(|m| &m.key == k).map(|m| m.slug.clone()))
+            .collect();
+        quests.insert(
+            x.slug.clone(),
+            MapQuestInfo {
+                id: id.clone(),
+                title: x.title.clone(),
+                giver: x.giver.clone(),
+                kind: x.kind.clone(),
+                maps: quest_maps,
+                objectives: x.objectives.clone(),
+            },
+        );
+    }
+
+    let mut markers: BTreeMap<String, BTreeMap<String, Vec<QuestSpot>>> = BTreeMap::new();
+    for m in &maps {
+        let Some(geo) = files.geo.get(&m.key) else {
+            continue;
+        };
+        let names: &[String] = files
+            .str_files
+            .get(&m.key)
+            .map(|st| st.s.as_slice())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&geo.s);
+        let by_quest = markers.entry(m.slug.clone()).or_default();
+        let mut seen = HashSet::new();
+
+        for (okey, spots) in &geo.obj {
+            let quest_slug = okey.split('|').next().unwrap_or("").to_string();
+            for t in spots {
+                let x = t.first().and_then(Value::as_f64).unwrap_or(0.0);
+                let y = t.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+                let how_idx = t.get(2).and_then(Value::as_u64).unwrap_or(0) as usize;
+                let how = HOW.get(how_idx).copied().unwrap_or("objective").to_string();
+                let chance = t
+                    .get(3)
+                    .and_then(Value::as_f64)
+                    .filter(|_| how_idx != 0)
+                    .map(|c| c / 1000.0);
+                let source = t
+                    .get(4)
+                    .and_then(Value::as_u64)
+                    .and_then(|idx| names.get(idx as usize).cloned());
+                let key = format!("{quest_slug}|{okey}|{x}|{y}");
+                if seen.insert(key) {
+                    by_quest
+                        .entry(quest_slug.clone())
+                        .or_default()
+                        .push(QuestSpot {
+                            okey: Some(okey.clone()),
+                            x,
+                            y,
+                            how,
+                            chance,
+                            source,
+                        });
+                }
+            }
+        }
+        for (quest_id, spots) in &geo.pl {
+            let Some(quest_slug) = slug_by_id.get(quest_id) else {
+                continue;
+            };
+            for t in spots {
+                let x = t.first().and_then(Value::as_f64).unwrap_or(0.0);
+                let y = t.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+                let source = t
+                    .get(2)
+                    .and_then(Value::as_u64)
+                    .and_then(|idx| names.get(idx as usize).cloned());
+                let key = format!("{quest_slug}|null|{x}|{y}");
+                if seen.insert(key) {
+                    by_quest
+                        .entry(quest_slug.clone())
+                        .or_default()
+                        .push(QuestSpot {
+                            okey: None,
+                            x,
+                            y,
+                            how: "place".to_string(),
+                            chance: None,
+                            source,
+                        });
+                }
+            }
+        }
+    }
+
+    let containers = build_container_spots(&files.points, &maps);
+    let items = build_item_spots(&files.points, &maps, files.db.as_ref());
+    QuestMarkersData {
+        build: q.pack_version.clone(),
+        maps,
+        quests,
+        markers,
+        containers,
+        items,
+    }
+}
+
+pub fn build_container_spots(
+    points: &BTreeMap<i64, RawPointsFile>,
+    maps: &[MapInfo],
+) -> BTreeMap<String, ContainerEntry> {
+    let mut out: BTreeMap<String, ContainerEntry> = BTreeMap::new();
+    for m in maps {
+        let Some(p) = points.get(&m.id) else {
+            continue;
+        };
+        if p.points.is_empty() || p.containers.is_empty() {
+            continue;
+        }
+        for pt in &p.points {
+            let Some(ct) = &pt.container_type else {
+                continue;
+            };
+            let Some(c) = p.containers.get(ct) else {
+                continue;
+            };
+            let Some(ns) = &c.ns else {
+                continue;
+            };
+            if ns.is_empty() {
+                continue;
+            }
+            let e = out.entry(ns.clone()).or_insert_with(|| ContainerEntry {
+                label: c.label.clone(),
+                img: clean_image(c.img.as_deref()),
+                spots: BTreeMap::new(),
+            });
+            e.spots.entry(m.slug.clone()).or_default().push(PointXY {
+                x: pt.x.round() as i32,
+                y: pt.y.round() as i32,
+            });
+        }
+    }
+    out
+}
+
+pub fn build_item_spots(
+    points: &BTreeMap<i64, RawPointsFile>,
+    maps: &[MapInfo],
+    db: Option<&RawDatabase>,
+) -> BTreeMap<String, ItemSpotEntry> {
+    let mut out: BTreeMap<String, ItemSpotEntry> = BTreeMap::new();
+    if let Some(db) = db {
+        for sec in ["gathering", "items"] {
+            if let Some(records) = db.sections.get(sec) {
+                for r in records {
+                    let e = out.entry(r.id.clone()).or_insert_with(|| ItemSpotEntry {
+                        label: r.id.clone(),
+                        img: None,
+                        spots: BTreeMap::new(),
+                        drops: Vec::new(),
+                    });
+                    e.label = r.title.clone();
+                    if let Some(im) = clean_image(r.image.as_deref()) {
+                        e.img = Some(im);
+                    }
+                    if r.section != "items" && sec != "items" {
+                        continue;
+                    }
+                    if let Some(obtain) = r.tabs.get("Obtain") {
+                        for (k, list) in obtain {
+                            if !k.contains("Containers") {
+                                continue;
+                            }
+                            for c in list {
+                                let ns = c.href.as_deref().and_then(extract_container_slug);
+                                let pct = c.odds.as_ref().and_then(|o| o.pct);
+                                if let (Some(ns), Some(pct)) = (ns, pct) {
+                                    let chance = (pct * 100.0).round() / 10000.0;
+                                    e.drops.push(ItemDrop { ns, chance });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for m in maps {
+        let Some(p) = points.get(&m.id) else {
+            continue;
+        };
+        for pt in &p.points {
+            let mut add = |slug: Option<&str>, how: &str, chance: Option<f64>| {
+                let Some(slug) = slug.filter(|s| !s.is_empty()) else {
+                    return;
+                };
+                let e = out
+                    .entry(slug.to_string())
+                    .or_insert_with(|| ItemSpotEntry {
+                        label: slug.to_string(),
+                        img: None,
+                        spots: BTreeMap::new(),
+                        drops: Vec::new(),
+                    });
+                e.spots
+                    .entry(m.slug.clone())
+                    .or_default()
+                    .push(ItemFixedSpot {
+                        x: pt.x.round() as i32,
+                        y: pt.y.round() as i32,
+                        how: how.to_string(),
+                        chance,
+                        source: None,
+                    });
+            };
+            match pt.point_type.as_deref() {
+                Some("harvest") => add(pt.item_slug.as_deref(), "gather", None),
+                Some("key") => add(pt.item_slug.as_deref(), "key", None),
+                Some("loose") => {
+                    let pool = pt
+                        .loot_table
+                        .as_deref()
+                        .and_then(|lt| p.loose_pool.get(lt))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    for it in pool {
+                        add(it.slug.as_deref(), "loose", it.prob);
+                    }
+                    if let Some(item_slug) = pt.item_slug.as_deref() {
+                        if !pool.iter().any(|it| it.slug.as_deref() == Some(item_slug)) {
+                            add(Some(item_slug), "loose", None);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    out.retain(|_, e| !e.drops.is_empty() || !e.spots.is_empty());
+    out
+}
+
+fn extract_container_slug(href: &str) -> Option<String> {
+    let rest = href.strip_prefix("/containers/")?;
+    let slug = rest.split(['/', '?', '#']).next()?;
+    if slug.is_empty() {
+        None
+    } else {
+        Some(slug.to_string())
+    }
+}
+
+pub fn item_pin(slug: &str) -> String {
+    format!("item:{slug}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinInfo {
+    pub kind: String, // "item" | "box"
+    pub label: String,
+    pub img: Option<String>,
+}
+
+pub fn pin_info(data: &QuestMarkersData, pin: &str) -> Option<PinInfo> {
+    if let Some(slug) = pin.strip_prefix("item:") {
+        let e = data.items.get(slug)?;
+        Some(PinInfo {
+            kind: "item".to_string(),
+            label: e.label.clone(),
+            img: e.img.clone(),
+        })
+    } else {
+        let c = data.containers.get(pin)?;
+        Some(PinInfo {
+            kind: "box".to_string(),
+            label: c.label.clone(),
+            img: c.img.clone(),
+        })
+    }
+}
+
+pub fn pin_spots(
+    data: &QuestMarkersData,
+    map_slug: &str,
+    pin: &str,
+    min_chance: f64,
+) -> Vec<ItemFixedSpot> {
+    if let Some(slug) = pin.strip_prefix("item:") {
+        data.items
+            .get(slug)
+            .and_then(|e| e.spots.get(map_slug))
+            .map(|list| {
+                list.iter()
+                    .filter(|s| s.chance.is_none_or(|c| c >= min_chance))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        data.containers
+            .get(pin)
+            .and_then(|c| c.spots.get(map_slug))
+            .map(|list| {
+                list.iter()
+                    .map(|s| ItemFixedSpot {
+                        x: s.x,
+                        y: s.y,
+                        how: "box".to_string(),
+                        chance: None,
+                        source: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropSource {
+    pub ns: String,
+    pub label: String,
+    pub img: Option<String>,
+    pub chance: f64,
+    pub spots: usize,
+}
+
+pub fn drop_sources(
+    data: &QuestMarkersData,
+    map_slug: &str,
+    slug: &str,
+    min_chance: f64,
+) -> Vec<DropSource> {
+    let Some(item) = data.items.get(slug) else {
+        return Vec::new();
+    };
+    let mut out: Vec<DropSource> = item
+        .drops
+        .iter()
+        .filter_map(|d| {
+            if d.chance < min_chance {
+                return None;
+            }
+            let c = data.containers.get(&d.ns)?;
+            let count = c.spots.get(map_slug)?.len();
+            if count == 0 {
+                return None;
+            }
+            Some(DropSource {
+                ns: d.ns.clone(),
+                label: c.label.clone(),
+                img: c.img.clone(),
+                chance: d.chance,
+                spots: count,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.chance
+            .partial_cmp(&a.chance)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedLootHere {
+    pub slug: String,
+    pub label: String,
+    pub img: Option<String>,
+    pub spots: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorthContainerBox {
+    pub ns: String,
+    pub label: String,
+    pub img: Option<String>,
+    pub items: Vec<String>,
+    pub spots: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorthLooting {
+    pub here: Vec<FixedLootHere>,
+    pub boxes: Vec<WorthContainerBox>,
+}
+
+pub fn worth_looting(
+    data: &QuestMarkersData,
+    map_slug: &str,
+    slugs: &[String],
+    min_chance: f64,
+) -> WorthLooting {
+    let ok = |c: Option<f64>| c.is_none_or(|v| v >= min_chance);
+    let mut here = Vec::new();
+    let mut boxes: Vec<WorthContainerBox> = Vec::new();
+    for slug in slugs {
+        let Some(e) = data.items.get(slug) else {
+            continue;
+        };
+        let fixed_count = e
+            .spots
+            .get(map_slug)
+            .map(|s| s.iter().filter(|x| ok(x.chance)).count())
+            .unwrap_or(0);
+        if fixed_count > 0 {
+            here.push(FixedLootHere {
+                slug: slug.clone(),
+                label: e.label.clone(),
+                img: e.img.clone(),
+                spots: fixed_count,
+            });
+        }
+        for d in &e.drops {
+            if !ok(Some(d.chance)) {
+                continue;
+            }
+            let Some(c) = data.containers.get(&d.ns) else {
+                continue;
+            };
+            let n = c.spots.get(map_slug).map(Vec::len).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            if let Some(existing) = boxes.iter_mut().find(|b| b.ns == d.ns) {
+                if !existing.items.contains(&e.label) {
+                    existing.items.push(e.label.clone());
+                }
+            } else {
+                boxes.push(WorthContainerBox {
+                    ns: d.ns.clone(),
+                    label: c.label.clone(),
+                    img: c.img.clone(),
+                    items: vec![e.label.clone()],
+                    spots: n,
+                });
+            }
+        }
+    }
+    boxes.sort_by(|a, b| {
+        b.items
+            .len()
+            .cmp(&a.items.len())
+            .then_with(|| b.spots.cmp(&a.spots))
+    });
+    WorthLooting { here, boxes }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PinnedGroup {
+    pub pin: String,
+    pub kind: String,
+    pub label: String,
+    pub img: Option<String>,
+    pub x: f64,
+    pub y: f64,
+    pub spots: Vec<ItemFixedSpot>,
+}
+
+pub fn pinned_for(
+    data: &QuestMarkersData,
+    map_slug: &str,
+    pins: &[String],
+    min_chance: f64,
+    radius: f64,
+) -> Vec<PinnedGroup> {
+    let mut out = Vec::new();
+    for pin in pins {
+        let Some(info) = pin_info(data, pin) else {
+            continue;
+        };
+        let spots = pin_spots(data, map_slug, pin, min_chance);
+        if info.kind == "box" {
+            for s in spots {
+                out.push(PinnedGroup {
+                    pin: pin.clone(),
+                    kind: info.kind.clone(),
+                    label: info.label.clone(),
+                    img: info.img.clone(),
+                    x: s.x as f64,
+                    y: s.y as f64,
+                    spots: vec![s],
+                });
+            }
+            continue;
+        }
+        let mut groups: Vec<PinnedGroup> = Vec::new();
+        for s in spots {
+            let sx = s.x as f64;
+            let sy = s.y as f64;
+            if let Some(g) = groups
+                .iter_mut()
+                .find(|c| (c.x - sx).hypot(c.y - sy) <= radius)
+            {
+                g.spots.push(s);
+                let len = g.spots.len() as f64;
+                g.x = g.spots.iter().map(|p| p.x as f64).sum::<f64>() / len;
+                g.y = g.spots.iter().map(|p| p.y as f64).sum::<f64>() / len;
+            } else {
+                groups.push(PinnedGroup {
+                    pin: pin.clone(),
+                    kind: info.kind.clone(),
+                    label: info.label.clone(),
+                    img: info.img.clone(),
+                    x: sx,
+                    y: sy,
+                    spots: vec![s],
+                });
+            }
+        }
+        out.extend(groups);
+    }
+    out
+}
+
+pub fn format_pct(c: f64) -> String {
+    if c < 0.1 {
+        format!("{:.1} %", c * 100.0)
+    } else {
+        format!("{:.0} %", c * 100.0)
+    }
+}
+
+pub fn pin_lines(g: &PinnedGroup) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in &g.spots {
+        let base = s.source.as_deref().unwrap_or(match s.how.as_str() {
+            "gather" => "gathering node",
+            "loose" => "loose pickup",
+            "key" => "key spot",
+            _ => "",
+        });
+        let text = match s.chance {
+            Some(c) => format!("{base} ({})", format_pct(c)),
+            None => base.to_string(),
+        };
+        if !text.is_empty() && !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NumberedQuest {
+    pub slug: String,
+    pub n: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuestMarkerGroup {
+    pub quest: String,
+    pub n: usize,
+    pub how: String,
+    pub x: f64,
+    pub y: f64,
+    pub spots: Vec<QuestSpot>,
+}
+
+pub fn markers_for(
+    data: &QuestMarkersData,
+    map_slug: &str,
+    quests: &[NumberedQuest],
+    min_chance: f64,
+    radius: f64,
+) -> Vec<QuestMarkerGroup> {
+    let mut out = Vec::new();
+    for q in quests {
+        let Some(by_quest) = data.markers.get(map_slug) else {
+            continue;
+        };
+        let Some(spots) = by_quest.get(&q.slug) else {
+            continue;
+        };
+        let mut groups: Vec<QuestMarkerGroup> = Vec::new();
+        for s in spots
+            .iter()
+            .filter(|m| m.chance.is_none_or(|c| c >= min_chance))
+        {
+            if let Some(g) = groups
+                .iter_mut()
+                .find(|c| c.how == s.how && (c.x - s.x).hypot(c.y - s.y) <= radius)
+            {
+                g.spots.push(s.clone());
+                let len = g.spots.len() as f64;
+                g.x = g.spots.iter().map(|p| p.x).sum::<f64>() / len;
+                g.y = g.spots.iter().map(|p| p.y).sum::<f64>() / len;
+            } else {
+                groups.push(QuestMarkerGroup {
+                    quest: q.slug.clone(),
+                    n: q.n,
+                    how: s.how.clone(),
+                    x: s.x,
+                    y: s.y,
+                    spots: vec![s.clone()],
+                });
+            }
+        }
+        out.extend(groups);
+    }
+    out
+}
+
+pub fn active_quests(
+    data: Option<&QuestMarkersData>,
+    pinned: &[String],
+    tracked: &[String],
+    done: &[String],
+) -> Vec<NumberedQuest> {
+    let Some(data) = data else {
+        return Vec::new();
+    };
+    let done_set: HashSet<&str> = done.iter().map(String::as_str).collect();
+    let mut ordered = Vec::new();
+    for slug in pinned.iter().chain(tracked.iter()) {
+        if !ordered.contains(slug)
+            && data.quests.contains_key(slug)
+            && !done_set.contains(slug.as_str())
+        {
+            ordered.push(slug.clone());
+        }
+    }
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(i, slug)| NumberedQuest { slug, n: i + 1 })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_files() -> RawQuestMarkerFiles {
+        let quests: RawQuestsFile = serde_json::from_str(
+            r#"{
+                "pack_version": "b1",
+                "maps": [{ "key": "Map02", "id": 2, "slug": "jacques-bridge", "name": "Jacques Bridge", "w": 4096, "h": 4096, "image": "/media/maps/jacques-bridge.webp?v=1" }],
+                "quests": {
+                    "Quest.Reynauld.Q02": { "slug": "bearing-arms", "title": "Bearing Arms", "giver": "reynauld", "kind": "story", "maps": ["Map02"], "objectives": [{ "okey": "bearing-arms|ID_Ammo", "label": "Find Heavy Ammunition", "type": "collect", "count": 10 }] },
+                    "Quest.Piro.Q01": { "slug": "remains", "title": "Remains", "giver": "piro", "kind": "story", "maps": ["Map02"], "objectives": [] }
+                }
+            }"#,
+        )
+        .unwrap();
+        let geo_m2: RawGeoFile = serde_json::from_str(
+            r#"{
+                "obj": {
+                    "bearing-arms|ID_Ammo": [
+                        [100, 100, 1, 99, 1, 1, "h", 0, null],
+                        [2000, 2000, 3, 161, 2, 2, "h", 0, null],
+                        [2050, 2050, 3, 161, 2, 3, "h", 0, null],
+                        [2050, 2050, 3, 161, 2, 3, "h", 0, null]
+                    ]
+                },
+                "pl": {
+                    "Quest.Piro.Q01": [[500, 600, 0, null, "h"]],
+                    "Quest.Unknown": [[1, 1, 0, null, "h"]]
+                }
+            }"#,
+        )
+        .unwrap();
+        let str_m2: RawStrFile =
+            serde_json::from_str(r#"{ "s": ["Convoy", "Munitions Crate", "Heavy Ammunition"] }"#)
+                .unwrap();
+        let mut geo = BTreeMap::new();
+        geo.insert("Map02".to_string(), geo_m2);
+        let mut str_files = BTreeMap::new();
+        str_files.insert("Map02".to_string(), str_m2);
+        RawQuestMarkerFiles {
+            quests,
+            geo,
+            str_files,
+            points: BTreeMap::new(),
+            db: None,
+        }
+    }
+
+    #[test]
+    fn builds_maps_quests_and_markers_and_merges_nearby_spots() {
+        let d = build_quest_markers(&sample_files());
+        assert_eq!(d.build.as_deref(), Some("b1"));
+        assert_eq!(
+            d.maps[0].image.as_deref(),
+            Some("/media/maps/jacques-bridge.webp")
+        );
+        assert_eq!(d.quests["bearing-arms"].maps, vec!["jacques-bridge"]);
+        let ba = &d.markers["jacques-bridge"]["bearing-arms"];
+        assert_eq!(ba.len(), 3);
+        assert_eq!(
+            ba[0],
+            QuestSpot {
+                okey: Some("bearing-arms|ID_Ammo".to_string()),
+                x: 100.0,
+                y: 100.0,
+                how: "container".to_string(),
+                chance: Some(0.099),
+                source: Some("Munitions Crate".to_string()),
+            }
+        );
+
+        let m = markers_for(
+            &d,
+            "jacques-bridge",
+            &[
+                NumberedQuest {
+                    slug: "bearing-arms".to_string(),
+                    n: 3,
+                },
+                NumberedQuest {
+                    slug: "remains".to_string(),
+                    n: 1,
+                },
+            ],
+            0.1,
+            120.0,
+        );
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].spots.len(), 2);
+        assert_eq!(m[0].x, 2025.0);
+        assert_eq!(m[0].n, 3);
+        assert_eq!(m[1].how, "place");
+    }
+
+    #[test]
+    fn item_spots_drop_sources_and_worth_looting() {
+        let maps = vec![MapInfo {
+            key: "Map02".to_string(),
+            id: 2,
+            slug: "jacques-bridge".to_string(),
+            name: "Jacques Bridge".to_string(),
+            w: 4096.0,
+            h: 4096.0,
+            image: None,
+        }];
+        let pt_file: RawPointsFile = serde_json::from_str(
+            r#"{
+                "containers": { "Blacksmith Chest": { "label": "Tooling Bin", "ns": "tooling-bin", "img": "/media/containers/tooling-bin.webp" } },
+                "loosePool": { "LIT_Loose_Ammo": [{ "slug": "copper-coin", "prob": 0.8 }, { "slug": "heavy-ammunition", "prob": 0.05 }] },
+                "points": [
+                    { "x": 100, "y": 100, "point_type": "harvest", "item_slug": "copper-twine" },
+                    { "x": 120, "y": 100, "point_type": "harvest", "item_slug": "copper-twine" },
+                    { "x": 500, "y": 500, "point_type": "loose", "loot_table": "LIT_Loose_Ammo" },
+                    { "x": 600, "y": 600, "point_type": "loose", "loot_table": "LIT_Nope", "item_slug": "bavarian-standard" },
+                    { "x": 700, "y": 700, "point_type": "key", "item_slug": "bloodrooms-key" },
+                    { "x": 110, "y": 110, "point_type": "container", "container_type": "Blacksmith Chest" },
+                    { "x": 900, "y": 900, "point_type": "container", "container_type": "Blacksmith Chest" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut points = BTreeMap::new();
+        points.insert(2, pt_file);
+        let db: RawDatabase = serde_json::from_str(
+            r#"{
+                "sections": {
+                    "items": [
+                        { "section": "items", "id": "saltpetre", "title": "Saltpetre", "image": "/media/items/S.png?v=1", "tabs": { "Obtain": { "By chance · Containers": [{ "name": "Tooling Bin", "href": "/containers/tooling-bin", "odds": { "pct": 18.71 } }, { "name": "Rare", "href": "/containers/rare", "odds": { "pct": 2.0 } }] } } },
+                        { "section": "items", "id": "copper-twine", "title": "Copper Twine", "image": "/media/items/C.png", "tabs": {} },
+                        { "section": "items", "id": "nowhere", "title": "Nowhere", "tabs": {} }
+                    ],
+                    "gathering": [{ "section": "gathering", "id": "copper-twine", "title": "Copper Twine", "image": "/media/items/C.png" }]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let containers = build_container_spots(&points, &maps);
+        let items = build_item_spots(&points, &maps, Some(&db));
+        assert!(!items.contains_key("nowhere"));
+        let data = QuestMarkersData {
+            build: None,
+            maps,
+            quests: BTreeMap::new(),
+            markers: BTreeMap::new(),
+            containers,
+            items,
+        };
+        assert!(pin_spots(&data, "jacques-bridge", "item:saltpetre", 0.1).is_empty());
+        let drops = drop_sources(&data, "jacques-bridge", "saltpetre", 0.1);
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].ns, "tooling-bin");
+        assert_eq!(drops[0].spots, 2);
+
+        let twine = pinned_for(
+            &data,
+            "jacques-bridge",
+            &["item:copper-twine".to_string()],
+            0.1,
+            60.0,
+        );
+        assert_eq!(twine.len(), 1);
+        assert_eq!(twine[0].spots.len(), 2);
+        assert_eq!(twine[0].x, 110.0);
+        assert_eq!(pin_lines(&twine[0]), vec!["gathering node"]);
+
+        let loot = worth_looting(
+            &data,
+            "jacques-bridge",
+            &[
+                "saltpetre".to_string(),
+                "copper-twine".to_string(),
+                "heavy-ammunition".to_string(),
+                "nowhere".to_string(),
+            ],
+            0.1,
+        );
+        assert_eq!(loot.here.len(), 1);
+        assert_eq!(loot.here[0].slug, "copper-twine");
+        assert_eq!(loot.boxes.len(), 1);
+        assert_eq!(loot.boxes[0].ns, "tooling-bin");
+    }
+
+    #[test]
+    fn active_quests_orders_pinned_then_tracked_without_duplicates_or_done() {
+        let mut quests = BTreeMap::new();
+        for k in ["a", "b", "c", "d"] {
+            quests.insert(k.to_string(), MapQuestInfo::default());
+        }
+        let data = QuestMarkersData {
+            quests,
+            ..Default::default()
+        };
+        let res = active_quests(
+            Some(&data),
+            &["c".to_string(), "a".to_string()],
+            &[
+                "a".to_string(),
+                "b".to_string(),
+                "zz".to_string(),
+                "d".to_string(),
+            ],
+            &["d".to_string()],
+        );
+        assert_eq!(
+            res,
+            vec![
+                NumberedQuest {
+                    slug: "c".to_string(),
+                    n: 1
+                },
+                NumberedQuest {
+                    slug: "a".to_string(),
+                    n: 2
+                },
+                NumberedQuest {
+                    slug: "b".to_string(),
+                    n: 3
+                },
+            ]
+        );
+    }
+}

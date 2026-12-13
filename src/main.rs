@@ -1,5 +1,18 @@
 mod app;
 mod catalog;
+mod data_dir;
+mod db;
+mod focus;
+mod game_saves;
+mod image_path;
+mod journal;
+mod keep;
+mod map_capture;
+mod progress;
+mod quest_markers;
+mod updater;
+mod vision;
+mod window_bounds;
 
 use std::{num::NonZeroU32, time::Instant};
 
