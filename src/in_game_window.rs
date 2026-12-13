@@ -1,12 +1,20 @@
 // Native always-on-top, borderless, transparent and click-through marker window.
 // The window's lifetime is controlled by MarkerController.
 
+use glutin::{
+    config::{ConfigTemplateBuilder, GlConfig},
+    context::{ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext},
+    display::{GetGlDisplay, GlDisplay},
+    surface::{Surface, SurfaceAttributesBuilder, WindowSurface},
+};
+use raw_window_handle::HasWindowHandle;
 use winit::{
-    dpi::{LogicalSize, PhysicalPosition},
-    window::{WindowAttributes, WindowLevel},
+    dpi::{PhysicalPosition, PhysicalSize},
+    event_loop::EventLoop,
+    window::{Window, WindowAttributes, WindowLevel},
 };
 
-use crate::{marker_surface::MarkerSurfaceOptions, markers::MarkerFrame};
+use crate::{marker_surface::MarkerSurfaceOptions, markers::MarkerFrame, platform::PlatformEvent};
 
 pub struct InGameMarkerWindow {
     options: MarkerSurfaceOptions,
@@ -48,12 +56,68 @@ pub fn create_marker_attributes(bounds: (i32, i32, u32, u32)) -> WindowAttribute
     let (x, y, w, h) = bounds;
     WindowAttributes::default()
         .with_title("HUNGER Overlay Markers")
-        .with_inner_size(LogicalSize::new(w as f64, h as f64))
+        .with_inner_size(PhysicalSize::new(w, h))
         .with_position(PhysicalPosition::new(x, y))
+        .with_visible(false)
         .with_transparent(true)
         .with_decorations(false)
         .with_resizable(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
+}
+
+pub fn create_marker_surface(
+    event_loop: &EventLoop<PlatformEvent>,
+    bounds: (i32, i32, u32, u32),
+) -> (Window, Surface<WindowSurface>, PossiblyCurrentContext) {
+    let attributes = create_marker_attributes(bounds);
+    let (window, config) = glutin_winit::DisplayBuilder::new()
+        .with_window_attributes(Some(attributes))
+        .build(
+            event_loop,
+            ConfigTemplateBuilder::new().with_alpha_size(8),
+            |configs| {
+                configs
+                    .reduce(|best, current| {
+                        if current.num_samples() < best.num_samples() {
+                            current
+                        } else {
+                            best
+                        }
+                    })
+                    .expect("no compatible OpenGL config for marker window")
+            },
+        )
+        .expect("failed to create marker window");
+    let window = window.expect("marker window creation returned no window");
+    let raw_window = window
+        .window_handle()
+        .expect("failed to get marker window handle")
+        .as_raw();
+    let context_attributes = ContextAttributesBuilder::new().build(Some(raw_window));
+    let not_current = unsafe {
+        config
+            .display()
+            .create_context(&config, &context_attributes)
+            .expect("failed to create marker OpenGL context")
+    };
+    let (_, _, width, height) = bounds;
+    let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new()
+        .with_srgb(Some(true))
+        .build(
+            raw_window,
+            std::num::NonZeroU32::new(width.max(1)).unwrap(),
+            std::num::NonZeroU32::new(height.max(1)).unwrap(),
+        );
+    let surface = unsafe {
+        config
+            .display()
+            .create_window_surface(&config, &surface_attributes)
+            .expect("failed to create marker OpenGL surface")
+    };
+    let context = not_current
+        .make_current(&surface)
+        .expect("failed to make marker OpenGL context current");
+    (window, surface, context)
 }
 
 #[cfg(test)]

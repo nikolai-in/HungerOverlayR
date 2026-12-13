@@ -11,7 +11,10 @@ use std::{
 use glow::HasContext;
 use glutin::{
     config::{ConfigTemplateBuilder, GlConfig},
-    context::{ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext},
+    context::{
+        ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext,
+        PossiblyCurrentGlContext,
+    },
     display::{GetGlDisplay, GlDisplay},
     surface::{GlSurface, Surface, SurfaceAttributesBuilder, WindowSurface},
 };
@@ -52,6 +55,37 @@ fn main() {
     let mut images = hunger_overlay_native::ui_images::UiImages::default();
     let mut app = initial_app;
     imgui.io_mut().font_global_scale = (1.0 / platform.hidpi_factor()) as f32 * initial_font_scale;
+    let marker_bounds = window
+        .current_monitor()
+        .map(|monitor| {
+            let position = monitor.position();
+            let size = monitor.size();
+            (position.x, position.y, size.width, size.height)
+        })
+        .or_else(|| {
+            window.primary_monitor().map(|monitor| {
+                let position = monitor.position();
+                let size = monitor.size();
+                (position.x, position.y, size.width, size.height)
+            })
+        })
+        .unwrap_or((0, 0, 1920, 1080));
+    let (marker_window, marker_surface, marker_context) =
+        hunger_overlay_native::in_game_window::create_marker_surface(&event_loop, marker_bounds);
+    let marker_window_id = marker_window.id();
+    let (mut marker_platform, mut marker_imgui) =
+        initialize_marker_imgui(&marker_window, initial_font_scale);
+    let marker_gl = unsafe {
+        glow::Context::from_loader_function_cstr(|name| {
+            marker_context.display().get_proc_address(name).cast()
+        })
+    };
+    let mut marker_renderer = AutoRenderer::new(marker_gl, &mut marker_imgui)
+        .expect("failed to initialize marker renderer");
+    if let Err(error) = platform::set_click_through(&marker_window, true) {
+        eprintln!("Couldn't enable marker click-through: {error}");
+    }
+    let mut marker_visible = false;
     let _hotkeys = match platform::Hotkeys::start(event_proxy) {
         Ok(hotkeys) => {
             eprintln!("Registered Ctrl+Shift+H and Ctrl+Shift+L.");
@@ -190,6 +224,67 @@ fn main() {
                 }
             }
             match event {
+                Event::WindowEvent {
+                    window_id,
+                    event: marker_event,
+                } if window_id == marker_window_id => match marker_event {
+                    WindowEvent::RedrawRequested => {
+                        if let Err(error) = marker_context.make_current(&marker_surface) {
+                            eprintln!("Couldn't make marker context current: {error}");
+                            return;
+                        }
+                        let [width, height] = marker_imgui.io().display_size;
+                        unsafe {
+                            marker_renderer.gl_context().viewport(
+                                0,
+                                0,
+                                width.max(1.0) as i32,
+                                height.max(1.0) as i32,
+                            );
+                            marker_renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
+                            marker_renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
+                        }
+                        if let Err(error) =
+                            marker_platform.prepare_frame(marker_imgui.io_mut(), &marker_window)
+                        {
+                            eprintln!("Couldn't prepare marker frame: {error}");
+                            return;
+                        }
+                        let ui = marker_imgui.frame();
+                        if let Some(frame) = app.live_visible_frame() {
+                            draw_markers(ui, &frame);
+                        }
+                        marker_platform.prepare_render(ui, &marker_window);
+                        let draw_data = marker_imgui.render();
+                        if let Err(error) = marker_renderer.render(draw_data) {
+                            eprintln!("Marker render error: {error}");
+                            return;
+                        }
+                        if let Err(error) = marker_surface.swap_buffers(&marker_context) {
+                            eprintln!("Marker buffer swap failed: {error}");
+                        }
+                    }
+                    WindowEvent::Resized(size) => {
+                        if let (Some(width), Some(height)) =
+                            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                        {
+                            marker_surface.resize(&marker_context, width, height);
+                        }
+                        marker_platform.handle_event(
+                            marker_imgui.io_mut(),
+                            &marker_window,
+                            &Event::<PlatformEvent>::WindowEvent {
+                                window_id,
+                                event: WindowEvent::Resized(size),
+                            },
+                        );
+                    }
+                    WindowEvent::CloseRequested => {
+                        marker_visible = false;
+                        marker_window.set_visible(false);
+                    }
+                    _ => {}
+                },
                 Event::NewEvents(_) => {
                     let now = Instant::now();
                     imgui
@@ -231,6 +326,14 @@ fn main() {
                             last_bounds_save = Instant::now();
                         }
                     }
+                    let desired_marker_visible = app.live_visible_frame().is_some();
+                    if desired_marker_visible != marker_visible {
+                        marker_window.set_visible(desired_marker_visible);
+                        marker_visible = desired_marker_visible;
+                    }
+                    if marker_visible {
+                        marker_window.request_redraw();
+                    }
                     if platform.prepare_frame(imgui.io_mut(), &window).is_ok() && visible {
                         window.request_redraw();
                     }
@@ -239,6 +342,10 @@ fn main() {
                     event: WindowEvent::RedrawRequested,
                     ..
                 } => {
+                    if let Err(error) = gl_context.make_current(&surface) {
+                        eprintln!("Couldn't make main context current: {error}");
+                        return;
+                    }
                     let [width, height] = imgui.io().display_size;
                     unsafe {
                         renderer.gl_context().viewport(
@@ -436,6 +543,76 @@ fn logical_bounds(
         y: (position.y as f64 / scale).round() as i32,
         width: (size.width as f64 / scale).round() as i32,
         height: (size.height as f64 / scale).round() as i32,
+    }
+}
+
+fn initialize_marker_imgui(window: &Window, font_scale: f32) -> (WinitPlatform, Context) {
+    let mut imgui = Context::create();
+    imgui.set_ini_filename(None);
+    let mut platform = WinitPlatform::new(&mut imgui);
+    platform.attach_window(imgui.io_mut(), window, HiDpiMode::Rounded);
+    imgui
+        .fonts()
+        .add_font(&[FontSource::DefaultFontData { config: None }]);
+    {
+        let style = imgui.style_mut();
+        style.window_rounding = 0.0;
+        style.window_border_size = 0.0;
+        style.window_padding = [0.0, 0.0];
+    }
+    imgui.io_mut().font_global_scale = (1.0 / platform.hidpi_factor()) as f32 * font_scale;
+    (platform, imgui)
+}
+
+fn draw_markers(ui: &imgui::Ui, frame: &hunger_overlay_native::markers::MarkerFrame) {
+    let display_size = ui.io().display_size;
+    if frame.width <= 0 || frame.height <= 0 || display_size[0] <= 0.0 || display_size[1] <= 0.0 {
+        return;
+    }
+    let sx = display_size[0] / frame.width as f32;
+    let sy = display_size[1] / frame.height as f32;
+    let draw_list = ui.get_foreground_draw_list();
+
+    for badge in &frame.badges {
+        let x = badge.frame_x as f32 * sx;
+        let y = badge.frame_y as f32 * sy;
+        let w = (badge.frame_w as f32 * sx).max(18.0);
+        let h = (badge.frame_h as f32 * sy * 0.28).max(14.0);
+        let top = y + (badge.frame_h as f32 * sy * 0.70).max(0.0);
+        draw_list
+            .add_rect([x, top], [x + w, top + h], badge.kind.color())
+            .rounding(3.0)
+            .filled(true)
+            .build();
+        draw_list.add_text([x + 3.0, top + 2.0], [1.0, 1.0, 1.0, 1.0], badge.text());
+    }
+
+    for quest in &frame.quests {
+        let center = [quest.frame_x as f32 * sx, quest.frame_y as f32 * sy];
+        let radius = (display_size[1] * 0.011).max(8.0);
+        let palette = hunger_overlay_native::quest_markers::PALETTE;
+        let color = palette[(quest.number.max(1) as usize - 1) % palette.len()];
+        draw_list
+            .add_circle(center, radius, color)
+            .filled(true)
+            .build();
+        draw_list.add_text(
+            [center[0] - 4.0, center[1] - 7.0],
+            [0.0, 0.0, 0.0, 1.0],
+            quest.number.to_string(),
+        );
+        if !quest.label.is_empty() {
+            let label = if quest.count > 1 {
+                format!("{} · {}", quest.label, quest.count)
+            } else {
+                quest.label.clone()
+            };
+            draw_list.add_text(
+                [center[0] + radius + 3.0, center[1] - 7.0],
+                [1.0, 1.0, 1.0, 1.0],
+                label,
+            );
+        }
     }
 }
 

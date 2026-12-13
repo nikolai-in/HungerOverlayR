@@ -16,12 +16,14 @@ The native app now loads the existing local `data/db.json` and provides:
 - Transparent, borderless, always-on-top native panel that can be dragged by its header and resized from its borders/corners.
 - Windows global shortcuts: `Ctrl+Shift+H` show/hide and `Ctrl+Shift+L` mouse click-through.
 - Exact-title game-window discovery for the Settings status view.
-- Journal capture/OCR modules, live-capture state, and in-game marker geometry.
+- Journal capture/OCR sync (Windows.Media.Ocr) from the Quests tab.
+- Live in-game markers: `windows-capture` frames run through the icon recogniser, and Keep
+  badges are drawn on a second transparent, click-through, always-on-top window over the
+  primary display. Markers are suppressed while the game window is not in front.
 
 Core Rust modules also cover map-response indexing, map/quest spot data, item icon recognition,
 Journal text matching, Windows OCR integration, live Windows frame capture, marker state, and
-updater version selection. Connecting live icon recognition to the second marker window,
-interactive map rendering, and release packaging remain.
+updater version selection. Interactive map rendering and release packaging remain.
 
 The intended safety model stays the same as the original: an ordinary topmost window, no process
 injection, no DLL loading into the game, and no game-memory reads.
@@ -44,7 +46,7 @@ above the game once the native overlay/window integration is implemented.
 3. [x] Port quest/item progress and local preference persistence.
 4. [x] Add exact-title window discovery, global hotkeys, and click-through behavior.
 5. [x] Port font, opacity, transparent movable/resizable panel behavior, bounds persistence, OCR matching, and marker state.
-6. [ ] Connect icon recognition and the second marker window to live frame capture.
+6. [x] Connect icon recognition and the second marker window to live frame capture.
 7. [ ] Finish interactive map rendering, performance validation, and Windows packaging.
 
 The source Electron project remains the behavioral reference. Large generated/game datasets are
