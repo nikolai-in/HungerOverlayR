@@ -168,8 +168,8 @@ fn main() {
                 app.save_bounds(hunger_overlay_native::window_bounds::Rect {
                     x: pos.x,
                     y: pos.y,
-                    width: size.width as i32,
-                    height: size.height as i32,
+                    width: (size.width as i32).clamp(300, 1600),
+                    height: (size.height as i32).clamp(360, 1000),
                 });
             }
             Event::WindowEvent {
@@ -212,10 +212,13 @@ fn create_window(
     let (initial_width, initial_height) = saved_bounds
         .map(|b| (b.width as f64, b.height as f64))
         .unwrap_or((360.0, 520.0));
+    let initial_width = initial_width.clamp(360.0, 1600.0);
+    let initial_height = initial_height.clamp(520.0, 1000.0);
     let attributes = WindowAttributes::default()
         .with_title("HUNGER Overlay")
         .with_inner_size(LogicalSize::new(initial_width, initial_height))
         .with_min_inner_size(LogicalSize::new(300.0, 360.0))
+        .with_max_inner_size(LogicalSize::new(1600.0, 1000.0))
         .with_transparent(true)
         .with_decorations(false)
         .with_resizable(true)

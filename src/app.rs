@@ -1107,7 +1107,9 @@ impl App {
                 .as_deref()
                 .and_then(|path| images.get(gl, &self.data_dir, path, 512))
             {
-                Image::new(texture, [320.0, 320.0]).build(ui);
+                let avail = ui.content_region_avail()[0].clamp(220.0, 960.0);
+                let size = [avail, avail];
+                Image::new(texture, size).build(ui);
             } else {
                 ui.text_disabled("Map image isn't in data/images yet.");
             }
