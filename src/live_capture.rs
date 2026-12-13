@@ -613,7 +613,7 @@ fn start_window_capture(
     let settings = Settings::new(
         window,
         CursorCaptureSettings::Default,
-        DrawBorderSettings::Default,
+        DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
