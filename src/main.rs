@@ -54,7 +54,7 @@ fn main() {
         }
     };
     let initial_opacity = app.opacity();
-    window.set_transparent(true);
+    window.set_transparent(false);
     let _ = initial_opacity;
     if app.click_through_enabled() {
         if let Err(error) = platform::set_click_through(&window, true) {
@@ -188,7 +188,7 @@ fn create_window() -> (
     let attributes = WindowAttributes::default()
         .with_title("HUNGER Overlay")
         .with_inner_size(LogicalSize::new(360.0, 520.0))
-        .with_transparent(true)
+        .with_transparent(false)
         .with_decorations(false)
         .with_resizable(true)
         .with_window_level(WindowLevel::AlwaysOnTop);
@@ -273,7 +273,7 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
         style.window_padding = [10.0, 8.0];
         style.frame_padding = [7.0, 4.0];
         style.item_spacing = [6.0, 5.0];
-        style.colors[StyleColor::WindowBg as usize] = [0.055, 0.06, 0.065, 0.94];
+        style.colors[StyleColor::WindowBg as usize] = [0.055, 0.06, 0.065, 1.0];
         style.colors[StyleColor::TitleBg as usize] = [0.045, 0.05, 0.055, 1.0];
         style.colors[StyleColor::TitleBgActive as usize] = [0.045, 0.05, 0.055, 1.0];
         style.colors[StyleColor::Border as usize] = [0.17, 0.18, 0.19, 1.0];
