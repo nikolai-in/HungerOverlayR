@@ -6,6 +6,7 @@ pub mod db;
 pub mod focus;
 pub mod game_saves;
 pub mod image_path;
+pub mod in_game_window;
 pub mod journal;
 pub mod keep;
 pub mod live_capture;
