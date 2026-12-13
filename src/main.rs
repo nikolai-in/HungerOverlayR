@@ -118,7 +118,7 @@ fn main() {
                         width.max(1.0) as i32,
                         height.max(1.0) as i32,
                     );
-                    renderer.gl_context().clear_color(0.0, 0.0, 0.0, 1.0);
+                    renderer.gl_context().clear_color(0.02, 0.03, 0.04, 1.0);
                     renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
                 }
 
