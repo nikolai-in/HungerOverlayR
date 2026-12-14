@@ -3,7 +3,7 @@
 
 use glutin::{
     config::{ConfigTemplateBuilder, GlConfig},
-    context::{ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext},
+    context::{NotCurrentGlContext, PossiblyCurrentContext},
     display::{GetGlDisplay, GlDisplay},
     surface::{Surface, SurfaceAttributesBuilder, WindowSurface},
 };
@@ -94,13 +94,11 @@ pub fn create_marker_surface(
         .window_handle()
         .expect("failed to get marker window handle")
         .as_raw();
-    let context_attributes = ContextAttributesBuilder::new().build(Some(raw_window));
-    let not_current = unsafe {
-        config
-            .display()
-            .create_context(&config, &context_attributes)
-            .expect("failed to create marker OpenGL context")
-    };
+    let not_current =
+        crate::gl_context::create_context_with_fallbacks(&config.display(), &config, raw_window)
+            .expect(
+                "failed to create marker OpenGL context (tried 3.3 core, then 3.0 compatibility)",
+            );
     let (_, _, width, height) = bounds;
     let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new()
         .with_srgb(Some(true))
@@ -118,6 +116,10 @@ pub fn create_marker_surface(
     let context = not_current
         .make_current(&surface)
         .expect("failed to make marker OpenGL context current");
+    // Same <3.0 guard as the main window (see `create_window` in main.rs).
+    let _ = crate::gl_context::require_supported_version(|name| {
+        context.display().get_proc_address(name).cast()
+    });
     (window, surface, context)
 }
 

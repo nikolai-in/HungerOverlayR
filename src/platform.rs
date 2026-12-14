@@ -41,7 +41,7 @@ mod native {
         Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
             SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-            BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+            BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
         },
         System::Threading::GetCurrentThreadId,
         UI::{
@@ -269,6 +269,89 @@ mod native {
         Ok(())
     }
 
+    /// Cached memory DC + DIB section for `present_marker_layer`, kept alive
+    /// between presents (the caller is the UI thread) and recreated only
+    /// when the marker window or size changes. Allocating a ~14MB DIB and
+    /// fresh GDI handles for every marker frame starved click handling
+    /// under software rendering.
+    struct MarkerDibCache {
+        hwnd: usize,
+        width: u32,
+        height: u32,
+        memory_dc: HDC,
+        bitmap: HBITMAP,
+        old_bitmap: HGDIOBJ,
+        bits: *mut u8,
+    }
+
+    std::thread_local! {
+        static MARKER_DIB: std::cell::RefCell<Option<MarkerDibCache>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn marker_dib(hwnd: HWND, width: u32, height: u32) -> Result<(HDC, *mut u8), String> {
+        MARKER_DIB.with(|cache| {
+            let mut slot = cache.borrow_mut();
+            let reuse = slot.as_ref().is_some_and(|entry| {
+                entry.hwnd == hwnd as usize && entry.width == width && entry.height == height
+            });
+            if !reuse {
+                if let Some(old) = slot.take() {
+                    unsafe {
+                        SelectObject(old.memory_dc, old.old_bitmap);
+                        DeleteObject(old.bitmap as HGDIOBJ);
+                        DeleteDC(old.memory_dc);
+                    }
+                }
+                let memory_dc = unsafe { CreateCompatibleDC(null_mut()) };
+                if memory_dc.is_null() {
+                    return Err(format!(
+                        "couldn't create marker memory DC: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width as i32,
+                        biHeight: -(height as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        biSizeImage: (width as usize * height as usize * 4) as u32,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = null_mut();
+                let bitmap = unsafe {
+                    CreateDIBSection(memory_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
+                };
+                if bitmap.is_null() || bits.is_null() {
+                    unsafe {
+                        DeleteDC(memory_dc);
+                    }
+                    return Err(format!(
+                        "couldn't create marker DIB: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let old_bitmap = unsafe { SelectObject(memory_dc, bitmap as HGDIOBJ) };
+                *slot = Some(MarkerDibCache {
+                    hwnd: hwnd as usize,
+                    width,
+                    height,
+                    memory_dc,
+                    bitmap,
+                    old_bitmap,
+                    bits: bits.cast::<u8>(),
+                });
+            }
+            let entry = slot.as_ref().expect("dib cache populated above");
+            Ok((entry.memory_dc, entry.bits))
+        })
+    }
+
     pub fn present_marker_layer(
         window: &Window,
         rgba: &[u8],
@@ -308,69 +391,20 @@ mod native {
                 );
             }
 
-            let memory_dc = CreateCompatibleDC(std::ptr::null_mut());
-            if memory_dc.is_null() {
-                return Err(format!(
-                    "couldn't create marker memory DC: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    biHeight: -(height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: required as u32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let bitmap: HBITMAP = CreateDIBSection(
-                memory_dc,
-                &info,
-                DIB_RGB_COLORS,
-                &mut bits,
-                std::ptr::null_mut(),
-                0,
-            );
-            if bitmap.is_null() || bits.is_null() {
-                DeleteDC(memory_dc);
-                return Err(format!(
-                    "couldn't create marker DIB: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-
-            let old_bitmap = SelectObject(memory_dc, bitmap as HGDIOBJ);
-            let target = std::slice::from_raw_parts_mut(bits.cast::<u8>(), required);
+            let (memory_dc, bits) = marker_dib(hwnd, width, height)?;
+            let target = std::slice::from_raw_parts_mut(bits, required);
+            // Callers hand us BGRA readback (matching the 32bpp DIB layout),
+            // so presenting is a row flip + memcpy, no per-pixel swizzle.
             let row_bytes = width as usize * 4;
             for y in 0..height as usize {
                 let source_y = height as usize - y - 1;
                 let src = &rgba[source_y * row_bytes..(source_y + 1) * row_bytes];
-                let dst = &mut target[y * row_bytes..(y + 1) * row_bytes];
-                let (src_pixels, _) = src.as_chunks::<4>();
-                let (dst_pixels, _) = dst.as_chunks_mut::<4>();
-                for (src_pixel, dst_pixel) in src_pixels.iter().zip(dst_pixels.iter_mut()) {
-                    dst_pixel.copy_from_slice(&[
-                        src_pixel[2],
-                        src_pixel[1],
-                        src_pixel[0],
-                        src_pixel[3],
-                    ]);
-                }
+                target[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
             }
 
             let position = match window.outer_position() {
                 Ok(position) => position,
                 Err(error) => {
-                    SelectObject(memory_dc, old_bitmap);
-                    DeleteObject(bitmap as HGDIOBJ);
-                    DeleteDC(memory_dc);
                     return Err(format!("couldn't get marker position: {error}"));
                 }
             };
@@ -385,9 +419,6 @@ mod native {
             let source = POINT { x: 0, y: 0 };
             let screen_dc = GetDC(std::ptr::null_mut());
             if screen_dc.is_null() {
-                SelectObject(memory_dc, old_bitmap);
-                DeleteObject(bitmap as HGDIOBJ);
-                DeleteDC(memory_dc);
                 return Err(format!(
                     "couldn't get screen DC for marker layer: {}",
                     std::io::Error::last_os_error()
@@ -416,9 +447,7 @@ mod native {
                 None
             };
             ReleaseDC(std::ptr::null_mut(), screen_dc);
-            SelectObject(memory_dc, old_bitmap);
-            DeleteObject(bitmap as HGDIOBJ);
-            DeleteDC(memory_dc);
+            // The memory DC/DIB stay cached for the next present.
             if let Some(error) = update_error {
                 return Err(format!("couldn't present marker layer: {error}"));
             }

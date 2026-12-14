@@ -1,2 +1,5 @@
 /target/
 imgui.ini
+# Optional Mesa3D software OpenGL DLLs for running in VMs (see README).
+opengl32.dll
+libglapi.dll

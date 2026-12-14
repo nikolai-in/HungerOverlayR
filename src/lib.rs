@@ -5,6 +5,7 @@ pub mod data_dir;
 pub mod db;
 pub mod focus;
 pub mod game_saves;
+pub mod gl_context;
 pub mod image_path;
 pub mod in_game_window;
 pub mod journal;

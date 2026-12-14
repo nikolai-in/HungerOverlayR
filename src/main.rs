@@ -11,10 +11,7 @@ use std::{
 use glow::HasContext;
 use glutin::{
     config::{ConfigTemplateBuilder, GlConfig},
-    context::{
-        ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext,
-        PossiblyCurrentGlContext,
-    },
+    context::{NotCurrentGlContext, PossiblyCurrentContext, PossiblyCurrentGlContext},
     display::{GetGlDisplay, GlDisplay},
     surface::{GlSurface, Surface, SurfaceAttributesBuilder, WindowSurface},
 };
@@ -85,6 +82,10 @@ fn main() {
         AutoRenderer::new(marker_gl, &mut imgui).expect("failed to initialize marker renderer");
     let mut marker_size = (marker_bounds.2, marker_bounds.3);
     let mut last_marker_render = Instant::now() - Duration::from_secs(1);
+    // Last marker frame actually presented to the layered window. Skipping
+    // unchanged frames avoids a Mesa render + 14MB readback + GDI present
+    // on the UI thread 10x/second, which starves click handling.
+    let mut last_presented_marker_frame: Option<hunger_overlay_native::markers::MarkerFrame> = None;
     if let Err(error) = platform::set_marker_passthrough(&marker_window) {
         eprintln!("Couldn't make marker window transparent and click-through: {error}");
     }
@@ -294,17 +295,21 @@ fn main() {
                             .live_visible_frame()
                             .is_some_and(|f| !f.badges.is_empty() || !f.quests.is_empty());
                     if desired_marker_visible != marker_visible {
-                        marker_window.set_visible(desired_marker_visible);
                         if desired_marker_visible {
                             // Winit may rewrite cached window styles during
-                            // show/hide. Reapply passthrough before the layer
-                            // becomes visible.
+                            // show/hide, so restore click-through BEFORE the
+                            // marker layer becomes visible.
                             if let Err(error) = platform::set_marker_passthrough(&marker_window) {
                                 eprintln!("Couldn't restore marker passthrough: {error}");
                             }
+                        }
+                        marker_window.set_visible(desired_marker_visible);
+                        if desired_marker_visible {
                             if let Err(error) = platform::raise_overlay_above_marker(&window) {
                                 eprintln!("Couldn't keep overlay above marker layer: {error}");
                             }
+                        } else {
+                            last_presented_marker_frame = None;
                         }
                         marker_visible = desired_marker_visible;
                     }
@@ -362,69 +367,83 @@ fn main() {
                     if marker_visible && last_marker_render.elapsed() >= Duration::from_millis(100)
                     {
                         if let Some(frame) = app.live_visible_frame() {
-                            last_marker_render = Instant::now();
-                            let [mw, mh] = [marker_size.0 as f32, marker_size.1 as f32];
-                            // The marker frame needs the marker window's size,
-                            // but display_size is shared with the main panel:
-                            // restore it right after rendering the marker
-                            // frame so the next main frame is unaffected.
-                            let main_display_size = imgui.io().display_size;
-                            imgui.io_mut().display_size = [mw, mh];
-                            let marker_ui = imgui.frame();
-                            draw_markers(marker_ui, &frame);
-                            let marker_draw_data = imgui.render();
-                            // Empty DrawData has a null CmdLists array and
-                            // crashes the glow renderer; skip it.
-                            if marker_draw_data.draw_lists_count() > 0
-                                && marker_context.make_current(&marker_surface).is_ok()
-                            {
-                                unsafe {
-                                    marker_renderer.gl_context().viewport(
-                                        0,
-                                        0,
-                                        mw.max(1.0) as i32,
-                                        mh.max(1.0) as i32,
-                                    );
-                                    marker_renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
-                                    marker_renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
-                                }
-                                if let Err(error) = marker_renderer.render(marker_draw_data) {
-                                    eprintln!("Marker render error: {error}");
-                                } else {
-                                    let mut pixels =
-                                        vec![
-                                            0;
-                                            marker_size.0 as usize * marker_size.1 as usize * 4
-                                        ];
+                            if last_presented_marker_frame.as_ref() == Some(&frame) {
+                                // Already on the layered surface (e.g. paused
+                                // video): skip render/readback/present so the
+                                // event loop stays responsive to clicks.
+                            } else {
+                                last_marker_render = Instant::now();
+                                let [mw, mh] = [marker_size.0 as f32, marker_size.1 as f32];
+                                // The marker frame needs the marker window's size,
+                                // but display_size is shared with the main panel:
+                                // restore it right after rendering the marker
+                                // frame so the next main frame is unaffected.
+                                let main_display_size = imgui.io().display_size;
+                                imgui.io_mut().display_size = [mw, mh];
+                                let marker_ui = imgui.frame();
+                                draw_markers(marker_ui, &frame);
+                                let marker_draw_data = imgui.render();
+                                // Empty DrawData has a null CmdLists array and
+                                // crashes the glow renderer; skip it.
+                                if marker_draw_data.draw_lists_count() > 0
+                                    && marker_context.make_current(&marker_surface).is_ok()
+                                {
                                     unsafe {
-                                        marker_renderer.gl_context().read_pixels(
+                                        marker_renderer.gl_context().viewport(
                                             0,
                                             0,
-                                            marker_size.0 as i32,
-                                            marker_size.1 as i32,
-                                            glow::RGBA,
-                                            glow::UNSIGNED_BYTE,
-                                            glow::PixelPackData::Slice(&mut pixels),
+                                            mw.max(1.0) as i32,
+                                            mh.max(1.0) as i32,
                                         );
+                                        marker_renderer
+                                            .gl_context()
+                                            .clear_color(0.0, 0.0, 0.0, 0.0);
+                                        marker_renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
                                     }
-                                    if let Err(error) = platform::present_marker_layer(
-                                        &marker_window,
-                                        &pixels,
-                                        marker_size.0,
-                                        marker_size.1,
-                                    ) {
-                                        eprintln!("Marker layer update failed: {error}");
-                                    }
-                                    if let Err(error) =
-                                        platform::raise_overlay_above_marker(&window)
-                                    {
-                                        eprintln!(
-                                            "Couldn't keep overlay above marker layer: {error}"
-                                        );
+                                    if let Err(error) = marker_renderer.render(marker_draw_data) {
+                                        eprintln!("Marker render error: {error}");
+                                    } else {
+                                        let mut pixels =
+                                            vec![
+                                                0;
+                                                marker_size.0 as usize * marker_size.1 as usize * 4
+                                            ];
+                                        unsafe {
+                                            marker_renderer.gl_context().read_pixels(
+                                                0,
+                                                0,
+                                                marker_size.0 as i32,
+                                                marker_size.1 as i32,
+                                                // BGRA matches the DIB section
+                                                // layout directly, so presenting
+                                                // is a row memcpy, not a per-pixel
+                                                // swizzle over every pixel.
+                                                glow::BGRA,
+                                                glow::UNSIGNED_BYTE,
+                                                glow::PixelPackData::Slice(&mut pixels),
+                                            );
+                                        }
+                                        if let Err(error) = platform::present_marker_layer(
+                                            &marker_window,
+                                            &pixels,
+                                            marker_size.0,
+                                            marker_size.1,
+                                        ) {
+                                            eprintln!("Marker layer update failed: {error}");
+                                        } else {
+                                            last_presented_marker_frame = Some(frame.clone());
+                                        }
+                                        if let Err(error) =
+                                            platform::raise_overlay_above_marker(&window)
+                                        {
+                                            eprintln!(
+                                                "Couldn't keep overlay above marker layer: {error}"
+                                            );
+                                        }
                                     }
                                 }
+                                imgui.io_mut().display_size = main_display_size;
                             }
-                            imgui.io_mut().display_size = main_display_size;
                         }
                     }
                 }
@@ -538,13 +557,12 @@ fn create_window(
         .window_handle()
         .expect("failed to get native window handle")
         .as_raw();
-    let context_attributes = ContextAttributesBuilder::new().build(Some(raw_window));
-    let not_current = unsafe {
-        config
-            .display()
-            .create_context(&config, &context_attributes)
-            .expect("failed to create OpenGL context")
-    };
+    let not_current = hunger_overlay_native::gl_context::create_context_with_fallbacks(
+        &config.display(),
+        &config,
+        raw_window,
+    )
+    .expect("failed to create OpenGL context (tried 3.3 core, then 3.0 compatibility)");
     let size = window.inner_size();
     let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new()
         .with_srgb(Some(true))
@@ -562,6 +580,14 @@ fn create_window(
     let context = not_current
         .make_current(&surface)
         .expect("failed to make OpenGL context current");
+    // Reject OpenGL <3.0 contexts (e.g. a VM's basic display adapter) here:
+    // glow/imgui-glow-renderer would otherwise panic on a null
+    // GL_SHADING_LANGUAGE_VERSION string ("Get parameter string 0x8B8C
+    // failed"). This exits with a message explaining the VM options.
+    let gl_version = hunger_overlay_native::gl_context::require_supported_version(|name| {
+        context.display().get_proc_address(name).cast()
+    });
+    eprintln!("OpenGL context: {gl_version}");
 
     (event_loop, window, surface, context)
 }

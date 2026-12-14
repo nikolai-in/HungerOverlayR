@@ -4,7 +4,10 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -30,6 +33,46 @@ pub struct OwnedFrame {
     pub width: usize,
     pub height: usize,
     pub data: Vec<u8>,
+}
+
+/// One recognised grid cell, reduced to plain coordinates for display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewCell {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub recognised: bool,
+}
+
+/// Playback control state shared between the UI and the video replay
+/// thread (pause/seek/loop requests in, position/duration out).
+#[derive(Debug)]
+struct VideoControlInner {
+    paused: bool,
+    loop_it: bool,
+    seek: Option<f64>,
+    position_secs: f64,
+    duration_secs: Option<f64>,
+}
+
+/// Snapshot of video replay playback state for the UI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoPlaybackState {
+    pub position_secs: f64,
+    pub duration_secs: Option<f64>,
+    pub paused: bool,
+    pub loop_it: bool,
+}
+
+/// Latest processed frame plus its recognised cells. Only populated in
+/// video replay mode, where the UI shows it as a live preview; `generation`
+/// increments per frame so callers can skip re-uploading unchanged frames.
+#[derive(Clone, Debug)]
+pub struct PreviewSnapshot {
+    pub frame: Arc<OwnedFrame>,
+    pub cells: Vec<PreviewCell>,
+    pub generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,15 +101,38 @@ pub struct LiveCapture {
     tx: mpsc::SyncSender<LiveMessage>,
     status: Arc<Mutex<LiveCaptureStatus>>,
     controller: Arc<Mutex<MarkerController>>,
+    preview: Arc<Mutex<Option<PreviewSnapshot>>>,
+    video_control: Arc<Mutex<VideoControlInner>>,
 }
 
 impl LiveCapture {
     pub fn start(window_title: String, data_dir: PathBuf) -> Self {
+        Self::start_inner(window_title, data_dir, None)
+    }
+
+    /// Test mode: replay a video file (via an ffmpeg subprocess) through the
+    /// same frame pipeline, so markers/OCR behaviour can be exercised
+    /// without the game running. See `run_video_replay` for the env knobs.
+    pub fn start_video(video_path: PathBuf, data_dir: PathBuf) -> Self {
+        Self::start_inner(String::new(), data_dir, Some(video_path))
+    }
+
+    fn start_inner(window_title: String, data_dir: PathBuf, video_path: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<LiveMessage>(64);
         let status = Arc::new(Mutex::new(LiveCaptureStatus::default()));
         let controller = Arc::new(Mutex::new(MarkerController::default()));
         let thread_status = Arc::clone(&status);
         let thread_controller = Arc::clone(&controller);
+        let preview = Arc::new(Mutex::new(None));
+        let thread_preview = Arc::clone(&preview);
+        let video_control = Arc::new(Mutex::new(VideoControlInner {
+            paused: false,
+            loop_it: std::env::var("HUNGER_VIDEO_LOOP").map_or(true, |value| value != "0"),
+            seek: None,
+            position_secs: 0.0,
+            duration_secs: None,
+        }));
+        let thread_video_control = Arc::clone(&video_control);
         let handler_tx = tx.clone();
         thread::Builder::new()
             .name("hunger-overlay-live-capture".to_string())
@@ -85,6 +151,13 @@ impl LiveCapture {
                     last_frame_at: None,
                     last_relayout: None,
                     last_start_attempt: Instant::now() - Duration::from_secs(3),
+                    video_path,
+                    video_stop: None,
+                    video_thread: None,
+                    video_finished: false,
+                    preview_generation: 0,
+                    preview: thread_preview,
+                    video_control: thread_video_control,
                     tx: handler_tx,
                     status: thread_status,
                     controller: thread_controller,
@@ -96,6 +169,8 @@ impl LiveCapture {
             tx,
             status,
             controller,
+            preview,
+            video_control,
         }
     }
 
@@ -119,6 +194,7 @@ impl LiveCapture {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *self.preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.set_status(false, false, "In-game markers off");
         let _ = self
             .tx
@@ -160,6 +236,48 @@ impl LiveCapture {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Latest frame + recognised cells in video replay mode (see
+    /// `PreviewSnapshot`); `None` in window-capture mode or before the
+    /// first replayed frame is processed.
+    pub fn latest_preview(&self) -> Option<PreviewSnapshot> {
+        self.preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Current video replay playback state (pause/position/duration/loop).
+    pub fn video_playback(&self) -> VideoPlaybackState {
+        let control = self.video_control.lock().unwrap_or_else(|e| e.into_inner());
+        VideoPlaybackState {
+            position_secs: control.position_secs,
+            duration_secs: control.duration_secs,
+            paused: control.paused,
+            loop_it: control.loop_it,
+        }
+    }
+
+    pub fn set_video_paused(&self, paused: bool) {
+        self.video_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paused = paused;
+    }
+
+    /// Restart the replay at `secs` (ffmpeg is respawned with `-ss`).
+    pub fn seek_video(&self, secs: f64) {
+        let mut control = self.video_control.lock().unwrap_or_else(|e| e.into_inner());
+        control.seek = Some(secs.max(0.0));
+        control.position_secs = secs.max(0.0);
+    }
+
+    pub fn set_video_loop(&self, loop_it: bool) {
+        self.video_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .loop_it = loop_it;
     }
 
     pub fn visible_frame(&self) -> Option<MarkerFrame> {
@@ -205,6 +323,13 @@ struct Supervisor {
     last_frame_at: Option<Instant>,
     last_relayout: Option<Instant>,
     last_start_attempt: Instant,
+    video_path: Option<PathBuf>,
+    video_stop: Option<Arc<AtomicBool>>,
+    video_thread: Option<thread::JoinHandle<()>>,
+    video_finished: bool,
+    preview_generation: u64,
+    preview: Arc<Mutex<Option<PreviewSnapshot>>>,
+    video_control: Arc<Mutex<VideoControlInner>>,
     tx: mpsc::SyncSender<LiveMessage>,
     status: Arc<Mutex<LiveCaptureStatus>>,
     controller: Arc<Mutex<MarkerController>>,
@@ -216,7 +341,10 @@ impl Supervisor {
             let message = match rx.recv_timeout(Duration::from_millis(16)) {
                 Ok(message) => message,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if self.enabled && self.capture_control.is_none() && self.config.is_some() {
+                    if self.enabled
+                        && self.capture_control.is_none()
+                        && (self.config.is_some() || self.video_path.is_some())
+                    {
                         self.try_start_capture();
                     }
                     if self.enabled {
@@ -251,6 +379,7 @@ impl Supervisor {
         match command {
             LiveCaptureCommand::Enable => {
                 self.enabled = true;
+                self.video_finished = false;
                 self.controller
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -273,6 +402,9 @@ impl Supervisor {
                 self.set_status(false, false, "In-game markers off");
             }
             LiveCaptureCommand::SetWindowTitle(title) => {
+                if self.video_path.is_some() {
+                    return; // window titles are meaningless in video replay mode
+                }
                 self.title = title;
                 if self.enabled {
                     self.stop_capture();
@@ -317,6 +449,10 @@ impl Supervisor {
             return;
         }
         self.last_start_attempt = Instant::now();
+        if self.video_path.is_some() {
+            self.start_video_source();
+            return;
+        }
         match start_window_capture(&self.title, &self.tx) {
             Some((control, window)) => {
                 self.capture_control = Some(control);
@@ -333,7 +469,45 @@ impl Supervisor {
         }
     }
 
+    fn start_video_source(&mut self) {
+        if self.video_thread.is_some() || self.video_finished {
+            return;
+        }
+        let Some(video_path) = self.video_path.clone() else {
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let tx = self.tx.clone();
+        let control = Arc::clone(&self.video_control);
+        match thread::Builder::new()
+            .name("hunger-overlay-video-replay".to_string())
+            .spawn(move || run_video_replay(video_path, tx, thread_stop, control))
+        {
+            Ok(handle) => {
+                self.video_stop = Some(stop);
+                self.video_thread = Some(handle);
+                self.set_status(
+                    true,
+                    true,
+                    format!(
+                        "Replaying video {} ...",
+                        self.video_path.as_ref().unwrap().display()
+                    ),
+                );
+            }
+            Err(_) => self.set_status(true, false, "Couldn't start the video replay thread."),
+        }
+    }
+
     fn stop_capture(&mut self) {
+        *self.preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(stop) = self.video_stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = self.video_thread.take() {
+            let _ = handle.join();
+        }
         #[cfg(windows)]
         if let Some(control) = self.capture_control.take() {
             let _ = control.stop();
@@ -356,6 +530,15 @@ impl Supervisor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        if self.video_path.is_some() {
+            // Replay ended (or ffmpeg failed): don't let the retry loop
+            // restart it until the user toggles markers off/on again.
+            self.video_finished = true;
+            if self.enabled {
+                self.set_status(true, false, "Video replay finished.");
+            }
+            return;
+        }
         if self.enabled {
             self.last_start_attempt = Instant::now() - Duration::from_secs(3);
             self.set_status(
@@ -367,6 +550,11 @@ impl Supervisor {
     }
 
     fn check_stall(&mut self) {
+        if self.video_path.is_some() {
+            // A paused (or between-passes) replay is not a minimised game:
+            // EOF/failure arrives as LiveMessage::Closed instead.
+            return;
+        }
         let Some(last) = self.last_frame_at else {
             return;
         };
@@ -399,13 +587,25 @@ impl Supervisor {
     }
 
     fn process_frame(&mut self, frame: OwnedFrame) {
+        let frame = Arc::new(frame);
         self.last_frame_at = Some(Instant::now());
-        let (Some(index), Some(recogniser), Some(config)) = (
-            self.index.as_ref(),
-            self.recogniser.as_mut(),
-            self.config.as_ref(),
-        ) else {
+        let (Some(index), Some(recogniser)) = (self.index.as_ref(), self.recogniser.as_mut())
+        else {
             return;
+        };
+        let default_config;
+        let config = match self.config.as_ref() {
+            Some(config) => config,
+            // Video replay without a quest database should still run the
+            // recogniser (and report what it sees) with an empty badge set.
+            None if self.video_path.is_some() => {
+                default_config = LiveBadgeConfig {
+                    badges: BTreeMap::new(),
+                    kinds: MarkerKinds::default(),
+                };
+                &default_config
+            }
+            None => return,
         };
         if frame.data.len() < frame.width.saturating_mul(frame.height).saturating_mul(4) {
             return;
@@ -471,6 +671,28 @@ impl Supervisor {
             self.last_relayout = Some(Instant::now());
         }
         let result = recogniser.recognise(&vision_frame, index, false, relayout, None);
+        if self.video_path.is_some() {
+            // Build the preview snapshot from disjoint field accesses so it
+            // can happen while `index`/`recogniser`/`config` borrows are live.
+            self.preview_generation += 1;
+            let snapshot = PreviewSnapshot {
+                frame: Arc::clone(&frame),
+                generation: self.preview_generation,
+                cells: result
+                    .cells
+                    .iter()
+                    .map(|cell| PreviewCell {
+                        x: cell.cell.x as i32,
+                        y: cell.cell.y as i32,
+                        w: cell.cell.w as i32,
+                        h: cell.cell.h as i32,
+                        recognised: matches!(cell.status, CellStatus::Item | CellStatus::Shared),
+                    })
+                    .collect(),
+            };
+            let preview_handle = Arc::clone(&self.preview);
+            *preview_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+        }
         if !result.open {
             self.controller
                 .lock()
@@ -528,15 +750,21 @@ impl Supervisor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .publish(marker_frame);
-        self.set_status(
-            true,
-            true,
+        let message = if self.video_path.is_some() {
+            format!(
+                "Video replay · {} cells · {} item badge{}",
+                result.cells.len(),
+                badges.len(),
+                if badges.len() == 1 { "" } else { "s" }
+            )
+        } else {
             format!(
                 "Watching game window · {} item badge{}",
                 badges.len(),
                 if badges.len() == 1 { "" } else { "s" }
-            ),
-        );
+            )
+        };
+        self.set_status(true, true, message);
     }
 
     fn set_status(&self, running: bool, game_found: bool, message: impl Into<String>) {
@@ -595,6 +823,235 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
     fn on_closed(&mut self) -> Result<(), Self::Error> {
         let _ = self.sender.try_send(LiveMessage::Closed);
         Ok(())
+    }
+}
+
+fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Parse `<width>x<height>` from the first `Video:` stream in `ffmpeg -i`
+/// output, e.g. `Stream #0:0: Video: hevc ..., 2560x1440, 60 fps, ...`.
+fn parse_dimensions(info: &str) -> Option<(u32, u32)> {
+    let video = info.split("Video:").nth(1)?;
+    let bytes = video.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'x' {
+            continue;
+        }
+        let height_start = i + 1;
+        let mut j = height_start;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        let parsed = (|| {
+            let width: u32 = video[start..i].parse().ok()?;
+            let height: u32 = video[height_start..j].parse().ok()?;
+            // Skip codec-tag hex like `0x31637668`: real dimensions are
+            // plausible sizes followed by a separator (`, 60 fps` / ` SAR`).
+            let separator_ok = matches!(bytes.get(j), Some(b',') | Some(b' '));
+            (width >= 16 && height >= 16 && separator_ok).then_some((width, height))
+        })();
+        if let Some(dimensions) = parsed {
+            return Some(dimensions);
+        }
+        i = j.max(i + 1);
+    }
+    None
+}
+
+/// Parse `Duration: HH:MM:SS.ss` from `ffmpeg -i` output.
+fn parse_duration(info: &str) -> Option<f64> {
+    let rest = info.split("Duration:").nth(1)?.trim_start();
+    let mut parts = rest.split(':');
+    let hours: f64 = parts.next()?.trim().parse().ok()?;
+    let minutes: f64 = parts.next()?.trim().parse().ok()?;
+    let seconds_text: String = parts
+        .next()?
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let seconds: f64 = seconds_text.parse().ok()?;
+    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
+fn probe_info(ffmpeg: &PathBuf, video_path: &PathBuf) -> Option<(u32, u32, Option<f64>)> {
+    use std::process::{Command, Stdio};
+    let output = Command::new(ffmpeg)
+        .args(["-hide_banner", "-i"])
+        .arg(video_path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stderr);
+    let (width, height) = parse_dimensions(&text)?;
+    Some((width, height, parse_duration(&text)))
+}
+
+/// Replay thread: spawn ffmpeg decoding `video_path` to raw RGBA frames on
+/// stdout and forward them as `LiveMessage::Frame`, paced to roughly
+/// realtime (or `HUNGER_VIDEO_SPEED`). Loops by default
+/// (`HUNGER_VIDEO_LOOP=0` plays once). Knobs: `FFMPEG` (path, default
+/// `ffmpeg` on PATH), `HUNGER_VIDEO_FPS` (decoded frames per second,
+/// default 10), `HUNGER_VIDEO_WIDTH` (downscale width, default native).
+/// Sends `LiveMessage::Closed` when the replay ends or ffmpeg fails.
+fn run_video_replay(
+    video_path: PathBuf,
+    tx: mpsc::SyncSender<LiveMessage>,
+    stop: Arc<AtomicBool>,
+    control: Arc<Mutex<VideoControlInner>>,
+) {
+    let ffmpeg = std::env::var_os("FFMPEG").map_or_else(|| PathBuf::from("ffmpeg"), PathBuf::from);
+    let fps = env_f64("HUNGER_VIDEO_FPS", 10.0).clamp(1.0, 60.0);
+    let speed = env_f64("HUNGER_VIDEO_SPEED", 1.0).clamp(0.1, 8.0);
+    let target_width = std::env::var("HUNGER_VIDEO_WIDTH")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|width| *width >= 160);
+
+    let Some((src_w, src_h, duration)) = probe_info(&ffmpeg, &video_path) else {
+        let _ = tx.try_send(LiveMessage::Closed);
+        return;
+    };
+    if let Some(duration) = duration {
+        control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .duration_secs = Some(duration);
+    }
+    let (out_w, out_h) = match target_width {
+        Some(width) => {
+            let height = ((width as u64 * src_h as u64) / src_w as u64).max(1) as u32;
+            (width, height)
+        }
+        None => (src_w, src_h),
+    };
+    let filters = match target_width {
+        Some(_) => format!("fps={fps},scale={out_w}:{out_h},format=rgba"),
+        None => format!("fps={fps},format=rgba"),
+    };
+
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut pass_offset = 0.0f64;
+    'pass: loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut command = Command::new(&ffmpeg);
+        command.args(["-v", "error"]);
+        if pass_offset > 0.01 {
+            command.args(["-ss", &format!("{pass_offset:.3}")]);
+        }
+        let mut child = match command
+            .arg("-i")
+            .arg(&video_path)
+            .args([
+                "-vf", &filters, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => break,
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            break;
+        };
+        let mut reader = std::io::BufReader::with_capacity(1 << 20, stdout);
+        let frame_len = out_w as usize * out_h as usize * 4;
+        let mut buffer = vec![0u8; frame_len];
+        let interval = Duration::from_secs_f64(1.0 / (fps * speed));
+        let started = Instant::now();
+        let mut index: u64 = 0;
+        let mut restart_offset: Option<f64> = None;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                break 'pass;
+            }
+            // Playback controls: seek restarts ffmpeg at the new offset
+            // (checked even while paused); pause simply stops pulling
+            // frames, backpressuring ffmpeg through the pipe.
+            let (paused, seek) = {
+                let mut state = control.lock().unwrap_or_else(|e| e.into_inner());
+                (state.paused, state.seek.take())
+            };
+            if let Some(seek) = seek {
+                pass_offset = seek.clamp(0.0, duration.unwrap_or(f64::MAX));
+                control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .position_secs = pass_offset;
+                let _ = child.kill();
+                restart_offset = Some(pass_offset);
+                break;
+            }
+            if paused {
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            if reader.read_exact(&mut buffer).is_err() {
+                break;
+            }
+            if stop.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                break 'pass;
+            }
+            let data = std::mem::replace(&mut buffer, vec![0u8; frame_len]);
+            let _ = tx.try_send(LiveMessage::Frame(OwnedFrame {
+                width: out_w as usize,
+                height: out_h as usize,
+                data,
+            }));
+            index += 1;
+            control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .position_secs = pass_offset + index as f64 / fps;
+            let due = interval
+                .checked_mul(index.min(u32::MAX as u64) as u32)
+                .and_then(|offset| started.checked_add(offset));
+            if let Some(due) = due {
+                let now = Instant::now();
+                if due > now {
+                    thread::sleep(due - now);
+                }
+            }
+        }
+        let _ = child.wait();
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(offset) = restart_offset {
+            pass_offset = offset;
+            continue 'pass;
+        }
+        // Natural end of stream: loop from the start unless disabled.
+        let loop_it = control.lock().unwrap_or_else(|e| e.into_inner()).loop_it;
+        if !loop_it {
+            break;
+        }
+        pass_offset = 0.0;
+    }
+    if !stop.load(Ordering::SeqCst) {
+        let _ = tx.try_send(LiveMessage::Closed);
     }
 }
 
@@ -660,6 +1117,33 @@ mod tests {
         live.disable();
         assert!(!live.status().running);
         assert!(!live.controller_snapshot().enabled());
+    }
+
+    #[test]
+    fn parse_dimensions_from_ffmpeg_info() {
+        let info = "Input #0, mov,mp4_from_search_index, from 'hunger.mp4':\n  \
+            Stream #0:0[0x1](und): Video: hevc (Main 10) (hvc1 / 0x31637668), \
+            yuv420p10le(tv, bt709), 2560x1440, 60 fps, 59.94 tbr, 60k tbn\n  \
+            Stream #0:1(und): Audio: aac (LC), 48000 Hz, stereo";
+        assert_eq!(parse_dimensions(info), Some((2560, 1440)));
+        assert_eq!(parse_dimensions("Stream #0:1: Audio: aac, 48000 Hz"), None);
+        assert_eq!(parse_dimensions(""), None);
+        let with_duration = "  Duration: 00:00:22.87, start: 0.000000, bitrate: 15117 kb/s";
+        let parsed = parse_duration(with_duration).expect("duration should parse");
+        assert!((parsed - 22.87).abs() < 0.01, "got {parsed}");
+        assert_eq!(parse_duration("no duration here"), None);
+    }
+
+    #[test]
+    fn video_replay_enable_disable_does_not_hang() {
+        let mut live = LiveCapture::start_video(
+            std::env::temp_dir().join("ho-no-such-video.mp4"),
+            std::env::temp_dir(),
+        );
+        live.enable();
+        assert!(live.status().running);
+        live.disable();
+        assert!(!live.status().running);
     }
 
     #[test]

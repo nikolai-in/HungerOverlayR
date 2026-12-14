@@ -36,6 +36,52 @@ Requires a recent stable Rust toolchain and a working graphics driver:
 cargo run
 ```
 
+### Virtual machines and software rendering
+
+The ImGui renderer needs OpenGL 3.0 or newer (3.3 core preferred; 3.0 compatibility is
+requested as a fallback). A Windows guest on a basic display adapter — the default VGA device
+in many VM setups — only gets OpenGL 1.1, which used to fail inside `glow` with
+`Get parameter string 0x8B8C failed`. The app now detects that case and exits with a message
+naming the OpenGL version it found.
+
+To run it in a VM anyway:
+
+- Give the guest a 3D-capable GPU driver (GPU passthrough, or a hypervisor 3D driver that
+  exposes OpenGL 3.x). Changing a Proxmox VGA model to virtio-gpu/QXL/SPICE usually is not
+  enough on its own: those provide a display device, and a Windows guest typically still ends
+  up on Microsoft's OpenGL 1.1 basic driver.
+- Or use Mesa3D's software rasterizer (llvmpipe): download the x64 Mesa3D-for-Windows build
+  and either copy its `opengl32.dll` (plus any companion DLLs) next to the executable — for
+  `cargo run` that is `target\debug\opengl32.dll` — or point glutin at it:
+
+  ```powershell
+  $env:GLUTIN_WGL_OPENGL_DLL = "C:\path\to\mesa\opengl32.dll"
+  cargo run
+  ```
+
+  Rendering is then done on the CPU, which is plenty for this UI while testing, though the
+  live-capture marker path will be noticeably slower than on real hardware.
+
+### Testing with a video replay (no game needed)
+
+Set `HUNGER_VIDEO_REPLAY` to a gameplay recording (e.g. an `.mp4` of a session) and the live
+marker pipeline is fed by an ffmpeg subprocess instead of capturing the game window. Play the
+same video fullscreen and the marker layer draws over it exactly as it would over the game;
+the Settings status line reports `Video replay · N cells · M item badges`.
+
+```powershell
+$env:FFMPEG = "C:\path\to\ffmpeg.exe"        # or put ffmpeg on PATH
+$env:HUNGER_VIDEO_REPLAY = "C:\path\to\session.mp4"
+cargo run
+# then enable "In-game item markers" in Settings
+```
+
+Optional knobs: `HUNGER_VIDEO_FPS` (frames fed to the recogniser per second, default 10),
+`HUNGER_VIDEO_SPEED` (replay speed multiplier, default 1), `HUNGER_VIDEO_WIDTH` (downscale
+the video to this width, default native), `HUNGER_VIDEO_LOOP=0` (play once instead of
+looping). `tests/video_pipeline.rs` exercises the same path automatically when an mp4 and
+ffmpeg are available.
+
 The initial target is Windows. Borderless-windowed mode will be needed for an overlay to appear
 above the game once the native overlay/window integration is implemented.
 
