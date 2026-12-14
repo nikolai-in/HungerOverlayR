@@ -294,6 +294,14 @@ impl CaptureService {
     }
 }
 
+/// Capture the game window titled `window_title` to a temporary PNG and
+/// return its path (the caller deletes it). Used by the Map tab's OCR map
+/// detection, which OCRs a full frame. `None` when the window isn't found
+/// or the capture fails.
+pub fn capture_window_to_png(window_title: &str) -> Option<PathBuf> {
+    capture_window_screenshot(window_title).map(|frame| frame.path)
+}
+
 fn chrono_now_iso() -> String {
     #[cfg(windows)]
     {

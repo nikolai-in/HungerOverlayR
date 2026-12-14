@@ -8,7 +8,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::db::RawDatabase;
+use crate::{
+    db::RawDatabase,
+    journal::{similarity, OcrLine},
+};
 
 const HOW: [&str; 4] = ["objective", "container", "gather", "placed"];
 
@@ -869,6 +872,23 @@ pub fn markers_for(
     out
 }
 
+/// Match OCR lines (from a captured in-game map screen) against known map
+/// names, returning the best slug at similarity >= 0.7. This is the simple
+/// counterpart to upstream's template-matching map tracker: the in-game map
+/// shows its location name as text, and OCR only has to get close.
+pub fn match_map_name(lines: &[OcrLine], maps: &[MapInfo]) -> Option<String> {
+    let mut best: Option<(&MapInfo, f64)> = None;
+    for line in lines {
+        for map in maps {
+            let score = similarity(&line.text, &map.name);
+            if score >= 0.7 && best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((map, score));
+            }
+        }
+    }
+    best.map(|(map, _)| map.slug.clone())
+}
+
 pub fn active_quests(
     data: Option<&QuestMarkersData>,
     pinned: &[String],
@@ -1077,6 +1097,50 @@ mod tests {
         assert_eq!(loot.here[0].slug, "copper-twine");
         assert_eq!(loot.boxes.len(), 1);
         assert_eq!(loot.boxes[0].ns, "tooling-bin");
+    }
+
+    #[test]
+    fn match_map_name_picks_best_ocr_match() {
+        let maps = vec![
+            MapInfo {
+                slug: "sarlat-farm".to_string(),
+                name: "Sarlat Farm".to_string(),
+                ..Default::default()
+            },
+            MapInfo {
+                slug: "jacques-bridge".to_string(),
+                name: "Jacques Bridge".to_string(),
+                ..Default::default()
+            },
+        ];
+        let lines = |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|t| OcrLine {
+                    text: (*t).to_string(),
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            match_map_name(&lines(&["Sarlat Farm"]), &maps).as_deref(),
+            Some("sarlat-farm")
+        );
+        // OCR noise still matches the right map.
+        assert_eq!(
+            match_map_name(
+                &lines(&["INVENTORY", "Sariet Farm", "Jacques Bridge"]),
+                &maps
+            )
+            .as_deref(),
+            Some("jacques-bridge")
+        );
+        assert_eq!(match_map_name(&lines(&["ITEM STASH"]), &maps), None);
+        assert_eq!(match_map_name(&[], &maps), None);
+        assert_eq!(match_map_name(&lines(&["Sarlat Farm"]), &[]), None);
     }
 
     #[test]
