@@ -1273,16 +1273,28 @@ impl App {
             .iter()
             .find(|map| map.slug == self.map_selected)
         {
-            if let Some(texture) = map
+            let avail = ui.content_region_avail()[0].clamp(220.0, 960.0);
+            let texture = map
                 .image
                 .as_deref()
-                .and_then(|path| images.get(gl, &self.data_dir, path, 512))
-            {
-                let avail = ui.content_region_avail()[0].clamp(220.0, 960.0);
-                let size = [avail, avail];
-                Image::new(texture, size).build(ui);
-            } else {
-                ui.text_disabled("Map image isn't in data/images yet.");
+                .and_then(|path| images.get(gl, &self.data_dir, path, 512));
+            match texture {
+                Some(texture) => {
+                    Image::new(texture, [avail, avail]).build(ui);
+                }
+                None if map
+                    .image
+                    .as_deref()
+                    .is_some_and(|path| images.is_pending(path, 512)) =>
+                {
+                    // Decoding in the background (large WebPs can take a
+                    // while in debug builds); reserve the image's space.
+                    ui.dummy([avail, avail]);
+                    ui.text_disabled("Loading map image...");
+                }
+                None => {
+                    ui.text_disabled("Map image isn't in data/images yet.");
+                }
             }
         }
         ui.text(format!(

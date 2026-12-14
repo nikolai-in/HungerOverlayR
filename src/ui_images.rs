@@ -63,6 +63,12 @@ impl UiImages {
         None
     }
 
+    /// Whether a thumbnail for this image is still being decoded in the
+    /// background (vs. failed/missing), for loading placeholders.
+    pub fn is_pending(&self, site_path: &str, max_size: u32) -> bool {
+        self.loading.contains(&format!("{site_path}#{max_size}"))
+    }
+
     fn spawn_loaders(&mut self) {
         if self.load_tx.is_some() {
             return;
