@@ -5,6 +5,8 @@ use hunger_overlay_native::{
 
 use std::{
     num::NonZeroU32,
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -86,6 +88,10 @@ fn main() {
     // unchanged frames avoids a Mesa render + 14MB readback + GDI present
     // on the UI thread 10x/second, which starves click handling.
     let mut last_presented_marker_frame: Option<hunger_overlay_native::markers::MarkerFrame> = None;
+    // Reused BGRA readback buffer + the presenter thread that owns the
+    // costly DIB copy / UpdateLayeredWindow work (see spawn_marker_presenter).
+    let mut marker_pixels: Vec<u8> = Vec::new();
+    let marker_present_tx = spawn_marker_presenter();
     if let Err(error) = platform::set_marker_passthrough(&marker_window) {
         eprintln!("Couldn't make marker window transparent and click-through: {error}");
     }
@@ -403,11 +409,12 @@ fn main() {
                                     if let Err(error) = marker_renderer.render(marker_draw_data) {
                                         eprintln!("Marker render error: {error}");
                                     } else {
-                                        let mut pixels =
-                                            vec![
-                                                0;
-                                                marker_size.0 as usize * marker_size.1 as usize * 4
-                                            ];
+                                        let needed = marker_size.0 as usize
+                                            * marker_size.1 as usize
+                                            * 4;
+                                        if marker_pixels.len() < needed {
+                                            marker_pixels.resize(needed, 0);
+                                        }
                                         unsafe {
                                             marker_renderer.gl_context().read_pixels(
                                                 0,
@@ -420,25 +427,64 @@ fn main() {
                                                 // swizzle over every pixel.
                                                 glow::BGRA,
                                                 glow::UNSIGNED_BYTE,
-                                                glow::PixelPackData::Slice(&mut pixels),
+                                                glow::PixelPackData::Slice(
+                                                    &mut marker_pixels[..needed],
+                                                ),
                                             );
                                         }
-                                        if let Err(error) = platform::present_marker_layer(
-                                            &marker_window,
-                                            &pixels,
-                                            marker_size.0,
-                                            marker_size.1,
-                                        ) {
-                                            eprintln!("Marker layer update failed: {error}");
-                                        } else {
-                                            last_presented_marker_frame = Some(frame.clone());
-                                        }
-                                        if let Err(error) =
-                                            platform::raise_overlay_above_marker(&window)
-                                        {
-                                            eprintln!(
-                                                "Couldn't keep overlay above marker layer: {error}"
-                                            );
+                                        // Hand the DIB copy + UpdateLayeredWindow
+                                        // present to the presenter thread so this
+                                        // event-loop thread stays responsive to
+                                        // clicks while markers are being drawn.
+                                        let (dest_x, dest_y) = marker_window
+                                            .outer_position()
+                                            .map(|position| (position.x, position.y))
+                                            .unwrap_or((0, 0));
+                                        let job = MarkerPresentJob {
+                                            hwnd: platform::window_hwnd(&marker_window)
+                                                .unwrap_or(0),
+                                            overlay_hwnd: platform::window_hwnd(&window)
+                                                .unwrap_or(0),
+                                            pixels: std::mem::take(&mut marker_pixels),
+                                            width: marker_size.0,
+                                            height: marker_size.1,
+                                            x: dest_x,
+                                            y: dest_y,
+                                        };
+                                        match marker_present_tx.try_send(job) {
+                                            Ok(()) => {
+                                                last_presented_marker_frame =
+                                                    Some(frame.clone());
+                                            }
+                                            Err(mpsc::TrySendError::Full(job)) => {
+                                                // Presenter is behind; drop this
+                                                // frame (the next tick retries,
+                                                // since it isn't marked presented).
+                                                marker_pixels = job.pixels;
+                                            }
+                                            Err(mpsc::TrySendError::Disconnected(job)) => {
+                                                marker_pixels = job.pixels;
+                                                if let Err(error) = platform::present_marker_layer(
+                                                    &marker_window,
+                                                    &marker_pixels,
+                                                    marker_size.0,
+                                                    marker_size.1,
+                                                ) {
+                                                    eprintln!(
+                                                        "Marker layer update failed: {error}"
+                                                    );
+                                                } else {
+                                                    last_presented_marker_frame =
+                                                        Some(frame.clone());
+                                                }
+                                                if let Err(error) =
+                                                    platform::raise_overlay_above_marker(&window)
+                                                {
+                                                    eprintln!(
+                                                        "Couldn't keep overlay above marker layer: {error}"
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -616,6 +662,56 @@ fn logical_bounds(
         width: (size.width as f64 / scale).round() as i32,
         height: (size.height as f64 / scale).round() as i32,
     }
+}
+
+/// One rendered marker frame for the presenter thread: BGRA pixels plus the
+/// HWNDs (as `usize`) to present onto and to keep the overlay above.
+struct MarkerPresentJob {
+    hwnd: usize,
+    overlay_hwnd: usize,
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+}
+
+/// Owns the expensive half of marker presentation — the DIB row copy and
+/// `UpdateLayeredWindow` — on a dedicated thread, coalescing to the newest
+/// queued job. The event-loop thread only builds the ImGui marker frame,
+/// renders it to the marker GL context, and reads pixels back, so overlay
+/// clicks stay responsive while markers are being drawn (they were starved
+/// when all of this ran synchronously in `RedrawRequested`).
+fn spawn_marker_presenter() -> mpsc::SyncSender<MarkerPresentJob> {
+    let (tx, rx) = mpsc::sync_channel::<MarkerPresentJob>(2);
+    thread::spawn(move || {
+        while let Ok(mut job) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                job = newer;
+            }
+            if job.hwnd == 0 {
+                continue;
+            }
+            match platform::present_marker_layer_hwnd(
+                job.hwnd,
+                &job.pixels,
+                job.width,
+                job.height,
+                job.x,
+                job.y,
+            ) {
+                Ok(()) => {
+                    if job.overlay_hwnd != 0 {
+                        if let Err(error) = platform::raise_overlay_hwnd(job.overlay_hwnd) {
+                            eprintln!("Couldn't keep overlay above marker layer: {error}");
+                        }
+                    }
+                }
+                Err(error) => eprintln!("Marker layer update failed: {error}"),
+            }
+        }
+    });
+    tx
 }
 
 fn draw_markers(ui: &imgui::Ui, frame: &hunger_overlay_native::markers::MarkerFrame) {

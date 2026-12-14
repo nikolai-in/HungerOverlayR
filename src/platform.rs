@@ -270,8 +270,8 @@ mod native {
     }
 
     /// Cached memory DC + DIB section for `present_marker_layer`, kept alive
-    /// between presents (the caller is the UI thread) and recreated only
-    /// when the marker window or size changes. Allocating a ~14MB DIB and
+    /// between presents (thread-local to the presenting thread) and recreated
+    /// only when the marker window or size changes. Allocating a ~14MB DIB and
     /// fresh GDI handles for every marker frame starved click handling
     /// under software rendering.
     struct MarkerDibCache {
@@ -352,24 +352,92 @@ mod native {
         })
     }
 
+    fn hwnd_of(window: &Window) -> Option<HWND> {
+        let raw = window.window_handle().ok()?.as_raw();
+        match raw {
+            raw_window_handle::RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    /// Raw HWND of a winit window as a `usize`, for handing to the marker
+    /// presenter thread (USER calls on an HWND are thread-agnostic).
+    pub fn window_hwnd(window: &Window) -> Option<usize> {
+        hwnd_of(window).map(|hwnd| hwnd as usize)
+    }
+
+    pub fn present_marker_layer_hwnd(
+        hwnd: usize,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        dest_x: i32,
+        dest_y: i32,
+    ) -> Result<(), String> {
+        if hwnd == 0 {
+            return Err("invalid marker HWND".to_string());
+        }
+        present_hwnd(
+            hwnd as *mut std::ffi::c_void,
+            rgba,
+            width,
+            height,
+            dest_x,
+            dest_y,
+        )
+    }
+
+    pub fn raise_overlay_hwnd(hwnd: usize) -> Result<(), String> {
+        if hwnd == 0 {
+            return Err("invalid overlay HWND".to_string());
+        }
+        let hwnd = hwnd as *mut std::ffi::c_void;
+        unsafe {
+            if SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            ) == 0
+            {
+                return Err(format!(
+                    "couldn't keep overlay above marker layer: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn present_marker_layer(
         window: &Window,
         rgba: &[u8],
         width: u32,
         height: u32,
     ) -> Result<(), String> {
+        let hwnd = hwnd_of(window)
+            .ok_or_else(|| "marker window doesn't have a Win32 handle".to_string())?;
+        let position = window
+            .outer_position()
+            .map_err(|error| format!("couldn't get marker position: {error}"))?;
+        present_hwnd(hwnd, rgba, width, height, position.x, position.y)
+    }
+
+    fn present_hwnd(
+        hwnd: HWND,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        dest_x: i32,
+        dest_y: i32,
+    ) -> Result<(), String> {
         let required = width as usize * height as usize * 4;
         if width == 0 || height == 0 || rgba.len() < required {
             return Err("invalid marker framebuffer dimensions".to_string());
         }
-        let raw = window
-            .window_handle()
-            .map_err(|e| format!("couldn't get marker HWND: {e}"))?
-            .as_raw();
-        let hwnd = match raw {
-            raw_window_handle::RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
-            _ => return Err("marker window doesn't have a Win32 handle".to_string()),
-        };
 
         unsafe {
             // Winit may rewrite its cached HWND styles during show/resize
@@ -402,15 +470,9 @@ mod native {
                 target[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
             }
 
-            let position = match window.outer_position() {
-                Ok(position) => position,
-                Err(error) => {
-                    return Err(format!("couldn't get marker position: {error}"));
-                }
-            };
             let destination = POINT {
-                x: position.x,
-                y: position.y,
+                x: dest_x,
+                y: dest_y,
             };
             let size = SIZE {
                 cx: width as i32,
@@ -534,6 +596,25 @@ mod native {
         Err("marker layers are only supported on Windows".to_string())
     }
 
+    pub fn window_hwnd(_window: &Window) -> Option<usize> {
+        None
+    }
+
+    pub fn present_marker_layer_hwnd(
+        _hwnd: usize,
+        _rgba: &[u8],
+        _width: u32,
+        _height: u32,
+        _dest_x: i32,
+        _dest_y: i32,
+    ) -> Result<(), String> {
+        Err("marker layers are only supported on Windows".to_string())
+    }
+
+    pub fn raise_overlay_hwnd(_hwnd: usize) -> Result<(), String> {
+        Err("overlay z-order is only supported on Windows".to_string())
+    }
+
     pub fn find_window_title(_title: &str) -> bool {
         false
     }
@@ -560,6 +641,30 @@ pub fn present_marker_layer(
     height: u32,
 ) -> Result<(), String> {
     native::present_marker_layer(window, rgba, width, height)
+}
+
+/// Raw HWND of a window as `usize` (0/`None` when unavailable), for handing
+/// windows to background threads such as the marker presenter.
+pub fn window_hwnd(window: &Window) -> Option<usize> {
+    native::window_hwnd(window)
+}
+
+/// Present BGRA pixels onto a layered window by HWND (see
+/// `present_marker_layer`), callable from any thread.
+pub fn present_marker_layer_hwnd(
+    hwnd: usize,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    dest_x: i32,
+    dest_y: i32,
+) -> Result<(), String> {
+    native::present_marker_layer_hwnd(hwnd, rgba, width, height, dest_x, dest_y)
+}
+
+/// `raise_overlay_above_marker` by raw HWND, callable from any thread.
+pub fn raise_overlay_hwnd(hwnd: usize) -> Result<(), String> {
+    native::raise_overlay_hwnd(hwnd)
 }
 
 pub fn find_window_title(title: &str) -> bool {
