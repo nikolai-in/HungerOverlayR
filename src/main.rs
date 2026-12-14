@@ -73,25 +73,27 @@ fn main() {
         hunger_overlay_native::in_game_window::create_marker_surface(&event_loop, marker_bounds);
     let marker_window_id = marker_window.id();
     // Dear ImGui allows only one global context, so markers are drawn as a
-    // second frame of the main context and rendered into the marker GL
-    // context with its own renderer (its own copy of the font atlas).
-    let marker_gl = unsafe {
-        glow::Context::from_loader_function_cstr(|name| {
-            marker_context.display().get_proc_address(name).cast()
-        })
+    // second frame of the main context; the resulting draw data is deep-copied
+    // and handed to the marker worker thread, which owns the marker GL
+    // context and does the render + readback + layered present off the
+    // event-loop thread (see spawn_marker_worker).
+    let (font_rgba, font_width, font_height) = {
+        let atlas = imgui.fonts().build_rgba32_texture();
+        (atlas.data.to_vec(), atlas.width as u32, atlas.height as u32)
     };
-    let mut marker_renderer =
-        AutoRenderer::new(marker_gl, &mut imgui).expect("failed to initialize marker renderer");
+    let marker_worker_tx = spawn_marker_worker(
+        marker_context,
+        marker_surface,
+        font_rgba,
+        font_width,
+        font_height,
+    );
     let mut marker_size = (marker_bounds.2, marker_bounds.3);
     let mut last_marker_render = Instant::now() - Duration::from_secs(1);
-    // Last marker frame actually presented to the layered window. Skipping
-    // unchanged frames avoids a Mesa render + 14MB readback + GDI present
-    // on the UI thread 10x/second, which starves click handling.
+    // Last marker frame handed to the presenter. Skipping unchanged frames
+    // avoids a Mesa render + 14MB readback + GDI present 10x/second.
     let mut last_presented_marker_frame: Option<hunger_overlay_native::markers::MarkerFrame> = None;
-    // Reused BGRA readback buffer + the presenter thread that owns the
-    // costly DIB copy / UpdateLayeredWindow work (see spawn_marker_presenter).
-    let mut marker_pixels: Vec<u8> = Vec::new();
-    let marker_present_tx = spawn_marker_presenter();
+    let mut marker_worker_dead = false;
     if let Err(error) = platform::set_marker_passthrough(&marker_window) {
         eprintln!("Couldn't make marker window transparent and click-through: {error}");
     }
@@ -243,11 +245,11 @@ fn main() {
                     WindowEvent::RedrawRequested => {}
                     WindowEvent::Resized(size) => {
                         marker_size = (size.width, size.height);
-                        if let (Some(width), Some(height)) =
-                            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-                        {
-                            marker_surface.resize(&marker_context, width, height);
-                        }
+                        // The surface itself is owned by the marker worker.
+                        let _ = marker_worker_tx.try_send(MarkerWorkerMsg::Resize(
+                            size.width,
+                            size.height,
+                        ));
                     }
                     WindowEvent::CloseRequested => {
                         marker_visible = false;
@@ -389,106 +391,50 @@ fn main() {
                                 let marker_ui = imgui.frame();
                                 draw_markers(marker_ui, &frame);
                                 let marker_draw_data = imgui.render();
+                                // Deep-copy first (ends the render borrow),
+                                // then restore the main panel's display size.
                                 // Empty DrawData has a null CmdLists array and
-                                // crashes the glow renderer; skip it.
-                                if marker_draw_data.draw_lists_count() > 0
-                                    && marker_context.make_current(&marker_surface).is_ok()
-                                {
-                                    unsafe {
-                                        marker_renderer.gl_context().viewport(
-                                            0,
-                                            0,
-                                            mw.max(1.0) as i32,
-                                            mh.max(1.0) as i32,
-                                        );
-                                        marker_renderer
-                                            .gl_context()
-                                            .clear_color(0.0, 0.0, 0.0, 0.0);
-                                        marker_renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
-                                    }
-                                    if let Err(error) = marker_renderer.render(marker_draw_data) {
-                                        eprintln!("Marker render error: {error}");
-                                    } else {
-                                        let needed = marker_size.0 as usize
-                                            * marker_size.1 as usize
-                                            * 4;
-                                        if marker_pixels.len() < needed {
-                                            marker_pixels.resize(needed, 0);
+                                // crashes renderers; skip it.
+                                let owned_marker_draw_data = (marker_draw_data.draw_lists_count() > 0)
+                                    .then(|| {
+                                        SendOwnedDrawData(imgui::OwnedDrawData::from(
+                                            marker_draw_data,
+                                        ))
+                                    });
+                                imgui.io_mut().display_size = main_display_size;
+                                if let Some(owned_marker_draw_data) = owned_marker_draw_data {
+                                    let (dest_x, dest_y) = marker_window
+                                        .outer_position()
+                                        .map(|position| (position.x, position.y))
+                                        .unwrap_or((0, 0));
+                                    let job = MarkerWorkerJob {
+                                        hwnd: platform::window_hwnd(&marker_window).unwrap_or(0),
+                                        overlay_hwnd: platform::window_hwnd(&window).unwrap_or(0),
+                                        x: dest_x,
+                                        y: dest_y,
+                                        width: marker_size.0,
+                                        height: marker_size.1,
+                                        frame: owned_marker_draw_data,
+                                    };
+                                    match marker_worker_tx.try_send(MarkerWorkerMsg::Draw(job)) {
+                                        Ok(()) => {
+                                            last_presented_marker_frame = Some(frame.clone());
                                         }
-                                        unsafe {
-                                            marker_renderer.gl_context().read_pixels(
-                                                0,
-                                                0,
-                                                marker_size.0 as i32,
-                                                marker_size.1 as i32,
-                                                // BGRA matches the DIB section
-                                                // layout directly, so presenting
-                                                // is a row memcpy, not a per-pixel
-                                                // swizzle over every pixel.
-                                                glow::BGRA,
-                                                glow::UNSIGNED_BYTE,
-                                                glow::PixelPackData::Slice(
-                                                    &mut marker_pixels[..needed],
-                                                ),
-                                            );
+                                        Err(mpsc::TrySendError::Full(_)) => {
+                                            // Worker is behind; drop this frame
+                                            // (the next tick retries, since it
+                                            // isn't marked presented).
                                         }
-                                        // Hand the DIB copy + UpdateLayeredWindow
-                                        // present to the presenter thread so this
-                                        // event-loop thread stays responsive to
-                                        // clicks while markers are being drawn.
-                                        let (dest_x, dest_y) = marker_window
-                                            .outer_position()
-                                            .map(|position| (position.x, position.y))
-                                            .unwrap_or((0, 0));
-                                        let job = MarkerPresentJob {
-                                            hwnd: platform::window_hwnd(&marker_window)
-                                                .unwrap_or(0),
-                                            overlay_hwnd: platform::window_hwnd(&window)
-                                                .unwrap_or(0),
-                                            pixels: std::mem::take(&mut marker_pixels),
-                                            width: marker_size.0,
-                                            height: marker_size.1,
-                                            x: dest_x,
-                                            y: dest_y,
-                                        };
-                                        match marker_present_tx.try_send(job) {
-                                            Ok(()) => {
-                                                last_presented_marker_frame =
-                                                    Some(frame.clone());
-                                            }
-                                            Err(mpsc::TrySendError::Full(job)) => {
-                                                // Presenter is behind; drop this
-                                                // frame (the next tick retries,
-                                                // since it isn't marked presented).
-                                                marker_pixels = job.pixels;
-                                            }
-                                            Err(mpsc::TrySendError::Disconnected(job)) => {
-                                                marker_pixels = job.pixels;
-                                                if let Err(error) = platform::present_marker_layer(
-                                                    &marker_window,
-                                                    &marker_pixels,
-                                                    marker_size.0,
-                                                    marker_size.1,
-                                                ) {
-                                                    eprintln!(
-                                                        "Marker layer update failed: {error}"
-                                                    );
-                                                } else {
-                                                    last_presented_marker_frame =
-                                                        Some(frame.clone());
-                                                }
-                                                if let Err(error) =
-                                                    platform::raise_overlay_above_marker(&window)
-                                                {
-                                                    eprintln!(
-                                                        "Couldn't keep overlay above marker layer: {error}"
-                                                    );
-                                                }
+                                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                                            if !marker_worker_dead {
+                                                eprintln!(
+                                                    "Marker presenter thread stopped; marker drawing disabled."
+                                                );
+                                                marker_worker_dead = true;
                                             }
                                         }
                                     }
                                 }
-                                imgui.io_mut().display_size = main_display_size;
                             }
                         }
                     }
@@ -664,37 +610,434 @@ fn logical_bounds(
     }
 }
 
-/// One rendered marker frame for the presenter thread: BGRA pixels plus the
-/// HWNDs (as `usize`) to present onto and to keep the overlay above.
-struct MarkerPresentJob {
+/// `OwnedDrawData` is a heap deep copy of one frame's draw data, exclusively
+/// owned once handed to the worker, which only reads it through the safe
+/// `DrawData` accessors and drops it (freeing the clones) on that thread.
+struct SendOwnedDrawData(imgui::OwnedDrawData);
+unsafe impl Send for SendOwnedDrawData {}
+
+/// One marker draw job for the worker thread: a deep copy of the ImGui draw
+/// data (safe to render off-thread) plus where to present it.
+struct MarkerWorkerJob {
     hwnd: usize,
     overlay_hwnd: usize,
-    pixels: Vec<u8>,
-    width: u32,
-    height: u32,
     x: i32,
     y: i32,
+    width: u32,
+    height: u32,
+    frame: SendOwnedDrawData,
 }
 
-/// Owns the expensive half of marker presentation — the DIB row copy and
-/// `UpdateLayeredWindow` — on a dedicated thread, coalescing to the newest
-/// queued job. The event-loop thread only builds the ImGui marker frame,
-/// renders it to the marker GL context, and reads pixels back, so overlay
-/// clicks stay responsive while markers are being drawn (they were starved
-/// when all of this ran synchronously in `RedrawRequested`).
-fn spawn_marker_presenter() -> mpsc::SyncSender<MarkerPresentJob> {
-    let (tx, rx) = mpsc::sync_channel::<MarkerPresentJob>(2);
-    thread::spawn(move || {
-        while let Ok(mut job) = rx.recv() {
-            while let Ok(newer) = rx.try_recv() {
-                job = newer;
+enum MarkerWorkerMsg {
+    Draw(MarkerWorkerJob),
+    Resize(u32, u32),
+}
+
+type GlProgram = <glow::Context as HasContext>::Program;
+type GlBuffer = <glow::Context as HasContext>::Buffer;
+type GlTexture = <glow::Context as HasContext>::Texture;
+type GlVertexArray = <glow::Context as HasContext>::VertexArray;
+type GlUniformLocation = <glow::Context as HasContext>::UniformLocation;
+
+// GLSL 1.30 shaders: accepted by every context we accept (>= 3.0), including
+// 3.3 core contexts, and enough for ImGui's textured triangles.
+const MARKER_VERTEX_SRC: &str = r#"
+attribute vec2 position;
+attribute vec2 uv;
+attribute vec4 color;
+uniform mat4 matrix;
+varying vec2 fragment_uv;
+varying vec4 fragment_color;
+vec4 srgb_to_linear(vec4 srgb_color) {
+    vec3 srgb = srgb_color.rgb;
+    vec3 selector = ceil(srgb - 0.04045);
+    vec3 less_than_branch = srgb / 12.92;
+    vec3 greater_than_branch = pow((srgb + 0.055) / 1.055, vec3(2.4));
+    return vec4(mix(less_than_branch, greater_than_branch, selector), srgb_color.a);
+}
+void main() {
+    fragment_uv = uv;
+    fragment_color = srgb_to_linear(color);
+    gl_Position = matrix * vec4(position.xy, 0, 1);
+}
+"#;
+
+const MARKER_FRAGMENT_SRC: &str = r#"
+uniform sampler2D tex;
+varying vec2 fragment_uv;
+varying vec4 fragment_color;
+vec4 linear_to_srgb(vec4 linear_color) {
+    vec3 linear = linear_color.rgb;
+    vec3 selector = ceil(linear - 0.0031308);
+    vec3 less_than_branch = linear * 12.92;
+    vec3 greater_than_branch = 1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055;
+    return vec4(mix(less_than_branch, greater_than_branch, selector), linear_color.a);
+}
+void main() {
+    gl_FragColor = linear_to_srgb(texture2D(tex, fragment_uv.st) * fragment_color);
+}
+"#;
+
+fn bytes_of<T>(slice: &[T]) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts(
+            slice.as_ptr().cast::<u8>(),
+            slice.len() * std::mem::size_of::<T>(),
+        )
+    }
+}
+
+/// Minimal ImGui draw-list renderer for the marker worker thread. The main
+/// thread owns the single ImGui context, so this renders deep-copied draw
+/// data (`OwnedDrawData`) with the same semantics as imgui-glow-renderer
+/// (ortho projection, scissor clip rects, sRGB output) but only needs the
+/// font atlas texture — marker frames never use custom textures.
+struct MarkerGpuRenderer {
+    gl: glow::Context,
+    program: GlProgram,
+    vbo: GlBuffer,
+    ebo: GlBuffer,
+    vao: GlVertexArray,
+    font_texture: GlTexture,
+    matrix_location: GlUniformLocation,
+    base_vertex: bool,
+}
+
+impl MarkerGpuRenderer {
+    fn new(gl: glow::Context, font_rgba: &[u8], font_w: u32, font_h: u32) -> Option<Self> {
+        use imgui_glow_renderer::versions::GlVersion;
+        let base_vertex = GlVersion::read(&gl) >= GlVersion::gl(3, 2);
+        unsafe {
+            let vertex_shader = gl.create_shader(glow::VERTEX_SHADER).ok()?;
+            gl.shader_source(vertex_shader, MARKER_VERTEX_SRC);
+            gl.compile_shader(vertex_shader);
+            if !gl.get_shader_compile_status(vertex_shader) {
+                eprintln!(
+                    "Marker vertex shader failed: {}",
+                    gl.get_shader_info_log(vertex_shader)
+                );
+                return None;
             }
+            let fragment_shader = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
+            gl.shader_source(fragment_shader, MARKER_FRAGMENT_SRC);
+            gl.compile_shader(fragment_shader);
+            if !gl.get_shader_compile_status(fragment_shader) {
+                eprintln!(
+                    "Marker fragment shader failed: {}",
+                    gl.get_shader_info_log(fragment_shader)
+                );
+                return None;
+            }
+            let program = gl.create_program().ok()?;
+            gl.attach_shader(program, vertex_shader);
+            gl.attach_shader(program, fragment_shader);
+            gl.bind_attrib_location(program, 0, "position");
+            gl.bind_attrib_location(program, 1, "uv");
+            gl.bind_attrib_location(program, 2, "color");
+            gl.link_program(program);
+            if !gl.get_program_link_status(program) {
+                eprintln!(
+                    "Marker program link failed: {}",
+                    gl.get_program_info_log(program)
+                );
+                return None;
+            }
+            gl.detach_shader(program, vertex_shader);
+            gl.detach_shader(program, fragment_shader);
+            gl.delete_shader(vertex_shader);
+            gl.delete_shader(fragment_shader);
+            let matrix_location = gl.get_uniform_location(program, "matrix")?;
+            let texture_location = gl.get_uniform_location(program, "tex")?;
+            gl.uniform_1_i32(Some(&texture_location), 0);
+
+            let vao = gl.create_vertex_array().ok()?;
+            gl.bind_vertex_array(Some(vao));
+            let vbo = gl.create_buffer().ok()?;
+            let ebo = gl.create_buffer().ok()?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+            let stride = std::mem::size_of::<imgui::DrawVert>() as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(
+                0,
+                2,
+                glow::FLOAT,
+                false,
+                stride,
+                std::mem::offset_of!(imgui::DrawVert, pos) as i32,
+            );
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(
+                1,
+                2,
+                glow::FLOAT,
+                false,
+                stride,
+                std::mem::offset_of!(imgui::DrawVert, uv) as i32,
+            );
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(
+                2,
+                4,
+                glow::UNSIGNED_BYTE,
+                true,
+                stride,
+                std::mem::offset_of!(imgui::DrawVert, col) as i32,
+            );
+
+            let font_texture = gl.create_texture().ok()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(font_texture));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::SRGB8_ALPHA8 as i32,
+                font_w as i32,
+                font_h as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                Some(font_rgba),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
+            gl.active_texture(glow::TEXTURE0);
+            gl.enable(glow::BLEND);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func_separate(
+                glow::SRC_ALPHA,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            );
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::STENCIL_TEST);
+            gl.enable(glow::SCISSOR_TEST);
+
+            Some(Self {
+                gl,
+                program,
+                vbo,
+                ebo,
+                vao,
+                font_texture,
+                matrix_location,
+                base_vertex,
+            })
+        }
+    }
+
+    fn render(&self, job: &MarkerWorkerJob) {
+        let Some(draw_data) = job.frame.0.draw_data() else {
+            return;
+        };
+        let fb_width = draw_data.display_size[0] * draw_data.framebuffer_scale[0];
+        let fb_height = draw_data.display_size[1] * draw_data.framebuffer_scale[1];
+        if !(fb_width > 0.0 && fb_height > 0.0) {
+            return;
+        }
+        let gl = &self.gl;
+        let [left, top] = draw_data.display_pos;
+        let right = left + draw_data.display_size[0];
+        let bottom = top + draw_data.display_size[1];
+        let matrix: [f32; 16] = [
+            2.0 / (right - left),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            2.0 / (top - bottom),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -1.0,
+            0.0,
+            (right + left) / (left - right),
+            (top + bottom) / (bottom - top),
+            0.0,
+            1.0,
+        ];
+        let index_type = if std::mem::size_of::<imgui::DrawIdx>() == 2 {
+            glow::UNSIGNED_SHORT
+        } else {
+            glow::UNSIGNED_INT
+        };
+        unsafe {
+            gl.viewport(0, 0, fb_width as i32, fb_height as i32);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.use_program(Some(self.program));
+            gl.uniform_matrix_4_f32_slice(Some(&self.matrix_location), false, &matrix);
+            gl.bind_vertex_array(Some(self.vao));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.font_texture));
+
+            for draw_list in draw_data.draw_lists() {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    bytes_of(draw_list.vtx_buffer()),
+                    glow::STREAM_DRAW,
+                );
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
+                gl.buffer_data_u8_slice(
+                    glow::ELEMENT_ARRAY_BUFFER,
+                    bytes_of(draw_list.idx_buffer()),
+                    glow::STREAM_DRAW,
+                );
+                for command in draw_list.commands() {
+                    let imgui::DrawCmd::Elements { count, cmd_params } = command else {
+                        continue;
+                    };
+                    if count == 0 {
+                        continue;
+                    }
+                    let clip_off = draw_data.display_pos;
+                    let scale = draw_data.framebuffer_scale;
+                    let clip_x1 = (cmd_params.clip_rect[0] - clip_off[0]) * scale[0];
+                    let clip_y1 = (cmd_params.clip_rect[1] - clip_off[1]) * scale[1];
+                    let clip_x2 = (cmd_params.clip_rect[2] - clip_off[0]) * scale[0];
+                    let clip_y2 = (cmd_params.clip_rect[3] - clip_off[1]) * scale[1];
+                    if clip_x1 >= fb_width || clip_y1 >= fb_height || clip_x2 < 0.0 || clip_y2 < 0.0
+                    {
+                        continue;
+                    }
+                    gl.scissor(
+                        clip_x1 as i32,
+                        (fb_height - clip_y2) as i32,
+                        (clip_x2 - clip_x1) as i32,
+                        (clip_y2 - clip_y1) as i32,
+                    );
+                    if self.base_vertex {
+                        gl.draw_elements_base_vertex(
+                            glow::TRIANGLES,
+                            count as i32,
+                            index_type,
+                            (cmd_params.idx_offset * std::mem::size_of::<imgui::DrawIdx>()) as i32,
+                            cmd_params.vtx_offset as i32,
+                        );
+                    } else {
+                        // No glDrawElementsBaseVertex (<3.2): bake the vertex
+                        // offset into a temporary index buffer for this command.
+                        let adjusted: Vec<imgui::DrawIdx> = draw_list.idx_buffer()
+                            [cmd_params.idx_offset..cmd_params.idx_offset + count]
+                            .iter()
+                            .map(|index| {
+                                (*index as u32 + cmd_params.vtx_offset as u32) as imgui::DrawIdx
+                            })
+                            .collect();
+                        gl.buffer_data_u8_slice(
+                            glow::ELEMENT_ARRAY_BUFFER,
+                            bytes_of(&adjusted),
+                            glow::STREAM_DRAW,
+                        );
+                        gl.draw_elements(glow::TRIANGLES, count as i32, index_type, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Owns the marker GL context and everything expensive about drawing markers
+/// — GL render, BGRA readback, DIB copy/`UpdateLayeredWindow` present, and
+/// the overlay z-order raise — on a dedicated thread, coalescing to the
+/// newest queued draw job. The event-loop thread only builds the marker
+/// ImGui frame and deep-copies its draw data, so overlay clicks stay
+/// responsive while markers are being drawn under software rendering.
+fn spawn_marker_worker(
+    context: glutin::context::NotCurrentContext,
+    surface: Surface<WindowSurface>,
+    font_rgba: Vec<u8>,
+    font_w: u32,
+    font_h: u32,
+) -> mpsc::SyncSender<MarkerWorkerMsg> {
+    let (tx, rx) = mpsc::sync_channel::<MarkerWorkerMsg>(2);
+    thread::spawn(move || {
+        let context = match context.make_current(&surface) {
+            Ok(context) => context,
+            Err(error) => {
+                eprintln!("Couldn't make marker context current on worker thread: {error}");
+                return;
+            }
+        };
+        let gl = unsafe {
+            glow::Context::from_loader_function_cstr(|name| {
+                context.display().get_proc_address(name).cast()
+            })
+        };
+        let Some(renderer) = MarkerGpuRenderer::new(gl, &font_rgba, font_w, font_h) else {
+            eprintln!("Couldn't initialize the marker GPU renderer on the worker thread");
+            return;
+        };
+        let mut pixels: Vec<u8> = Vec::new();
+        let mut pending_resize: Option<(u32, u32)> = None;
+        while let Ok(mut msg) = rx.recv() {
+            let mut job: Option<MarkerWorkerJob> = None;
+            loop {
+                match msg {
+                    MarkerWorkerMsg::Resize(width, height) => {
+                        pending_resize = Some((width, height))
+                    }
+                    MarkerWorkerMsg::Draw(draw) => job = Some(draw),
+                }
+                match rx.try_recv() {
+                    Ok(next) => msg = next,
+                    Err(_) => break,
+                }
+            }
+            if let Some((width, height)) = pending_resize.take() {
+                if let (Some(width), Some(height)) =
+                    (NonZeroU32::new(width), NonZeroU32::new(height))
+                {
+                    surface.resize(&context, width, height);
+                }
+            }
+            let Some(job) = job else {
+                continue;
+            };
             if job.hwnd == 0 {
                 continue;
             }
+            renderer.render(&job);
+            let needed = job.width as usize * job.height as usize * 4;
+            if pixels.len() < needed {
+                pixels.resize(needed, 0);
+            }
+            unsafe {
+                renderer.gl.read_pixels(
+                    0,
+                    0,
+                    job.width as i32,
+                    job.height as i32,
+                    glow::BGRA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut pixels[..needed]),
+                );
+            }
             match platform::present_marker_layer_hwnd(
                 job.hwnd,
-                &job.pixels,
+                &pixels[..needed],
                 job.width,
                 job.height,
                 job.x,

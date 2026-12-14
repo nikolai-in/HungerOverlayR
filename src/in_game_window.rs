@@ -3,7 +3,7 @@
 
 use glutin::{
     config::{ConfigTemplateBuilder, GlConfig},
-    context::{NotCurrentGlContext, PossiblyCurrentContext},
+    context::{NotCurrentContext, NotCurrentGlContext, PossiblyCurrentGlContext},
     display::{GetGlDisplay, GlDisplay},
     surface::{Surface, SurfaceAttributesBuilder, WindowSurface},
 };
@@ -66,10 +66,13 @@ pub fn create_marker_attributes(bounds: (i32, i32, u32, u32)) -> WindowAttribute
         .with_window_level(WindowLevel::AlwaysOnTop)
 }
 
+/// Creates the marker window and its GL surface, returning the context
+/// *not current* so the marker presenter thread can own it (make it current
+/// there). The version guard runs against a briefly-current context first.
 pub fn create_marker_surface(
     event_loop: &EventLoop<PlatformEvent>,
     bounds: (i32, i32, u32, u32),
-) -> (Window, Surface<WindowSurface>, PossiblyCurrentContext) {
+) -> (Window, Surface<WindowSurface>, NotCurrentContext) {
     let attributes = create_marker_attributes(bounds);
     let (window, config) = glutin_winit::DisplayBuilder::new()
         .with_window_attributes(Some(attributes))
@@ -120,7 +123,10 @@ pub fn create_marker_surface(
     let _ = crate::gl_context::require_supported_version(|name| {
         context.display().get_proc_address(name).cast()
     });
-    (window, surface, context)
+    let not_current = context
+        .make_not_current()
+        .expect("failed to make marker OpenGL context not current");
+    (window, surface, not_current)
 }
 
 #[cfg(test)]
