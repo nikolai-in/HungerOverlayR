@@ -1,10 +1,23 @@
 // Lazy OpenGL texture cache for images shipped in the original app's data/images directory.
-use std::{collections::HashMap, path::Path};
+// Thumbnail decode/resize runs on a small background pool: decoding a
+// gallery of icons synchronously on the UI thread froze the overlay for
+// seconds on first visit to a tab (measured ~9s for 88 icons in debug).
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, Mutex},
+    thread,
+};
 
 use glow::HasContext;
 use imgui::TextureId;
 
 use crate::image_path::image_file;
+
+type ThumbnailJob = (String, PathBuf, u32);
+type ThumbnailResult = (String, Option<(Vec<u8>, u32, u32)>);
+
+const LOADER_THREADS: usize = 4;
 
 #[derive(Default)]
 pub struct UiImages {
@@ -14,9 +27,17 @@ pub struct UiImages {
     // Re-uploadable textures (e.g. the live video replay preview), keyed by
     // name, with the generation of the last upload for change detection.
     dynamic: HashMap<String, (glow::Texture, u64)>,
+    // Background thumbnail loading state.
+    loading: HashSet<String>,
+    failed: HashSet<String>,
+    load_tx: Option<mpsc::Sender<ThumbnailJob>>,
+    loaded_rx: Option<mpsc::Receiver<ThumbnailResult>>,
 }
 
 impl UiImages {
+    /// Texture for an image, decoded asynchronously: returns `None` until
+    /// the background loaders finish (callers should reserve layout space),
+    /// then the uploaded texture on a later call.
     pub fn get(
         &mut self,
         gl: &glow::Context,
@@ -25,57 +46,117 @@ impl UiImages {
         max_size: u32,
     ) -> Option<TextureId> {
         let cache_key = format!("{site_path}#{max_size}");
+        self.drain_loaded(gl);
         if let Some(id) = self.ids.get(&cache_key) {
             return Some(*id);
         }
-        let file = image_file(&data_dir.join("images"), site_path);
-        let image = image::open(file)
-            .ok()?
-            .thumbnail(max_size.max(1), max_size.max(1))
-            .to_rgba8();
-        let (width, height) = image.dimensions();
-        let texture = unsafe { gl.create_texture().ok()? };
-        unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                width as i32,
-                height as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                Some(image.as_raw()),
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
+        if self.failed.contains(&cache_key) || self.loading.contains(&cache_key) {
+            return None;
         }
-        // imgui-glow-renderer::SimpleTextureMap uses the OpenGL texture name as TextureId.
-        let id = TextureId::new(texture.0.get() as usize);
-        self.ids.insert(cache_key, id);
-        self.textures.push(texture);
-        Some(id)
+        let file = image_file(&data_dir.join("images"), site_path);
+        self.spawn_loaders();
+        if let Some(tx) = &self.load_tx {
+            if tx.send((cache_key.clone(), file, max_size.max(1))).is_ok() {
+                self.loading.insert(cache_key);
+            }
+        }
+        None
+    }
+
+    fn spawn_loaders(&mut self) {
+        if self.load_tx.is_some() {
+            return;
+        }
+        let (job_tx, job_rx) = mpsc::channel::<ThumbnailJob>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (result_tx, result_rx) = mpsc::channel::<ThumbnailResult>();
+        for _ in 0..LOADER_THREADS {
+            let job_rx = Arc::clone(&job_rx);
+            let result_tx = result_tx.clone();
+            let _ = thread::Builder::new()
+                .name("hunger-overlay-thumbnail".to_string())
+                .spawn(move || loop {
+                    let job = {
+                        let queue = job_rx.lock().unwrap_or_else(|e| e.into_inner());
+                        queue.recv()
+                    };
+                    let Ok((key, file, max_size)) = job else {
+                        break;
+                    };
+                    let result = image::open(&file).ok().map(|img| {
+                        let thumb = img.thumbnail(max_size, max_size).to_rgba8();
+                        let (width, height) = thumb.dimensions();
+                        (thumb.into_raw(), width, height)
+                    });
+                    if result_tx.send((key, result)).is_err() {
+                        break;
+                    }
+                });
+        }
+        self.load_tx = Some(job_tx);
+        self.loaded_rx = Some(result_rx);
+    }
+
+    /// Upload any finished thumbnails and retire their loading markers.
+    fn drain_loaded(&mut self, gl: &glow::Context) {
+        let Some(rx) = &self.loaded_rx else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok((key, Some((rgba, width, height)))) => {
+                    self.loading.remove(&key);
+                    let texture = unsafe { gl.create_texture().ok() };
+                    if let Some(texture) = texture {
+                        unsafe {
+                            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                            gl.tex_parameter_i32(
+                                glow::TEXTURE_2D,
+                                glow::TEXTURE_MIN_FILTER,
+                                glow::LINEAR as i32,
+                            );
+                            gl.tex_parameter_i32(
+                                glow::TEXTURE_2D,
+                                glow::TEXTURE_MAG_FILTER,
+                                glow::LINEAR as i32,
+                            );
+                            gl.tex_parameter_i32(
+                                glow::TEXTURE_2D,
+                                glow::TEXTURE_WRAP_S,
+                                glow::CLAMP_TO_EDGE as i32,
+                            );
+                            gl.tex_parameter_i32(
+                                glow::TEXTURE_2D,
+                                glow::TEXTURE_WRAP_T,
+                                glow::CLAMP_TO_EDGE as i32,
+                            );
+                            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                            gl.tex_image_2d(
+                                glow::TEXTURE_2D,
+                                0,
+                                glow::RGBA8 as i32,
+                                width as i32,
+                                height as i32,
+                                0,
+                                glow::RGBA,
+                                glow::UNSIGNED_BYTE,
+                                Some(&rgba),
+                            );
+                            gl.bind_texture(glow::TEXTURE_2D, None);
+                        }
+                        // SimpleTextureMap uses the GL texture name as TextureId.
+                        let id = TextureId::new(texture.0.get() as usize);
+                        self.ids.insert(key, id);
+                        self.textures.push(texture);
+                    }
+                }
+                Ok((key, None)) => {
+                    self.loading.remove(&key);
+                    self.failed.insert(key);
+                }
+                Err(_) => break,
+            }
+        }
     }
 
     /// Upload (or re-upload) an RGBA frame into a named texture, returning

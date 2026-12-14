@@ -11,7 +11,7 @@ use crate::{
     data_dir,
     db::{self, Database, Record},
     game_saves::{self, GameSavesState, HeroProgress},
-    keep::{self, KeepEntry, KeepTabEntry},
+    keep::{self, KeepTabEntry},
     progress::{self, CharacterProgress, DecodedProgress, LocalProgress, RawProgressFile},
     quest_markers::RawQuestsFile,
     ui_images::UiImages,
@@ -138,11 +138,25 @@ enum QuestAction {
     TogglePin(usize),
 }
 
+/// Inputs the cached items-to-keep map depends on; a mismatch recomputes it.
+#[derive(Clone, PartialEq)]
+struct KeepCacheKey {
+    done: Vec<String>,
+    obj_done: Vec<String>,
+    pinned: Vec<String>,
+}
+
 pub struct App {
     data_dir: PathBuf,
     prefs_path: PathBuf,
     local_progress_path: PathBuf,
-    db: Option<Database>,
+    db: Option<std::sync::Arc<Database>>,
+    quest_records: Vec<Record>,
+    item_records: Vec<Record>,
+    keep_cache: Option<(
+        KeepCacheKey,
+        std::sync::Arc<BTreeMap<String, keep::KeepEntry>>,
+    )>,
     imported: Option<DecodedProgress>,
     local: LocalProgress,
     game: BTreeMap<String, HeroProgress>,
@@ -185,7 +199,14 @@ impl App {
         if (prefs.font_scale - 0.75).abs() < f32::EPSILON {
             prefs.font_scale = 1.0;
         }
-        let db = Database::load_from_file(&data_dir.join("db.json"));
+        let db = Database::load_from_file(&data_dir.join("db.json")).map(std::sync::Arc::new);
+        let (quest_records, item_records) = match &db {
+            Some(db) => (
+                db.quests().cloned().collect(),
+                db.items().cloned().collect(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
         let raw_imported: Option<RawProgressFile> = read_json(&data_dir.join("progress.json"));
         let imported = progress::decode_progress(raw_imported.as_ref());
         let local: LocalProgress = read_json(&local_progress_path).unwrap_or_default();
@@ -216,6 +237,9 @@ impl App {
             prefs_path,
             local_progress_path,
             db,
+            quest_records,
+            item_records,
+            keep_cache: None,
             imported,
             local,
             game,
@@ -335,14 +359,37 @@ impl App {
         }
     }
 
-    fn refresh_live_badges(&mut self) {
-        let Some(db) = self.db.clone() else {
-            return;
-        };
+    /// Items-to-keep map for the current character/progress, cached until
+    /// done/obj_done/pinned change (the database never changes at runtime).
+    /// Cheap to call every frame, unlike recomputing from the raw records.
+    fn keep_map(&mut self) -> std::sync::Arc<BTreeMap<String, keep::KeepEntry>> {
         let character = self.current_character().cloned().unwrap_or_default();
-        let quests: Vec<Record> = db.quests().cloned().collect();
-        let items: Vec<Record> = db.items().cloned().collect();
         let pinned = self.pinned_ids();
+        let key = KeepCacheKey {
+            done: character.done.clone(),
+            obj_done: character.obj_done.clone(),
+            pinned: pinned.clone(),
+        };
+        if let Some((cached_key, map)) = &self.keep_cache {
+            if *cached_key == key {
+                return std::sync::Arc::clone(map);
+            }
+        }
+        let map = std::sync::Arc::new(keep::items_to_keep(
+            &self.quest_records,
+            &self.item_records,
+            &character.done,
+            &character.obj_done,
+            &pinned,
+        ));
+        self.keep_cache = Some((key, std::sync::Arc::clone(&map)));
+        map
+    }
+
+    fn refresh_live_badges(&mut self) {
+        if self.db.is_none() {
+            return;
+        }
         let stock = self
             .prefs
             .character
@@ -350,13 +397,7 @@ impl App {
             .and_then(|c| self.prefs.stock.get(c))
             .cloned()
             .unwrap_or_default();
-        let keep_map = keep::items_to_keep(
-            &quests,
-            &items,
-            &character.done,
-            &character.obj_done,
-            &pinned,
-        );
+        let keep_map = self.keep_map();
         let badges = keep::badge_map(&keep_map, |path| stock.get(path).copied().unwrap_or(0));
         self.live.set_config(crate::live_capture::LiveBadgeConfig {
             badges,
@@ -985,17 +1026,7 @@ impl App {
             ui.text_disabled("Game data is unavailable.");
             return;
         };
-        let character = self.current_character().cloned().unwrap_or_default();
-        let quests: Vec<Record> = db.quests().cloned().collect();
-        let items: Vec<Record> = db.items().cloned().collect();
-        let pinned = self.pinned_ids();
-        let keep = keep::items_to_keep(
-            &quests,
-            &items,
-            &character.done,
-            &character.obj_done,
-            &pinned,
-        );
+        let keep = self.keep_map();
         let stock = self
             .prefs
             .character
@@ -1004,14 +1035,19 @@ impl App {
             .cloned()
             .unwrap_or_default();
 
-        let all_entries = keep::keep_tab(&keep, "all");
-        let pinned_count = keep::keep_tab(&keep, "pinned").len();
-        let story_count = keep::keep_tab(&keep, "story").len();
-        let repeat_count = keep::keep_tab(&keep, "repeat").len();
-        ui.text(format!(
-            "{} items needed by unfinished quests",
-            all_entries.len()
-        ));
+        let (mut pinned_count, mut story_count, mut repeat_count) = (0usize, 0usize, 0usize);
+        for entry in keep.values() {
+            if entry.quests.iter().any(|q| q.pinned) {
+                pinned_count += 1;
+            }
+            if entry.quests.iter().any(|q| q.group == "story") {
+                story_count += 1;
+            }
+            if entry.quests.iter().any(|q| q.group == "repeat") {
+                repeat_count += 1;
+            }
+        }
+        ui.text(format!("{} items needed by unfinished quests", keep.len()));
         for tab in [
             KeepTab::All,
             KeepTab::Pinned,
@@ -1019,7 +1055,7 @@ impl App {
             KeepTab::Repeat,
         ] {
             let n = match tab {
-                KeepTab::All => all_entries.len(),
+                KeepTab::All => keep.len(),
                 KeepTab::Pinned => pinned_count,
                 KeepTab::Story => story_count,
                 KeepTab::Repeat => repeat_count,
@@ -1046,15 +1082,22 @@ impl App {
         }
         ui.separator();
 
-        let mut rows = keep::keep_tab(&keep, self.keep_tab.key());
+        // Precompute lowercased titles once: sorting/filtering with a
+        // per-comparison database lookup recomputed them O(n log n) times.
+        let mut rows: Vec<(KeepTabEntry, String)> = keep::keep_tab(&keep, self.keep_tab.key())
+            .into_iter()
+            .map(|row| {
+                let title = item_title(&db, &row.path).to_lowercase();
+                (row, title)
+            })
+            .collect();
         rows.sort_by(|a, b| {
-            keep_rank(a)
-                .cmp(&keep_rank(b))
-                .then_with(|| item_title(&db, &a.path).cmp(&item_title(&db, &b.path)))
+            keep_rank(&a.0)
+                .cmp(&keep_rank(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
         });
         let query = self.keep_query.trim().to_lowercase();
-        rows.retain(|row| {
-            let title = item_title(&db, &row.path).to_lowercase();
+        rows.retain(|(row, title)| {
             (query.is_empty() || title.contains(&query))
                 && (!self.keep_hide_complete
                     || stock.get(&row.path).copied().unwrap_or(0) < row.need)
@@ -1071,11 +1114,12 @@ impl App {
                         "No items match, or your unfinished quests don't require any items.",
                     );
                 }
-                for row in &rows {
+                for (row, title) in &rows {
                     self.keep_row(
                         ui,
                         &db,
                         row,
+                        title,
                         &stock,
                         &mut stock_updates,
                         &mut selected,
@@ -1110,39 +1154,40 @@ impl App {
         ui: &Ui,
         db: &Database,
         row: &KeepTabEntry,
+        title: &str,
         stock: &BTreeMap<String, i32>,
         updates: &mut Vec<(String, i32)>,
         selected: &mut Option<usize>,
         gl: &glow::Context,
         images: &mut UiImages,
     ) {
-        let title = item_title(db, &row.path);
         let have = stock.get(&row.path).copied().unwrap_or(0);
-        let badge = keep::badge_map(
-            &BTreeMap::from([(
-                row.path.clone(),
-                KeepEntry {
-                    need: row.need,
-                    quests: row.quests.clone(),
-                },
-            )]),
-            |p| stock.get(p).copied().unwrap_or(0),
-        );
-        let kinds = keep::MarkerKinds {
-            pinned: true,
-            story: true,
-            repeat: true,
-            done: true,
+        // Same kind priority as keep::badge_map/badge_for for a single row,
+        // without building a throwaway map per row per frame.
+        let left = (row.need - have.max(0)).max(0);
+        let badge_text = if left == 0 {
+            "✓".to_string()
+        } else if row.quests.iter().any(|q| q.pinned) {
+            format!("★ {left}")
+        } else if row.quests.iter().any(|q| q.group == "story") {
+            left.to_string()
+        } else {
+            format!("R {left}")
         };
-        let badge_text = keep::badge_for(std::slice::from_ref(&row.path), &badge, &kinds)
-            .map(|b| b.text)
-            .unwrap_or_default();
-        if let Some(texture) = db
+        if let Some(image_path) = db
             .record_by_path(&row.path)
             .and_then(|(_, item)| item.image.as_deref())
-            .and_then(|path| images.get(gl, &self.data_dir, path, 64))
         {
-            Image::new(texture, [40.0, 40.0]).build(ui);
+            match images.get(gl, &self.data_dir, image_path, 64) {
+                Some(texture) => {
+                    Image::new(texture, [40.0, 40.0]).build(ui);
+                }
+                None => {
+                    // Thumbnail still decoding on a loader thread; reserve
+                    // the space so the row layout doesn't jump when it lands.
+                    ui.dummy([40.0, 40.0]);
+                }
+            }
             ui.same_line();
         }
         ui.text_colored([0.93, 0.87, 0.7, 1.0], title);
