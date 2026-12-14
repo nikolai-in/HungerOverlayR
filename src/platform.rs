@@ -240,6 +240,35 @@ mod native {
         Ok(())
     }
 
+    pub fn raise_overlay_above_marker(window: &Window) -> Result<(), String> {
+        let raw = window
+            .window_handle()
+            .map_err(|e| format!("couldn't get overlay HWND: {e}"))?
+            .as_raw();
+        let hwnd = match raw {
+            raw_window_handle::RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
+            _ => return Err("overlay doesn't have a Win32 handle".to_string()),
+        };
+        unsafe {
+            if SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            ) == 0
+            {
+                return Err(format!(
+                    "couldn't keep overlay above marker layer: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn present_marker_layer(
         window: &Window,
         rgba: &[u8],
@@ -463,6 +492,10 @@ mod native {
         Err("marker click-through is only supported on Windows".to_string())
     }
 
+    pub fn raise_overlay_above_marker(_window: &Window) -> Result<(), String> {
+        Err("overlay z-order is only supported on Windows".to_string())
+    }
+
     pub fn present_marker_layer(
         _window: &Window,
         _rgba: &[u8],
@@ -485,6 +518,10 @@ pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
 
 pub fn set_marker_passthrough(window: &Window) -> Result<(), String> {
     native::set_marker_passthrough(window)
+}
+
+pub fn raise_overlay_above_marker(window: &Window) -> Result<(), String> {
+    native::raise_overlay_above_marker(window)
 }
 
 pub fn present_marker_layer(

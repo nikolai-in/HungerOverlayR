@@ -302,6 +302,9 @@ fn main() {
                             if let Err(error) = platform::set_marker_passthrough(&marker_window) {
                                 eprintln!("Couldn't restore marker passthrough: {error}");
                             }
+                            if let Err(error) = platform::raise_overlay_above_marker(&window) {
+                                eprintln!("Couldn't keep overlay above marker layer: {error}");
+                            }
                         }
                         marker_visible = desired_marker_visible;
                     }
@@ -411,6 +414,13 @@ fn main() {
                                         marker_size.1,
                                     ) {
                                         eprintln!("Marker layer update failed: {error}");
+                                    }
+                                    if let Err(error) =
+                                        platform::raise_overlay_above_marker(&window)
+                                    {
+                                        eprintln!(
+                                            "Couldn't keep overlay above marker layer: {error}"
+                                        );
                                     }
                                 }
                             }
