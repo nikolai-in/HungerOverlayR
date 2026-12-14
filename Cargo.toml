@@ -6,13 +6,18 @@ description = "Native Rust and Dear ImGui port of HUNGER Overlay"
 
 [dependencies]
 base64 = "0.23"
-glow = "0.14"
+glow = "0.18"
 glutin = "0.32"
 glutin-winit = "0.5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-imgui = "0.12"
-imgui-glow-renderer = "0.13"
-imgui-winit-support = "0.13"
+# Freshest ImGui (1.91.3 via imgui-rs git main): crates.io imgui-sys 0.12.0
+# bundles ImGui 1.89.2, whose ButtonBehavior asserts when InputText
+# activation leaves ActiveIdMouseButton == -1 (clicking the search field,
+# notably over RDP; upstream fix #6304). Git deps are locked by rev in
+# Cargo.lock; there is no newer crates.io release yet.
+imgui = { git = "https://github.com/imgui-rs/imgui-rs" }
+imgui-glow-renderer = { git = "https://github.com/imgui-rs/imgui-glow-renderer" }
+imgui-winit-support = { git = "https://github.com/imgui-rs/imgui-winit-support" }
 raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

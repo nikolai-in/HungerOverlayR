@@ -816,7 +816,7 @@ impl MarkerGpuRenderer {
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                Some(font_rgba),
+                glow::PixelUnpackData::Slice(Some(font_rgba)),
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
 
@@ -1032,7 +1032,7 @@ fn spawn_marker_worker(
                     job.height as i32,
                     glow::BGRA,
                     glow::UNSIGNED_BYTE,
-                    glow::PixelPackData::Slice(&mut pixels[..needed]),
+                    glow::PixelPackData::Slice(Some(&mut pixels[..needed])),
                 );
             }
             match platform::present_marker_layer_hwnd(

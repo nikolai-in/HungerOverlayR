@@ -588,7 +588,7 @@ impl App {
             let mut selected = None;
             ui.child_window("search-results")
                 .size([0.0, 0.0])
-                .border(true)
+                .child_flags(imgui::ChildFlags::BORDERS)
                 .build(|| {
                     for index in hits {
                         let r = &db.records[index];
@@ -869,7 +869,7 @@ impl App {
         let mut selected = None;
         ui.child_window("quest-progress")
             .size([0.0, 0.0])
-            .border(true)
+            .child_flags(imgui::ChildFlags::BORDERS)
             .build(|| {
                 ui.text_colored([0.96, 0.79, 0.4, 1.0], "Pinned");
                 if pinned.is_empty() {
@@ -1114,7 +1114,7 @@ impl App {
         let mut selected = None;
         ui.child_window("items-to-keep")
             .size([0.0, 0.0])
-            .border(true)
+            .child_flags(imgui::ChildFlags::BORDERS)
             .build(|| {
                 if rows.is_empty() {
                     ui.text_disabled(

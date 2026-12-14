@@ -146,7 +146,7 @@ impl UiImages {
                                 0,
                                 glow::RGBA,
                                 glow::UNSIGNED_BYTE,
-                                Some(&rgba),
+                                glow::PixelUnpackData::Slice(Some(&rgba)),
                             );
                             gl.bind_texture(glow::TEXTURE_2D, None);
                         }
@@ -231,7 +231,7 @@ impl UiImages {
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                Some(rgba),
+                glow::PixelUnpackData::Slice(Some(rgba)),
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
