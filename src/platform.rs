@@ -37,7 +37,12 @@ mod native {
 
     use raw_window_handle::HasWindowHandle;
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM},
+        Foundation::{HWND, LPARAM, POINT, SIZE},
+        Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+            SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+        },
         System::Threading::GetCurrentThreadId,
         UI::{
             Input::KeyboardAndMouse::{
@@ -46,9 +51,9 @@ mod native {
             WindowsAndMessaging::{
                 EnumWindows, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
                 IsWindowVisible, PeekMessageW, PostThreadMessageW, SetWindowLongPtrW, SetWindowPos,
-                GWL_EXSTYLE, HWND_TOPMOST, MSG, PM_NOREMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, WM_HOTKEY, WM_QUIT, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TRANSPARENT,
+                UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST, MSG, PM_NOREMOVE, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, WM_HOTKEY, WM_QUIT,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
             },
         },
     };
@@ -57,7 +62,6 @@ mod native {
 
     const HOTKEY_TOGGLE: i32 = 1;
     const HOTKEY_CLICK_THROUGH: i32 = 2;
-
     pub struct Hotkeys {
         thread_id: u32,
         thread: Option<JoinHandle<()>>,
@@ -198,6 +202,201 @@ mod native {
         Ok(())
     }
 
+    /// Configure the marker HWND as a layered, non-activating, mouse-
+    /// transparent surface. Its pixels are presented using UpdateLayeredWindow
+    /// with per-pixel alpha, not by swapping the OpenGL window buffer.
+    pub fn set_marker_passthrough(window: &Window) -> Result<(), String> {
+        let raw = window
+            .window_handle()
+            .map_err(|e| format!("couldn't get marker HWND: {e}"))?
+            .as_raw();
+        let hwnd = match raw {
+            raw_window_handle::RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
+            _ => return Err("marker window doesn't have a Win32 handle".to_string()),
+        };
+        let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let next = current
+            | WS_EX_LAYERED as isize
+            | WS_EX_TRANSPARENT as isize
+            | WS_EX_NOACTIVATE as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            if SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            ) == 0
+            {
+                return Err(format!(
+                    "couldn't apply marker click-through style: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn present_marker_layer(
+        window: &Window,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let required = width as usize * height as usize * 4;
+        if width == 0 || height == 0 || rgba.len() < required {
+            return Err("invalid marker framebuffer dimensions".to_string());
+        }
+        let raw = window
+            .window_handle()
+            .map_err(|e| format!("couldn't get marker HWND: {e}"))?
+            .as_raw();
+        let hwnd = match raw {
+            raw_window_handle::RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
+            _ => return Err("marker window doesn't have a Win32 handle".to_string()),
+        };
+
+        unsafe {
+            // Winit may rewrite its cached HWND styles during show/resize
+            // operations, so enforce the layered passthrough styles at the
+            // moment the native alpha surface is presented as well.
+            let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let required_style =
+                WS_EX_LAYERED as isize | WS_EX_TRANSPARENT as isize | WS_EX_NOACTIVATE as isize;
+            if current & required_style != required_style {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current | required_style);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+
+            let memory_dc = CreateCompatibleDC(std::ptr::null_mut());
+            if memory_dc.is_null() {
+                return Err(format!(
+                    "couldn't create marker memory DC: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: required as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap: HBITMAP = CreateDIBSection(
+                memory_dc,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            if bitmap.is_null() || bits.is_null() {
+                DeleteDC(memory_dc);
+                return Err(format!(
+                    "couldn't create marker DIB: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            let old_bitmap = SelectObject(memory_dc, bitmap as HGDIOBJ);
+            let target = std::slice::from_raw_parts_mut(bits.cast::<u8>(), required);
+            let row_bytes = width as usize * 4;
+            for y in 0..height as usize {
+                let source_y = height as usize - y - 1;
+                let src = &rgba[source_y * row_bytes..(source_y + 1) * row_bytes];
+                let dst = &mut target[y * row_bytes..(y + 1) * row_bytes];
+                let (src_pixels, _) = src.as_chunks::<4>();
+                let (dst_pixels, _) = dst.as_chunks_mut::<4>();
+                for (src_pixel, dst_pixel) in src_pixels.iter().zip(dst_pixels.iter_mut()) {
+                    dst_pixel.copy_from_slice(&[
+                        src_pixel[2],
+                        src_pixel[1],
+                        src_pixel[0],
+                        src_pixel[3],
+                    ]);
+                }
+            }
+
+            let position = match window.outer_position() {
+                Ok(position) => position,
+                Err(error) => {
+                    SelectObject(memory_dc, old_bitmap);
+                    DeleteObject(bitmap as HGDIOBJ);
+                    DeleteDC(memory_dc);
+                    return Err(format!("couldn't get marker position: {error}"));
+                }
+            };
+            let destination = POINT {
+                x: position.x,
+                y: position.y,
+            };
+            let size = SIZE {
+                cx: width as i32,
+                cy: height as i32,
+            };
+            let source = POINT { x: 0, y: 0 };
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                SelectObject(memory_dc, old_bitmap);
+                DeleteObject(bitmap as HGDIOBJ);
+                DeleteDC(memory_dc);
+                return Err(format!(
+                    "couldn't get screen DC for marker layer: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let result = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                &destination,
+                &size,
+                memory_dc,
+                &source,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+            let update_error = if result == 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            SelectObject(memory_dc, old_bitmap);
+            DeleteObject(bitmap as HGDIOBJ);
+            DeleteDC(memory_dc);
+            if let Some(error) = update_error {
+                return Err(format!("couldn't present marker layer: {error}"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn find_window_title(title: &str) -> bool {
         struct Search {
             title: Vec<u16>,
@@ -260,6 +459,19 @@ mod native {
         Err("mouse click-through is only supported on Windows".to_string())
     }
 
+    pub fn set_marker_passthrough(_window: &Window) -> Result<(), String> {
+        Err("marker click-through is only supported on Windows".to_string())
+    }
+
+    pub fn present_marker_layer(
+        _window: &Window,
+        _rgba: &[u8],
+        _width: u32,
+        _height: u32,
+    ) -> Result<(), String> {
+        Err("marker layers are only supported on Windows".to_string())
+    }
+
     pub fn find_window_title(_title: &str) -> bool {
         false
     }
@@ -269,6 +481,19 @@ pub use native::Hotkeys;
 
 pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
     native::set_click_through(window, enabled)
+}
+
+pub fn set_marker_passthrough(window: &Window) -> Result<(), String> {
+    native::set_marker_passthrough(window)
+}
+
+pub fn present_marker_layer(
+    window: &Window,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    native::present_marker_layer(window, rgba, width, height)
 }
 
 pub fn find_window_title(title: &str) -> bool {

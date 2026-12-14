@@ -84,8 +84,9 @@ fn main() {
     let mut marker_renderer =
         AutoRenderer::new(marker_gl, &mut imgui).expect("failed to initialize marker renderer");
     let mut marker_size = (marker_bounds.2, marker_bounds.3);
-    if let Err(error) = platform::set_click_through(&marker_window, true) {
-        eprintln!("Couldn't enable marker click-through: {error}");
+    let mut last_marker_render = Instant::now() - Duration::from_secs(1);
+    if let Err(error) = platform::set_marker_passthrough(&marker_window) {
+        eprintln!("Couldn't make marker window transparent and click-through: {error}");
     }
     let mut marker_visible = false;
     let _hotkeys = match platform::Hotkeys::start(event_proxy) {
@@ -294,6 +295,14 @@ fn main() {
                             .is_some_and(|f| !f.badges.is_empty() || !f.quests.is_empty());
                     if desired_marker_visible != marker_visible {
                         marker_window.set_visible(desired_marker_visible);
+                        if desired_marker_visible {
+                            // Winit may rewrite cached window styles during
+                            // show/hide. Reapply passthrough before the layer
+                            // becomes visible.
+                            if let Err(error) = platform::set_marker_passthrough(&marker_window) {
+                                eprintln!("Couldn't restore marker passthrough: {error}");
+                            }
+                        }
                         marker_visible = desired_marker_visible;
                     }
                     if platform.prepare_frame(imgui.io_mut(), &window).is_ok() && visible {
@@ -347,8 +356,10 @@ fn main() {
                         eprintln!("OpenGL buffer swap failed: {error}");
                         target.exit();
                     }
-                    if marker_visible {
+                    if marker_visible && last_marker_render.elapsed() >= Duration::from_millis(100)
+                    {
                         if let Some(frame) = app.live_visible_frame() {
+                            last_marker_render = Instant::now();
                             let [mw, mh] = [marker_size.0 as f32, marker_size.1 as f32];
                             // The marker frame needs the marker window's size,
                             // but display_size is shared with the main panel:
@@ -376,10 +387,31 @@ fn main() {
                                 }
                                 if let Err(error) = marker_renderer.render(marker_draw_data) {
                                     eprintln!("Marker render error: {error}");
-                                } else if let Err(error) =
-                                    marker_surface.swap_buffers(&marker_context)
-                                {
-                                    eprintln!("Marker buffer swap failed: {error}");
+                                } else {
+                                    let mut pixels =
+                                        vec![
+                                            0;
+                                            marker_size.0 as usize * marker_size.1 as usize * 4
+                                        ];
+                                    unsafe {
+                                        marker_renderer.gl_context().read_pixels(
+                                            0,
+                                            0,
+                                            marker_size.0 as i32,
+                                            marker_size.1 as i32,
+                                            glow::RGBA,
+                                            glow::UNSIGNED_BYTE,
+                                            glow::PixelPackData::Slice(&mut pixels),
+                                        );
+                                    }
+                                    if let Err(error) = platform::present_marker_layer(
+                                        &marker_window,
+                                        &pixels,
+                                        marker_size.0,
+                                        marker_size.1,
+                                    ) {
+                                        eprintln!("Marker layer update failed: {error}");
+                                    }
                                 }
                             }
                             imgui.io_mut().display_size = main_display_size;

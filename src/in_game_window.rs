@@ -60,6 +60,7 @@ pub fn create_marker_attributes(bounds: (i32, i32, u32, u32)) -> WindowAttribute
         .with_position(PhysicalPosition::new(x, y))
         .with_visible(false)
         .with_transparent(true)
+        .with_active(false)
         .with_decorations(false)
         .with_resizable(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
