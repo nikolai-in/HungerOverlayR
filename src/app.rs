@@ -538,7 +538,7 @@ impl App {
                 [0.13, 0.16, 0.20, 1.0]
             };
             let _button_color = ui.push_style_color(StyleColor::Button, color);
-            if ui.button_with_size(label, [width, 34.0]) {
+            if ui.button_with_size(format!("{label}##nav-{index}"), [width, 34.0]) {
                 self.section = section;
                 self.selected = None;
             }
@@ -549,7 +549,7 @@ impl App {
     }
 
     fn search(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        ui.input_text("Search", &mut self.query)
+        ui.input_text("Search##query", &mut self.query)
             .hint("Items, creatures, NPCs, quests...")
             .build();
 
@@ -1068,7 +1068,7 @@ impl App {
                 KeepTab::Repeat => repeat_count,
             };
             if ui
-                .selectable_config(format!("{} ({n})", tab.name()))
+                .selectable_config(format!("{} ({n})##keep-tab-{}", tab.name(), tab.key()))
                 .selected(self.keep_tab == tab)
                 .build()
             {
@@ -1386,7 +1386,7 @@ impl App {
             .find(|map| map.slug == self.map_selected)
             .map(|map| map.name.as_str())
             .unwrap_or("No map selected");
-        if let Some(combo) = ui.begin_combo("Map", map_name) {
+        if let Some(combo) = ui.begin_combo("Map##map-select", map_name) {
             for map in &markers.maps {
                 if ui
                     .selectable_config(&map.name)
