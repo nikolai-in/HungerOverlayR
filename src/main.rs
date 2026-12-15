@@ -1420,11 +1420,12 @@ fn draw_quest_legend(
     let mut lines: Vec<([f32; 4], String)> = Vec::new();
     let mut quests: Vec<_> = frame.quests.iter().filter(|q| q.number > 0).collect();
     quests.sort_by_key(|q| q.number);
-    // One legend line per quest (not per spot group): the number already
-    // identifies the quest, and its spots share the label.
+    // One legend line per distinct (quest number, objective label): a quest
+    // with several collect objectives (e.g. 5x Damp Rag *and* 20x Saltpetre)
+    // needs a line per objective, not just the first spot's label.
     let mut seen_quests = std::collections::HashSet::new();
     for q in quests {
-        if !seen_quests.insert(q.number) {
+        if !seen_quests.insert((q.number, q.label.clone())) {
             continue;
         }
         let color = palette[(q.number.max(1) as usize - 1) % palette.len()];
