@@ -421,9 +421,15 @@ impl App {
             .unwrap_or_default();
         let keep_map = self.keep_map();
         let badges = keep::badge_map(&keep_map, |path| stock.get(path).copied().unwrap_or(0));
+        let character = self.current_character().cloned().unwrap_or_default();
         self.live.set_config(crate::live_capture::LiveBadgeConfig {
             badges,
             kinds: self.marker_kinds(),
+            pinned_quests: self.pinned_ids(),
+            tracked_quests: character.tracked.clone(),
+            done_quests: character.done.clone(),
+            map_pins: self.prefs.map_pins.clone(),
+            min_chance: self.prefs.min_chance,
         });
         self.live_badges_dirty = false;
     }

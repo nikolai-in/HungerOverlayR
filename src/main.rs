@@ -1107,6 +1107,26 @@ fn draw_markers_inner(
     for quest in &frame.quests {
         let center = [quest.frame_x as f32 * sx, quest.frame_y as f32 * sy];
         let radius = (display_size[1] * 0.011).max(8.0);
+        if quest.number == 0 {
+            // Map Pin spot (item/container): small gold dot + label, no number.
+            draw_list
+                .add_circle(center, radius * 0.55, [0.96, 0.79, 0.4, 1.0])
+                .filled(true)
+                .build();
+            if !quest.label.is_empty() {
+                let label = if quest.count > 1 {
+                    format!("{} · {}", quest.label, quest.count)
+                } else {
+                    quest.label.clone()
+                };
+                draw_list.add_text(
+                    [center[0] + radius * 0.55 + 3.0, center[1] - 6.0],
+                    [1.0, 1.0, 1.0, 1.0],
+                    label,
+                );
+            }
+            continue;
+        }
         let palette = hunger_overlay_native::quest_markers::PALETTE;
         let color = palette[(quest.number.max(1) as usize - 1) % palette.len()];
         draw_list

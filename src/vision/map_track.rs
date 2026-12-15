@@ -1,0 +1,228 @@
+// Follows the in-game map from frame to frame (built on map_locate.rs).
+// Ported from upstream src/vision/mapTrack.js.
+//
+// Per frame: the help box says whether the map is open. While it is, the
+// last transform is checked first (cheap); only when that fails (you panned
+// or zoomed) is it searched for near the old one, then from scratch. Which
+// map is open is decided once per opening.
+use std::collections::BTreeMap;
+
+use super::{
+    image::Frame,
+    map_locate::{identify_map, locate_map, prepare_frame, score_at, MapTransform, PreparedMap},
+    map_screen::map_screen_open,
+};
+
+const KEEP_SCORE: f64 = 0.85; // quick check: the view hasn't moved
+const ACCEPT_SCORE: f64 = 0.75; // a search result good enough to draw on
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackStep {
+    /// The map is not open.
+    Closed,
+    /// The map is open but not placed right now.
+    Lost { slug: Option<String> },
+    /// The map is open and placed: `transform` maps site px to frame px.
+    Open {
+        slug: String,
+        transform: MapTransform,
+    },
+}
+
+#[derive(Default)]
+pub struct MapTracker {
+    slug: Option<String>,
+    t: Option<MapTransform>,
+}
+
+impl MapTracker {
+    pub fn reset(&mut self) {
+        self.slug = None;
+        self.t = None;
+    }
+
+    pub fn step(&mut self, frame: &Frame<'_>, maps: &BTreeMap<String, PreparedMap>) -> TrackStep {
+        if !map_screen_open(frame).open {
+            self.reset();
+            return TrackStep::Closed;
+        }
+        let f = prepare_frame(frame);
+        if self.slug.is_none() {
+            return match identify_map(&f, maps, ACCEPT_SCORE) {
+                Some((slug, t)) => {
+                    self.t = Some(MapTransform {
+                        score: t.score,
+                        ..t
+                    });
+                    self.slug = Some(slug.clone());
+                    TrackStep::Open { slug, transform: t }
+                }
+                None => TrackStep::Lost { slug: None },
+            };
+        }
+        let slug = self.slug.clone().expect("slug set above");
+        let Some(m) = maps.get(&slug) else {
+            self.reset();
+            return TrackStep::Lost { slug: None };
+        };
+        if let Some(t) = self.t {
+            let q = score_at(&f, m, &t);
+            if q >= KEEP_SCORE {
+                let mut kept = t;
+                kept.score = q;
+                return TrackStep::Open {
+                    slug,
+                    transform: kept,
+                };
+            }
+            if let Some(near) = locate_map(&f, m, Some(&t)) {
+                if near.score >= ACCEPT_SCORE {
+                    self.t = Some(near);
+                    return TrackStep::Open {
+                        slug,
+                        transform: near,
+                    };
+                }
+            }
+        }
+        match locate_map(&f, m, None) {
+            Some(cold) if cold.score >= ACCEPT_SCORE => {
+                self.t = Some(cold);
+                TrackStep::Open {
+                    slug,
+                    transform: cold,
+                }
+            }
+            _ => {
+                self.t = None;
+                TrackStep::Lost { slug: Some(slug) }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vision::{
+        map_locate::{prepare_map, MapTransform},
+        map_screen::{map_box, TEMPLATE},
+    };
+
+    fn test_pattern(side: usize, phase: f64) -> Vec<u8> {
+        let mut grey = vec![0u8; side * side];
+        for y in 0..side {
+            for x in 0..side {
+                let v = 128.0
+                    + 55.0 * (x as f64 * 0.05 + phase).sin() * (y as f64 * 0.07).cos()
+                    + 40.0 * ((x + y) as f64 * 0.013).sin()
+                    + 30.0 * (x as f64 * 0.011 - y as f64 * 0.017 + phase).sin();
+                grey[y * side + x] = v.clamp(0.0, 255.0) as u8;
+            }
+        }
+        grey
+    }
+
+    /// Frame with the map at transform `t` plus the help box filled with the
+    /// template means (so map_screen_open fires), as in the real game UI.
+    fn synth_map_frame(grey: &[u8], side: usize, t: &MapTransform, w: usize, h: usize) -> Vec<u8> {
+        let mut data = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let mx = ((x as f64 - t.ox) / t.s).round() as i32;
+                let my = ((y as f64 - t.oy) / t.s).round() as i32;
+                let v = if mx >= 0 && my >= 0 && (mx as usize) < side && (my as usize) < side {
+                    grey[my as usize * side + mx as usize]
+                } else {
+                    20
+                };
+                let p = (y * w + x) * 4;
+                data[p] = v;
+                data[p + 1] = v;
+                data[p + 2] = v;
+                data[p + 3] = 255;
+            }
+        }
+        // Help box from the template means.
+        let (x0, y0, x1, y1) = map_box(h);
+        let bw = (x1 - x0) as f64;
+        let bh = (y1 - y0) as f64;
+        for j in 0..17 {
+            for i in 0..24 {
+                let v = TEMPLATE[j * 24 + i];
+                let xa = x0 + (i as f64 * bw / 24.0) as isize;
+                let xb = x0 + ((i + 1) as f64 * bw / 24.0) as isize;
+                let ya = y0 + (j as f64 * bh / 17.0) as isize;
+                let yb = y0 + ((j + 1) as f64 * bh / 17.0) as isize;
+                for y in ya.max(0)..yb.min(h as isize) {
+                    for x in xa.max(0)..xb.min(w as isize) {
+                        let p = ((y as usize) * w + x as usize) * 4;
+                        data[p] = v;
+                        data[p + 1] = v;
+                        data[p + 2] = v;
+                    }
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn tracker_identifies_tracks_and_resets() {
+        let side = 512;
+        let grey = test_pattern(side, 0.0);
+        let mut maps = BTreeMap::new();
+        maps.insert(
+            "test-map".to_string(),
+            prepare_map(&grey, side, side as f64),
+        );
+        let mut tracker = MapTracker::default();
+
+        // Closed on a blank frame.
+        let blank = vec![0u8; 640 * 480 * 4];
+        let frame = Frame::new(&blank, 640, 480);
+        assert_eq!(tracker.step(&frame, &maps), TrackStep::Closed);
+
+        // Open: identifies and places the map (at the default view, the
+        // most zoomed-out state the game/tracker supports).
+        let t0 = crate::vision::map_locate::default_view(640, 480, side as f64);
+        let data = synth_map_frame(&grey, side, &t0, 640, 480);
+        let frame = Frame::new(&data, 640, 480);
+        match tracker.step(&frame, &maps) {
+            TrackStep::Open { slug, transform } => {
+                assert_eq!(slug, "test-map");
+                assert!(transform.score > 0.9, "score {}", transform.score);
+                assert!(
+                    (transform.ox - t0.ox).abs() < 5.0,
+                    "ox {} vs {}",
+                    transform.ox,
+                    t0.ox
+                );
+            }
+            other => panic!("expected Open, got {other:?}"),
+        }
+
+        // Pan: still tracked (near search), transform follows.
+        let t1 = MapTransform {
+            ox: t0.ox + 30.0,
+            ..t0
+        };
+        let data = synth_map_frame(&grey, side, &t1, 640, 480);
+        let frame = Frame::new(&data, 640, 480);
+        match tracker.step(&frame, &maps) {
+            TrackStep::Open { transform, .. } => {
+                assert!(
+                    (transform.ox - t1.ox).abs() < 5.0,
+                    "ox {} vs {}",
+                    transform.ox,
+                    t1.ox
+                );
+            }
+            other => panic!("expected Open after pan, got {other:?}"),
+        }
+
+        // Closing the map resets.
+        let frame = Frame::new(&blank, 640, 480);
+        assert_eq!(tracker.step(&frame, &maps), TrackStep::Closed);
+    }
+}

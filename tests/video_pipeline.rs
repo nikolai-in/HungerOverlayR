@@ -234,6 +234,7 @@ fn video_replay_publishes_marker_frames() {
     live.set_config(LiveBadgeConfig {
         badges: std::collections::BTreeMap::new(),
         kinds: MarkerKinds::default(),
+        ..Default::default()
     });
     live.enable();
 

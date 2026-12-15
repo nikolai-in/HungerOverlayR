@@ -14,18 +14,25 @@ use std::{
 
 use crate::{
     keep::{badge_for, ItemBadge as KeepItemBadge, MarkerKinds},
-    markers::{BadgeKind, ItemBadge, MarkerController, MarkerFrame},
+    markers::{BadgeKind, ItemBadge, MarkerController, MarkerFrame, QuestMarker},
     vision::{
         icon_index::{load_icon_index, IconIndex},
         image::Frame as VisionFrame,
+        map_locate::{prepare_map, to_screen, PreparedMap},
+        map_track::{MapTracker, TrackStep},
         recognise::{CellStatus, Recogniser},
     },
 };
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveBadgeConfig {
     pub badges: BTreeMap<String, KeepItemBadge>,
     pub kinds: MarkerKinds,
+    pub pinned_quests: Vec<String>,
+    pub tracked_quests: Vec<String>,
+    pub done_quests: Vec<String>,
+    pub map_pins: Vec<String>,
+    pub min_chance: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +165,10 @@ impl LiveCapture {
                     preview_generation: 0,
                     preview: thread_preview,
                     video_control: thread_video_control,
+                    map_tracker: None,
+                    map_prepared: None,
+                    map_data: None,
+                    map_load_attempted: false,
                     tx: handler_tx,
                     status: thread_status,
                     controller: thread_controller,
@@ -330,6 +341,10 @@ struct Supervisor {
     preview_generation: u64,
     preview: Arc<Mutex<Option<PreviewSnapshot>>>,
     video_control: Arc<Mutex<VideoControlInner>>,
+    map_tracker: Option<MapTracker>,
+    map_prepared: Option<BTreeMap<String, PreparedMap>>,
+    map_data: Option<crate::quest_markers::QuestMarkersData>,
+    map_load_attempted: bool,
     tx: mpsc::SyncSender<LiveMessage>,
     status: Arc<Mutex<LiveCaptureStatus>>,
     controller: Arc<Mutex<MarkerController>>,
@@ -586,6 +601,136 @@ impl Supervisor {
         }
     }
 
+    /// Load quest-marker data + prepared grey map pictures once (lazily, on
+    /// the supervisor thread; decoding the 2048px map WebPs can take a
+    /// moment in debug builds).
+    fn ensure_maps(&mut self) {
+        if self.map_load_attempted {
+            return;
+        }
+        self.map_load_attempted = true;
+        let raw_dir = self.data_dir.join("maps").join("raw");
+        let Some(data) =
+            crate::quest_markers::load_quest_markers(&raw_dir, &self.data_dir.join("db.json"))
+        else {
+            return;
+        };
+        let mut prepared = BTreeMap::new();
+        for m in &data.maps {
+            let Some(image_path) = &m.image else {
+                continue;
+            };
+            let file = crate::image_path::image_file(&self.data_dir.join("images"), image_path);
+            let Ok(img) = image::open(&file) else {
+                continue;
+            };
+            let grey = img
+                .resize_exact(2048, 2048, image::imageops::FilterType::Triangle)
+                .to_luma8();
+            prepared.insert(
+                m.slug.clone(),
+                prepare_map(grey.as_raw(), 2048, m.w.max(1.0)),
+            );
+        }
+        if !prepared.is_empty() {
+            self.map_tracker = Some(MapTracker::default());
+            self.map_prepared = Some(prepared);
+            self.map_data = Some(data);
+        }
+    }
+
+    /// In-game map screen handling (inventory closed): track the map in the
+    /// frame and publish quest/pin markers at screen positions. Returns
+    /// `true` when the map is open (markers published or locating), `false`
+    /// when the map is closed (caller falls back to the idle clear).
+    fn process_map_frame(
+        &mut self,
+        frame: &Arc<OwnedFrame>,
+        inputs: &(Vec<String>, Vec<String>, Vec<String>, Vec<String>, f64),
+    ) -> bool {
+        self.ensure_maps();
+        let (pinned, tracked, done, pins, min_chance) = inputs;
+        let (slug, transform, quests_out) = {
+            let (tracker, prepared, data) = match (
+                self.map_tracker.as_mut(),
+                self.map_prepared.as_ref(),
+                self.map_data.as_ref(),
+            ) {
+                (Some(t), Some(p), Some(d)) => (t, p, d),
+                _ => return false,
+            };
+            let vision = VisionFrame::new(&frame.data, frame.width, frame.height);
+            let step = tracker.step(&vision, prepared);
+            let (slug, transform) = match step {
+                TrackStep::Closed => return false,
+                TrackStep::Lost { .. } => {
+                    self.controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    self.set_status(true, true, "In-game map open, locating...");
+                    return true;
+                }
+                TrackStep::Open { slug, transform } => (slug, transform),
+            };
+            // Map Pin groups first (small gold dots, number 0), quest markers
+            // on top — same ordering as upstream questOverlay.
+            let mut out: Vec<QuestMarker> = Vec::new();
+            for g in crate::quest_markers::pinned_for(data, &slug, pins, *min_chance, 60.0) {
+                let (x, y) = to_screen(&transform, g.x, g.y);
+                out.push(QuestMarker {
+                    number: 0,
+                    frame_x: x.round() as i32,
+                    frame_y: y.round() as i32,
+                    label: g.label.clone(),
+                    count: g.spots.len() as i32,
+                });
+            }
+            let numbered = crate::quest_markers::active_quests(Some(data), pinned, tracked, done);
+            for g in crate::quest_markers::markers_for(data, &slug, &numbered, *min_chance, 120.0) {
+                let (x, y) = to_screen(&transform, g.x, g.y);
+                let quest = data.quests.get(&g.quest);
+                let label = quest
+                    .and_then(|q| {
+                        q.objectives
+                            .iter()
+                            .find(|o| {
+                                o.okey.as_deref() == g.spots.first().and_then(|s| s.okey.as_deref())
+                            })
+                            .and_then(|o| o.label.clone())
+                    })
+                    .or_else(|| quest.map(|q| q.title.clone()))
+                    .unwrap_or_default();
+                out.push(QuestMarker {
+                    number: g.n as i32,
+                    frame_x: x.round() as i32,
+                    frame_y: y.round() as i32,
+                    label,
+                    count: g.spots.len() as i32,
+                });
+            }
+            (slug, transform, out)
+        };
+        let _ = (slug, transform);
+        let count = quests_out.iter().filter(|q| q.number > 0).count();
+        self.controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publish(MarkerFrame {
+                width: frame.width as i32,
+                height: frame.height as i32,
+                badges: Vec::new(),
+                quests: quests_out,
+            });
+        let message = if self.video_path.is_some() {
+            format!("Video replay · map open · {count} quest markers")
+        } else {
+            format!("In-game map · {count} quest markers")
+        };
+        self.set_status(true, true, message);
+        true
+    }
+
     fn process_frame(&mut self, frame: OwnedFrame) {
         let frame = Arc::new(frame);
         self.last_frame_at = Some(Instant::now());
@@ -602,6 +747,7 @@ impl Supervisor {
                 default_config = LiveBadgeConfig {
                     badges: BTreeMap::new(),
                     kinds: MarkerKinds::default(),
+                    ..Default::default()
                 };
                 &default_config
             }
@@ -694,6 +840,17 @@ impl Supervisor {
             *preview_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
         }
         if !result.open {
+            // Inventory closed: the in-game map may be open instead.
+            let map_inputs = (
+                config.pinned_quests.clone(),
+                config.tracked_quests.clone(),
+                config.done_quests.clone(),
+                config.map_pins.clone(),
+                config.min_chance,
+            );
+            if self.process_map_frame(&frame, &map_inputs) {
+                return;
+            }
             self.controller
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

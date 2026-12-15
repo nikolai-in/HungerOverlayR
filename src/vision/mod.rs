@@ -1,6 +1,9 @@
 pub mod grid;
 pub mod icon_index;
 pub mod image;
+pub mod map_locate;
+pub mod map_screen;
+pub mod map_track;
 pub mod matching;
 pub mod recognise;
 pub mod screen;
