@@ -6,6 +6,7 @@ pub enum HotkeyEvent {
     ToggleClickThrough,
     ToggleMarkers,
     SyncJournal,
+    ToggleItemPrices,
 }
 
 /// Win32 MOD_* modifier bits (as stored in prefs / passed to RegisterHotKey).
@@ -188,11 +189,12 @@ mod native {
 
     use super::{chord_name, EventLoopProxy, HotkeyEvent, KeyBind, PlatformEvent, Window};
 
-    const HOTKEY_IDS: [(i32, HotkeyEvent); 4] = [
+    const HOTKEY_IDS: [(i32, HotkeyEvent); 5] = [
         (1, HotkeyEvent::ToggleOverlay),
         (2, HotkeyEvent::ToggleClickThrough),
         (3, HotkeyEvent::ToggleMarkers),
         (4, HotkeyEvent::SyncJournal),
+        (5, HotkeyEvent::ToggleItemPrices),
     ];
 
     fn hotkey_id(event: HotkeyEvent) -> i32 {

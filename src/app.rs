@@ -133,6 +133,10 @@ struct NativePrefs {
     sync_journal_mods: u32,
     #[serde(default)]
     sync_journal_vk: u32,
+    #[serde(default)]
+    toggle_item_prices_mods: u32,
+    #[serde(default)]
+    toggle_item_prices_vk: u32,
 }
 
 impl Default for NativePrefs {
@@ -168,6 +172,8 @@ impl Default for NativePrefs {
             toggle_markers_vk: 0,
             sync_journal_mods: 0,
             sync_journal_vk: 0,
+            toggle_item_prices_mods: 0,
+            toggle_item_prices_vk: 0,
         }
     }
 }
@@ -208,14 +214,16 @@ enum BindAction {
     ToggleClickThrough,
     ToggleMarkers,
     SyncJournal,
+    ToggleItemPrices,
 }
 
 impl BindAction {
-    const ALL: [BindAction; 4] = [
+    const ALL: [BindAction; 5] = [
         BindAction::ToggleOverlay,
         BindAction::ToggleClickThrough,
         BindAction::ToggleMarkers,
         BindAction::SyncJournal,
+        BindAction::ToggleItemPrices,
     ];
 
     fn label(self) -> &'static str {
@@ -224,6 +232,7 @@ impl BindAction {
             BindAction::ToggleClickThrough => "Toggle click-through",
             BindAction::ToggleMarkers => "Toggle in-game markers",
             BindAction::SyncJournal => "Sync Journal",
+            BindAction::ToggleItemPrices => "Toggle item prices",
         }
     }
 
@@ -233,6 +242,7 @@ impl BindAction {
             BindAction::ToggleClickThrough => 1,
             BindAction::ToggleMarkers => 2,
             BindAction::SyncJournal => 3,
+            BindAction::ToggleItemPrices => 4,
         }
     }
 }
@@ -526,6 +536,11 @@ impl App {
                 modifiers: self.prefs.sync_journal_mods,
                 vk: self.prefs.sync_journal_vk,
             },
+            KeyBind {
+                event: HotkeyEvent::ToggleItemPrices,
+                modifiers: self.prefs.toggle_item_prices_mods,
+                vk: self.prefs.toggle_item_prices_vk,
+            },
         ]
     }
 
@@ -546,6 +561,10 @@ impl App {
                 (self.prefs.toggle_markers_mods, self.prefs.toggle_markers_vk)
             }
             BindAction::SyncJournal => (self.prefs.sync_journal_mods, self.prefs.sync_journal_vk),
+            BindAction::ToggleItemPrices => (
+                self.prefs.toggle_item_prices_mods,
+                self.prefs.toggle_item_prices_vk,
+            ),
         }
     }
 
@@ -567,6 +586,10 @@ impl App {
                 self.prefs.sync_journal_mods = modifiers;
                 self.prefs.sync_journal_vk = vk;
             }
+            BindAction::ToggleItemPrices => {
+                self.prefs.toggle_item_prices_mods = modifiers;
+                self.prefs.toggle_item_prices_vk = vk;
+            }
         }
         self.save_prefs();
         self.bindings_dirty = true;
@@ -576,6 +599,14 @@ impl App {
     pub fn toggle_markers_bind(&mut self) {
         let enabled = !self.prefs.in_game_markers;
         self.set_in_game_markers(enabled);
+    }
+
+    /// Global-hotkey action: flip item-price display on/off (same switch
+    /// as the Settings checkbox).
+    pub fn toggle_item_prices_bind(&mut self) {
+        self.prefs.show_item_prices = !self.prefs.show_item_prices;
+        self.live_badges_dirty = true;
+        self.save_prefs();
     }
 
     /// While capturing a bind, assign the first newly pressed non-modifier
@@ -2179,6 +2210,7 @@ impl App {
                     crate::platform::HotkeyEvent::ToggleClickThrough => "Toggle click-through",
                     crate::platform::HotkeyEvent::ToggleMarkers => "Toggle in-game markers",
                     crate::platform::HotkeyEvent::SyncJournal => "Sync Journal",
+                    crate::platform::HotkeyEvent::ToggleItemPrices => "Toggle item prices",
                 };
                 format!(
                     "{}: {}",

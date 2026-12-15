@@ -292,6 +292,9 @@ fn main() {
                     }
                     app.sync_journal();
                 }
+                Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleItemPrices)) => {
+                    app.toggle_item_prices_bind();
+                }
                 Event::AboutToWait => {
                     // While the panel is hidden the marker layer may still be
                     // up, so stay responsive; only idle slowly when neither
