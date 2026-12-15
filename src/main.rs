@@ -1192,11 +1192,25 @@ fn draw_markers_inner(
         let h = (badge.frame_h as f32 * sy * 0.28).max(14.0);
         let top = y + (badge.frame_h as f32 * sy * 0.70).max(0.0);
         draw_list
+            .add_rect(
+                [x - 1.0, top - 1.0],
+                [x + w + 1.0, top + h + 1.0],
+                [0.08, 0.08, 0.08, 0.9],
+            )
+            .rounding(4.0)
+            .filled(true)
+            .build();
+        draw_list
             .add_rect([x, top], [x + w, top + h], badge.kind.color())
             .rounding(3.0)
             .filled(true)
             .build();
+        draw_list.add_text([x + 4.0, top + 3.0], [0.0, 0.0, 0.0, 0.55], badge.text());
         draw_list.add_text([x + 3.0, top + 2.0], [1.0, 1.0, 1.0, 1.0], badge.text());
+    }
+
+    if !frame.badges.is_empty() {
+        draw_badge_legend(ui, frame, display_size, draw_list);
     }
 
     for quest in &frame.quests {
@@ -1313,6 +1327,86 @@ fn draw_label_pill(
         [1.0, 1.0, 1.0, 1.0],
         text,
     );
+}
+
+/// Top-right legend explaining the item badge colours/text.
+fn draw_badge_legend(
+    ui: &imgui::Ui,
+    frame: &hunger_overlay_native::markers::MarkerFrame,
+    display_size: [f32; 2],
+    draw_list: &imgui::DrawListMut<'_>,
+) {
+    use hunger_overlay_native::markers::BadgeKind;
+    let mut lines: Vec<(BadgeKind, String)> = Vec::new();
+    for kind in [
+        BadgeKind::Pinned,
+        BadgeKind::Story,
+        BadgeKind::Repeat,
+        BadgeKind::Done,
+    ] {
+        if frame.badges.iter().any(|b| b.kind == kind) {
+            let text = match kind {
+                BadgeKind::Pinned => "★ n — pinned quest, n left to carry".to_string(),
+                BadgeKind::Story => "n — story quest, n left to carry".to_string(),
+                BadgeKind::Repeat => "R n — repeatable quest, n left to carry".to_string(),
+                BadgeKind::Done => "✓ — you carry enough".to_string(),
+            };
+            lines.push((kind, text));
+        }
+    }
+    let (pad, line_h, title_h) = (10.0f32, 18.0f32, 20.0f32);
+    let text_w = lines
+        .iter()
+        .map(|(_, text)| ui.calc_text_size(text)[0])
+        .fold(0.0f32, f32::max);
+    let width = pad * 2.0 + 30.0 + text_w;
+    let height = pad * 2.0 + title_h + lines.len() as f32 * line_h;
+    let x0 = display_size[0] - width - 14.0;
+    let y0 = 14.0;
+    draw_list
+        .add_rect(
+            [x0, y0],
+            [x0 + width, y0 + height],
+            [0.04, 0.04, 0.05, 0.78],
+        )
+        .rounding(6.0)
+        .filled(true)
+        .build();
+    draw_list.add_text(
+        [x0 + pad, y0 + pad * 0.6],
+        [0.96, 0.79, 0.4, 1.0],
+        "Item badges",
+    );
+    for (i, (kind, text)) in lines.iter().enumerate() {
+        let y = y0 + pad + title_h + i as f32 * line_h;
+        let swatch = [x0 + pad, y + 1.0];
+        draw_list
+            .add_rect(
+                [swatch[0] - 1.0, swatch[1] - 1.0],
+                [swatch[0] + 27.0, swatch[1] + line_h - 4.0],
+                [0.08, 0.08, 0.08, 0.9],
+            )
+            .rounding(3.0)
+            .filled(true)
+            .build();
+        draw_list
+            .add_rect(
+                swatch,
+                [swatch[0] + 25.0, swatch[1] + line_h - 5.0],
+                kind.color(),
+            )
+            .rounding(3.0)
+            .filled(true)
+            .build();
+        let sample = kind.text(3);
+        draw_list.add_text(
+            [swatch[0] + 3.0, swatch[1] + 1.0],
+            [0.0, 0.0, 0.0, 0.55],
+            &sample,
+        );
+        draw_list.add_text([swatch[0] + 2.0, swatch[1]], [1.0, 1.0, 1.0, 1.0], &sample);
+        draw_list.add_text([x0 + pad + 34.0, y + 2.0], [1.0, 1.0, 1.0, 1.0], text);
+    }
 }
 
 /// Bottom-right legend mapping marker colours/numbers to quests and pins.
