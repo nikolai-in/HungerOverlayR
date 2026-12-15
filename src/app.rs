@@ -485,7 +485,7 @@ impl App {
         });
     }
 
-    fn poll_journal_sync(&mut self) {
+    pub fn poll_journal_sync(&mut self) {
         let result = {
             let mut state = self
                 .journal_sync_state
@@ -607,6 +607,10 @@ impl App {
         self.prefs.show_item_prices = !self.prefs.show_item_prices;
         self.live_badges_dirty = true;
         self.save_prefs();
+        // Apply immediately rather than waiting for the next draw()-time
+        // poll_live: the panel may be hidden (no draws), which previously
+        // left the toggle inert until the panel was shown again.
+        self.refresh_live_badges();
     }
 
     /// While capturing a bind, assign the first newly pressed non-modifier

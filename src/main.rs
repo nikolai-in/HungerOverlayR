@@ -305,6 +305,11 @@ fn main() {
                         Duration::from_secs(2)
                     };
                     target.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
+                    // Hidden panel gets no draws, so poll here too: applies
+                    // dirty badge config (e.g. hotkey toggles pressed while
+                    // hidden) and completed journal syncs.
+                    app.poll_live();
+                    app.poll_journal_sync();
                     if last_game_window_check.elapsed() >= Duration::from_secs(2) {
                         let title = app.game_window_title().to_string();
                         app.set_game_window_found(platform::find_window_title(&title));
