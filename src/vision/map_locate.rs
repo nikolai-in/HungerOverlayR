@@ -145,40 +145,43 @@ pub(crate) struct FrameGrid {
     usable: usize,
 }
 
-/// A frame prepared once per frame: integral image plus lazy-free grids for
-/// every level the search uses.
+/// A frame prepared once per frame: integral image plus grids built lazily
+/// per level (a kept-track frame only needs the 192 grid; building all four
+/// eagerly wasted most of the per-frame budget).
 pub struct PreparedFrame {
     pub width: usize,
     pub height: usize,
-    grid_coarse: FrameGrid,
-    grid96: FrameGrid,
-    grid192: FrameGrid,
-    grid320: FrameGrid,
+    ii: IntegralImage,
+    mask: [(f64, f64, f64, f64); 2],
+    grid_coarse: std::cell::OnceCell<FrameGrid>,
+    grid96: std::cell::OnceCell<FrameGrid>,
+    grid192: std::cell::OnceCell<FrameGrid>,
+    grid320: std::cell::OnceCell<FrameGrid>,
 }
 
 impl PreparedFrame {
     pub(crate) fn grid(&self, cols: usize) -> &FrameGrid {
-        match cols {
+        let cell = match cols {
             COARSE => &self.grid_coarse,
             96 => &self.grid96,
             192 => &self.grid192,
             _ => &self.grid320,
-        }
+        };
+        cell.get_or_init(|| frame_grid(&self.ii, self.width, self.height, &self.mask, cols))
     }
 }
 
 pub fn prepare_frame(frame: &Frame<'_>) -> PreparedFrame {
     let grey = to_gray(frame);
-    let ii = integral(&grey, frame.width, frame.height);
-    let mask = ui_mask(frame.width, frame.height);
-    let mk = |cols: usize| frame_grid(&ii, frame.width, frame.height, &mask, cols);
     PreparedFrame {
         width: frame.width,
         height: frame.height,
-        grid_coarse: mk(COARSE),
-        grid96: mk(LEVELS[0]),
-        grid192: mk(LEVELS[1]),
-        grid320: mk(LEVELS[2]),
+        ii: integral(&grey, frame.width, frame.height),
+        mask: ui_mask(frame.width, frame.height),
+        grid_coarse: std::cell::OnceCell::new(),
+        grid96: std::cell::OnceCell::new(),
+        grid192: std::cell::OnceCell::new(),
+        grid320: std::cell::OnceCell::new(),
     }
 }
 
@@ -525,8 +528,10 @@ pub fn identify_map(
     min_score: f64,
 ) -> Option<(String, MapTransform)> {
     let mut best: Option<(String, MapTransform)> = None;
+    let mut order: Vec<(&String, f64)> = Vec::with_capacity(maps.len());
     for (slug, m) in maps {
         let r = score_default(f, m);
+        order.push((slug, r));
         if best.as_ref().is_none_or(|(_, b)| r > b.score) {
             best = Some((
                 slug.clone(),
@@ -542,11 +547,20 @@ pub fn identify_map(
             return best;
         }
     }
+    // Full searches are the expensive part: try maps in default-score order
+    // and stop at the first confident locate (the correct map nearly always
+    // has the best default score, even when the view is panned/zoomed).
+    order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     best = None;
-    for (slug, m) in maps {
+    for (slug, _) in order {
+        let m = maps.get(slug).expect("key from same map");
         if let Some(t) = locate_map(f, m, None) {
-            if best.as_ref().is_none_or(|(_, b)| t.score > b.score) {
+            let is_best = best.as_ref().is_none_or(|(_, b)| t.score > b.score);
+            if is_best {
                 best = Some((slug.clone(), t));
+            }
+            if best.as_ref().is_some_and(|(_, b)| b.score >= 0.9) {
+                break;
             }
         }
     }

@@ -889,6 +889,78 @@ pub fn match_map_name(lines: &[OcrLine], maps: &[MapInfo]) -> Option<String> {
     best.map(|(map, _)| map.slug.clone())
 }
 
+/// Resolve the item (not container!) image for a quest marker group.
+/// Preference: (1) an item named in the objective text, (2) an item whose
+/// label equals a spot's source, (3) an item dropped by the spot's source
+/// container (named in the objective if several, else highest chance).
+/// Returns `None` rather than a container image when nothing resolves.
+pub fn quest_group_image(
+    data: &QuestMarkersData,
+    group: &QuestMarkerGroup,
+    objective_label: &str,
+) -> Option<String> {
+    let text = objective_label.to_lowercase();
+    let named_in_text =
+        |e: &ItemSpotEntry| !e.label.is_empty() && text.contains(&e.label.to_lowercase());
+    // (1) Item named in the objective text (longest label wins).
+    if let Some(entry) = data
+        .items
+        .values()
+        .filter(|e| e.img.is_some() && named_in_text(e))
+        .max_by_key(|e| e.label.chars().count())
+    {
+        return entry.img.clone();
+    }
+    // (2) Spot source naming the item directly.
+    for spot in &group.spots {
+        let Some(source) = &spot.source else { continue };
+        if let Some(entry) = data
+            .items
+            .values()
+            .find(|e| e.label.eq_ignore_ascii_case(source))
+            .and_then(|e| e.img.as_deref())
+        {
+            return Some(entry.to_string());
+        }
+    }
+    // (3) Reverse drop lookup: source is a container; find items dropped by
+    // it (prefer one named in the objective, else the likeliest drop).
+    for spot in &group.spots {
+        let Some(source) = &spot.source else { continue };
+        let Some(ns) = data
+            .containers
+            .iter()
+            .find(|(_, c)| c.label.eq_ignore_ascii_case(source))
+            .map(|(ns, _)| ns.clone())
+        else {
+            continue;
+        };
+        let mut best: Option<(&ItemSpotEntry, f64)> = None;
+        for entry in data.items.values() {
+            let Some(drop) = entry.drops.iter().find(|d| d.ns == ns) else {
+                continue;
+            };
+            let named = named_in_text(entry);
+            let better = match &best {
+                None => true,
+                Some((best_entry, best_chance)) => {
+                    (named && !named_in_text(best_entry))
+                        || (named == named_in_text(best_entry) && drop.chance > *best_chance)
+                }
+            };
+            if better {
+                best = Some((entry, drop.chance));
+            }
+        }
+        if let Some((entry, _)) = best {
+            if let Some(img) = &entry.img {
+                return Some(img.clone());
+            }
+        }
+    }
+    None
+}
+
 pub fn active_quests(
     data: Option<&QuestMarkersData>,
     pinned: &[String],
@@ -1181,5 +1253,79 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn quest_group_image_prefers_item_named_in_objective_over_container() {
+        let mut containers = BTreeMap::new();
+        containers.insert(
+            "tooling-bin".to_string(),
+            ContainerEntry {
+                label: "Tooling Bin".to_string(),
+                img: Some("/media/containers/tooling-bin.webp".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut items = BTreeMap::new();
+        items.insert(
+            "saltpetre".to_string(),
+            ItemSpotEntry {
+                label: "Saltpetre".to_string(),
+                img: Some("/media/items/saltpetre.webp".to_string()),
+                drops: vec![ItemDrop {
+                    ns: "tooling-bin".to_string(),
+                    chance: 0.05,
+                }],
+                ..Default::default()
+            },
+        );
+        items.insert(
+            "copper-twine".to_string(),
+            ItemSpotEntry {
+                label: "Copper Twine".to_string(),
+                img: Some("/media/items/copper-twine.webp".to_string()),
+                drops: vec![ItemDrop {
+                    ns: "tooling-bin".to_string(),
+                    chance: 0.9,
+                }],
+                ..Default::default()
+            },
+        );
+        let data = QuestMarkersData {
+            containers,
+            items,
+            ..Default::default()
+        };
+        let group = QuestMarkerGroup {
+            quest: "q".to_string(),
+            n: 1,
+            how: String::new(),
+            x: 0.0,
+            y: 0.0,
+            spots: vec![QuestSpot {
+                source: Some("Tooling Bin".to_string()),
+                ..Default::default()
+            }],
+        };
+        // Named in the objective text wins over the likelier drop; the
+        // container image is never returned.
+        assert_eq!(
+            quest_group_image(&data, &group, "Find 3 Saltpetre").as_deref(),
+            Some("/media/items/saltpetre.webp")
+        );
+        // Unnamed: the likeliest drop from the source container.
+        assert_eq!(
+            quest_group_image(&data, &group, "Search the area").as_deref(),
+            Some("/media/items/copper-twine.webp")
+        );
+        // Unknown source: no image rather than a wrong one.
+        let stray = QuestMarkerGroup {
+            spots: vec![QuestSpot {
+                source: Some("Nowhere".to_string()),
+                ..Default::default()
+            }],
+            ..group.clone()
+        };
+        assert_eq!(quest_group_image(&data, &stray, "Search the area"), None);
     }
 }

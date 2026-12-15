@@ -177,6 +177,7 @@ impl LiveCapture {
                     map_data: None,
                     map_load_rx: None,
                     map_load_done: false,
+                    map_was_open: false,
                     tx: handler_tx,
                     status: thread_status,
                     controller: thread_controller,
@@ -351,6 +352,7 @@ struct Supervisor {
         )>,
     >,
     map_load_done: bool,
+    map_was_open: bool,
     tx: mpsc::SyncSender<LiveMessage>,
     status: Arc<Mutex<LiveCaptureStatus>>,
     controller: Arc<Mutex<MarkerController>>,
@@ -676,11 +678,26 @@ impl Supervisor {
                 (Some(t), Some(p), Some(d)) => (t, p, d),
                 _ => return false,
             };
-            let vision = VisionFrame::new(&frame.data, frame.width, frame.height);
+            // Track at ~720p like upstream's mapScan (4x fewer pixels to
+            // integrate/correlate); scale the transform back to full frame.
+            let (small_data, small_w, small_h) = if frame.height > 720 {
+                downscale_rgba(&frame.data, frame.width, frame.height, 720)
+            } else {
+                (frame.data.clone(), frame.width, frame.height)
+            };
+            let (scale_x, scale_y) = (
+                frame.width as f64 / small_w.max(1) as f64,
+                frame.height as f64 / small_h.max(1) as f64,
+            );
+            let vision = VisionFrame::new(&small_data, small_w, small_h);
             let step = tracker.step(&vision, prepared);
             let (slug, transform) = match step {
-                TrackStep::Closed => return false,
+                TrackStep::Closed => {
+                    self.map_was_open = false;
+                    return false;
+                }
                 TrackStep::Lost { .. } => {
+                    self.map_was_open = true;
                     self.controller
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -688,7 +705,18 @@ impl Supervisor {
                     self.set_status(true, true, "In-game map open, locating...");
                     return true;
                 }
-                TrackStep::Open { slug, transform } => (slug, transform),
+                TrackStep::Open { slug, transform } => {
+                    self.map_was_open = true;
+                    (
+                        slug,
+                        crate::vision::map_locate::MapTransform {
+                            s: transform.s * scale_y,
+                            ox: transform.ox * scale_x,
+                            oy: transform.oy * scale_y,
+                            score: transform.score,
+                        },
+                    )
+                }
             };
             // Map Pin groups first (small gold dots, number 0), quest markers
             // on top — same ordering as upstream questOverlay.
@@ -723,25 +751,10 @@ impl Supervisor {
                     })
                     .or_else(|| quest.map(|q| q.title.clone()))
                     .unwrap_or_default();
-                // Image for the toggle: the spot's source item/container if
-                // known, else the objective's linked item, else none.
-                let image_rgba = g
-                    .spots
-                    .iter()
-                    .filter_map(|s| s.source.as_deref())
-                    .find_map(|source| {
-                        data.items
-                            .values()
-                            .find(|e| e.label == source)
-                            .and_then(|e| e.img.as_deref())
-                            .or_else(|| {
-                                data.containers
-                                    .values()
-                                    .find(|c| c.label == source)
-                                    .and_then(|c| c.img.as_deref())
-                            })
-                    })
-                    .and_then(|p| decode_marker_image(&self.data_dir, p));
+                // Image for the toggle: the objective's actual item (never
+                // the container the spot came from).
+                let image_rgba = crate::quest_markers::quest_group_image(data, &g, &label)
+                    .and_then(|p| decode_marker_image(&self.data_dir, &p));
                 out.push(QuestMarker {
                     number: g.n as i32,
                     frame_x: x.round() as i32,
@@ -846,6 +859,51 @@ impl Supervisor {
         }
         if !foreground {
             self.set_status(true, true, "Waiting for the game window to be in front...");
+            return;
+        }
+
+        // Fast path while the in-game map is open: skip the (expensive)
+        // inventory recogniser entirely. A cheap help-box template check on
+        // a 720p downscale detects the map closing within one frame, so
+        // markers clear immediately instead of lingering through a full
+        // recogniser+locate cycle.
+        if self.map_was_open {
+            let (small_data, small_w, small_h) = if frame.height > 720 {
+                downscale_rgba(&frame.data, frame.width, frame.height, 720)
+            } else {
+                (frame.data.clone(), frame.width, frame.height)
+            };
+            let small = VisionFrame::new(&small_data, small_w, small_h);
+            if !crate::vision::map_screen::map_screen_open(&small).open {
+                self.map_was_open = false;
+                if let Some(tracker) = self.map_tracker.as_mut() {
+                    tracker.reset();
+                }
+                self.controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                self.set_status(true, true, "Watching game window for inventory markers...");
+                return;
+            }
+            let map_inputs = (
+                config.pinned_quests.clone(),
+                config.tracked_quests.clone(),
+                config.done_quests.clone(),
+                config.map_pins.clone(),
+                config.min_chance,
+                config.show_legends,
+                config.show_marker_images,
+            );
+            if !self.process_map_frame(&frame, &map_inputs) {
+                // Maps not ready yet, or the map closed between the check
+                // above and tracking proper: clear and resume next frame.
+                self.map_was_open = false;
+                self.controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
             return;
         }
 
@@ -1113,8 +1171,33 @@ fn probe_info(ffmpeg: &PathBuf, video_path: &PathBuf) -> Option<(u32, u32, Optio
 /// `ffmpeg` on PATH), `HUNGER_VIDEO_FPS` (decoded frames per second,
 /// default 10), `HUNGER_VIDEO_WIDTH` (downscale width, default native).
 /// Sends `LiveMessage::Closed` when the replay ends or ffmpeg fails.
-/// Load quest-marker data and prepare grey map pictures (2048px) for the
-/// tracker, decoding the map WebPs in parallel. Runs on the loader thread.
+/// Nearest-neighbour downscale of an RGBA frame to `target_h` rows (for
+/// 720p map tracking; the transform is scaled back by the caller).
+fn downscale_rgba(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    target_h: usize,
+) -> (Vec<u8>, usize, usize) {
+    let dw = ((width as f64 * target_h as f64) / height as f64)
+        .round()
+        .max(1.0) as usize;
+    let dh = target_h.min(height);
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy = (y * height) / dh;
+        for x in 0..dw {
+            let sx = (x * width) / dw;
+            let s = (sy * width + sx) * 4;
+            let d = (y * dw + x) * 4;
+            if s + 3 < data.len() {
+                out[d..d + 4].copy_from_slice(&data[s..s + 4]);
+            }
+        }
+    }
+    (out, dw, dh)
+}
+
 /// Decode a marker thumbnail from data/images (hashed file name), resized
 /// to at most 96px. `None` on any failure (wrong path, decode error).
 fn decode_marker_image(data_dir: &Path, site_path: &str) -> Option<(Vec<u8>, u32, u32)> {
@@ -1124,6 +1207,8 @@ fn decode_marker_image(data_dir: &Path, site_path: &str) -> Option<(Vec<u8>, u32
     Some((img.into_raw(), w, h))
 }
 
+/// Load quest-marker data and prepare grey map pictures (2048px) for the
+/// tracker, decoding the map WebPs in parallel. Runs on the loader thread.
 fn load_maps(
     data_dir: &Path,
 ) -> (
