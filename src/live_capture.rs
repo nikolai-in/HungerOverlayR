@@ -1381,8 +1381,8 @@ fn parse_duration(info: &str) -> Option<f64> {
 }
 
 fn probe_info(ffmpeg: &PathBuf, video_path: &PathBuf) -> Option<(u32, u32, Option<f64>)> {
-    use std::process::{Command, Stdio};
-    let output = Command::new(ffmpeg)
+    use std::process::Stdio;
+    let output = crate::platform::hidden_command(ffmpeg)
         .args(["-hide_banner", "-i"])
         .arg(video_path)
         .stdin(Stdio::null())
@@ -1688,13 +1688,13 @@ fn run_video_replay(
     };
 
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let mut pass_offset = 0.0f64;
     'pass: loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let mut command = Command::new(&ffmpeg);
+        let mut command = crate::platform::hidden_command(&ffmpeg);
         command.args(["-v", "error"]);
         if pass_offset > 0.01 {
             command.args(["-ss", &format!("{pass_offset:.3}")]);

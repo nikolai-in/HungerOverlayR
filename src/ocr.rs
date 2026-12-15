@@ -2,7 +2,7 @@
 // The Windows.Media.Ocr implementation is invoked through PowerShell only on cfg(windows).
 // Matching/region extraction stays in journal.rs and remains unit-testable on every platform.
 
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 use crate::journal::OcrLine;
 
@@ -38,7 +38,7 @@ try {
         let script_path = temp_dir.join(format!("hunger-overlay-ocr-{}.ps1", std::process::id()));
         std::fs::write(&script_path, script)
             .map_err(|e| format!("couldn't write OCR script: {e}"))?;
-        let output = Command::new("powershell.exe")
+        let output = crate::platform::hidden_command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",

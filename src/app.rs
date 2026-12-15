@@ -158,6 +158,16 @@ struct KeepCacheKey {
     pinned: Vec<String>,
 }
 
+/// Journal-sync flow state, shared between the UI and the background
+/// sync thread (capture + OCR subprocesses take seconds; running them on
+/// the UI thread froze the panel for the whole sync).
+#[derive(Clone, Debug)]
+enum JournalSyncUiState {
+    Idle,
+    Running,
+    Done(crate::capture::JournalSyncResult),
+}
+
 /// Self-update flow state, shared between the UI and background threads.
 #[derive(Clone, Debug)]
 enum UpdateUiState {
@@ -201,12 +211,12 @@ pub struct App {
     dirty_message: Option<String>,
     click_through_changed: Option<bool>,
     game_window_found: bool,
-    capture: Option<crate::capture::CaptureService>,
     live: crate::live_capture::LiveCapture,
     live_badges_dirty: bool,
     video_mode: bool,
     video_seek_drag: Option<f64>,
     update_state: Arc<Mutex<UpdateUiState>>,
+    journal_sync_state: Arc<Mutex<JournalSyncUiState>>,
     map_zoom: f32,
     map_pan: [f32; 2],
     journal_status: Option<String>,
@@ -287,7 +297,6 @@ impl App {
             dirty_message: None,
             click_through_changed: None,
             game_window_found: false,
-            capture: None,
             // HUNGER_VIDEO_REPLAY=<mp4> replays a recording through an ffmpeg
             // subprocess instead of capturing the game window, for testing
             // the marker pipeline without the game (see live_capture.rs).
@@ -302,6 +311,7 @@ impl App {
             video_mode: std::env::var_os("HUNGER_VIDEO_REPLAY").is_some(),
             video_seek_drag: None,
             update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
+            journal_sync_state: Arc::new(Mutex::new(JournalSyncUiState::Idle)),
             map_zoom: 1.0,
             map_pan: [0.0, 0.0],
             journal_status: None,
@@ -340,20 +350,59 @@ impl App {
         self.prefs.click_through
     }
 
+    /// Start a Journal sync on a background thread: capture + OCR run
+    /// PowerShell subprocesses for seconds, and doing that inline (as
+    /// before) froze the whole panel until it finished. Completion is
+    /// picked up by `poll_journal_sync` from `draw`.
     fn sync_journal(&mut self) {
+        {
+            let mut state = self
+                .journal_sync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, JournalSyncUiState::Running) {
+                return;
+            }
+            *state = JournalSyncUiState::Running;
+        }
+        self.journal_status = Some("Reading the Journal...".to_string());
         let character = self
             .prefs
             .character
             .clone()
             .unwrap_or_else(|| crate::progress::LOCAL_CHARACTER.to_string());
         let title = self.prefs.window_title.clone();
-        let mut service = crate::capture::CaptureService::new(
-            &self.data_dir,
-            &self.local_progress_path,
-            &character,
-            &title,
-        );
-        let result = service.sync_journal();
+        let data_dir = self.data_dir.clone();
+        let local_progress_path = self.local_progress_path.clone();
+        let state = Arc::clone(&self.journal_sync_state);
+        thread::spawn(move || {
+            let mut service = crate::capture::CaptureService::new(
+                &data_dir,
+                &local_progress_path,
+                &character,
+                &title,
+            );
+            let result = service.sync_journal();
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = JournalSyncUiState::Done(result);
+        });
+    }
+
+    fn poll_journal_sync(&mut self) {
+        let result = {
+            let mut state = self
+                .journal_sync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match &*state {
+                JournalSyncUiState::Done(result) => {
+                    let result = result.clone();
+                    *state = JournalSyncUiState::Idle;
+                    Some(result)
+                }
+                _ => None,
+            }
+        };
+        let Some(result) = result else { return };
         self.journal_status = Some(result.message.clone());
         if result.ok {
             if let Ok(local) = fs::read_to_string(&self.local_progress_path) {
@@ -363,7 +412,6 @@ impl App {
             }
             self.refresh_progress();
         }
-        self.capture = Some(service);
     }
 
     pub fn poll_live(&mut self) {
@@ -495,6 +543,7 @@ impl App {
 
     pub fn draw(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         self.poll_live();
+        self.poll_journal_sync();
         let display_size = ui.io().display_size;
         let _alpha = ui.push_style_var(StyleVar::Alpha(self.opacity()));
         ui.window("HUNGER Overlay")
@@ -851,7 +900,18 @@ impl App {
 
     fn quests(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         self.character_picker(ui);
-        if ui.button("Sync Journal") {
+        let syncing = matches!(
+            *self
+                .journal_sync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            JournalSyncUiState::Running
+        );
+        if ui.button(if syncing {
+            "Syncing..."
+        } else {
+            "Sync Journal"
+        }) {
             self.sync_journal();
         }
         ui.same_line();

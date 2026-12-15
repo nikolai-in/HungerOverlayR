@@ -24,6 +24,21 @@ pub fn imgui_mouse_button(button: MouseButton) -> Option<imgui::MouseButton> {
     }
 }
 
+/// A `Command` for a console child process (powershell/curl/ffmpeg) that
+/// must not flash a console window on screen. Our binary is a GUI-subsystem
+/// app, so without `CREATE_NO_WINDOW` every console child allocates its
+/// own visible console window for its lifetime.
+pub fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
 #[cfg(windows)]
 mod native {
     use std::{

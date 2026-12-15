@@ -150,8 +150,7 @@ const LATEST_RELEASE_URL: &str =
 pub fn fetch_latest_release() -> Result<GithubRelease, String> {
     #[cfg(windows)]
     {
-        use std::process::Command;
-        let output = Command::new("curl.exe")
+        let output = crate::platform::hidden_command("curl.exe")
             .args([
                 "-sL",
                 "--fail",
@@ -178,8 +177,7 @@ pub fn fetch_latest_release() -> Result<GithubRelease, String> {
 pub fn download_asset(url: &str, dest: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::process::Command;
-        let status = Command::new("curl.exe")
+        let status = crate::platform::hidden_command("curl.exe")
             .args(["-sL", "--fail", "-o"])
             .arg(dest)
             .arg(url)

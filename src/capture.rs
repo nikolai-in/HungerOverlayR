@@ -5,7 +5,6 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    process::Command,
     time::Instant,
 };
 
@@ -305,7 +304,7 @@ pub fn capture_window_to_png(window_title: &str) -> Option<PathBuf> {
 fn chrono_now_iso() -> String {
     #[cfg(windows)]
     {
-        let output = Command::new("powershell.exe")
+        let output = platform::hidden_command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -355,7 +354,7 @@ Write-Output "$w,$h"
         Instant::now().elapsed().as_millis()
     ));
     fs::write(&script_path, script).ok()?;
-    let output = Command::new("powershell.exe")
+    let output = platform::hidden_command("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
