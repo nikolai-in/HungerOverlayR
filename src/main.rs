@@ -277,7 +277,10 @@ fn main() {
                     }
                 }
                 Event::AboutToWait => {
-                    let delay = if visible {
+                    // While the panel is hidden the marker layer may still be
+                    // up, so stay responsive; only idle slowly when neither
+                    // panel nor markers need updates.
+                    let delay = if visible || marker_visible {
                         Duration::from_millis(16)
                     } else {
                         Duration::from_secs(2)
@@ -298,10 +301,11 @@ fn main() {
                             last_bounds_save = Instant::now();
                         }
                     }
-                    let desired_marker_visible = visible
-                        && app
-                            .live_visible_frame()
-                            .is_some_and(|f| !f.badges.is_empty() || !f.quests.is_empty());
+                    // Markers are independent of panel visibility: hiding the
+                    // panel (Ctrl+Shift+H) keeps the marker layer drawing.
+                    let desired_marker_visible = app
+                        .live_visible_frame()
+                        .is_some_and(|f| !f.badges.is_empty() || !f.quests.is_empty());
                     if desired_marker_visible != marker_visible {
                         if desired_marker_visible {
                             // Winit may rewrite cached window styles during
@@ -321,8 +325,52 @@ fn main() {
                         }
                         marker_visible = desired_marker_visible;
                     }
-                    if platform.prepare_frame(imgui.io_mut(), &window).is_ok() && visible {
+                    if platform.prepare_frame(imgui.io_mut(), &window).is_ok()
+                        && (visible || marker_visible)
+                    {
                         window.request_redraw();
+                    }
+                    // Hidden panel: winit delivers no RedrawRequested for it,
+                    // so build marker jobs here instead (rendering nothing
+                    // to the hidden panel itself).
+                    if !visible
+                        && marker_visible
+                        && last_marker_render.elapsed() >= Duration::from_millis(100)
+                    {
+                        if let Some(frame) = app.live_visible_frame() {
+                            if last_presented_marker_frame.as_ref() != Some(&frame) {
+                                last_marker_render = Instant::now();
+                                let [mw, mh] = [marker_size.0 as f32, marker_size.1 as f32];
+                                let main_display_size = imgui.io().display_size;
+                                imgui.io_mut().display_size = [mw, mh];
+                                let marker_ui = imgui.frame();
+                                draw_markers(marker_ui, &frame);
+                                let marker_draw_data = imgui.render();
+                                let flat_marker_frame = flatten_draw_data(marker_draw_data);
+                                imgui.io_mut().display_size = main_display_size;
+                                if let Some(flat_marker_frame) = flat_marker_frame {
+                                    let (dest_x, dest_y) = marker_window
+                                        .outer_position()
+                                        .map(|position| (position.x, position.y))
+                                        .unwrap_or((0, 0));
+                                    let job = MarkerWorkerJob {
+                                        hwnd: platform::window_hwnd(&marker_window).unwrap_or(0),
+                                        overlay_hwnd: platform::window_hwnd(&window).unwrap_or(0),
+                                        x: dest_x,
+                                        y: dest_y,
+                                        width: marker_size.0,
+                                        height: marker_size.1,
+                                        frame: flat_marker_frame,
+                                    };
+                                    if marker_worker_tx
+                                        .try_send(MarkerWorkerMsg::Draw(job))
+                                        .is_ok()
+                                    {
+                                        last_presented_marker_frame = Some(frame.clone());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Event::WindowEvent {
