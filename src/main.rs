@@ -1,3 +1,7 @@
+// GUI subsystem: launching the overlay must not open a console window
+// (stderr diagnostics are simply dropped when there is no terminal).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use hunger_overlay_native::{
     app::App,
     platform::{self, HotkeyEvent, PlatformEvent},
