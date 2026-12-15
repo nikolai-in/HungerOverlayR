@@ -1139,9 +1139,40 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
 
     let mut platform = WinitPlatform::new(&mut imgui);
     platform.attach_window(imgui.io_mut(), window, HiDpiMode::Rounded);
-    imgui
-        .fonts()
-        .add_font(&[FontSource::DefaultFontData { config: None }]);
+    // Prefer Segoe UI when available: the embedded default font lacks the
+    // ★/✓/≥/— glyphs the UI uses (they rendered as "?"), and Segoe UI itself
+    // lacks some symbols (✓) that Segoe UI Symbol provides as a fallback.
+    // Falls back to the embedded font on systems without Segoe UI.
+    static SEGOE_UI: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    static SEGOE_SYM: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    let mut font_sources: Vec<FontSource> = Vec::new();
+    if let Some(data) = SEGOE_UI.get_or_init(|| std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").ok())
+    {
+        font_sources.push(FontSource::TtfData {
+            data,
+            size_pixels: 15.0,
+            config: None,
+        });
+        if let Some(sym) =
+            SEGOE_SYM.get_or_init(|| std::fs::read(r"C:\Windows\Fonts\seguisym.ttf").ok())
+        {
+            font_sources.push(FontSource::TtfData {
+                data: sym,
+                size_pixels: 15.0,
+                config: Some(imgui::FontConfig {
+                    glyph_ranges: imgui::FontGlyphRanges::from_slice(&[
+                        0x2013, 0x2014, 0x2022, 0x2022, 0x2265, 0x2265, 0x2605, 0x2605, 0x2713,
+                        0x2713, 0,
+                    ]),
+                    ..Default::default()
+                }),
+            });
+        }
+    }
+    if font_sources.is_empty() {
+        font_sources.push(FontSource::DefaultFontData { config: None });
+    }
+    imgui.fonts().add_font(&font_sources);
     {
         let style = imgui.style_mut();
         style.window_rounding = 8.0;
