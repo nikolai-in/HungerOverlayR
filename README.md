@@ -14,7 +14,7 @@ The native app now loads the existing local `data/db.json` and provides:
 - Persistent local preferences, window bounds, font scale, and opacity.
 - Resizable `300×360` minimum native overlay window with no fixed maximum size.
 - Transparent, borderless, always-on-top native panel that can be dragged by its header and resized from its borders/corners.
-- Windows global shortcuts: `Ctrl+Shift+H` show/hide and `Ctrl+Shift+L` mouse click-through.
+- Windows global shortcuts (editable in Settings → Key binds; defaults `Ctrl+Shift+H` show/hide and `Ctrl+Shift+L` mouse click-through).
 - Exact-title game-window discovery for the Settings status view.
 - Journal capture/OCR sync (Windows.Media.Ocr) from the Quests tab.
 - Live in-game markers: `windows-capture` frames run through the icon recogniser, and Keep
@@ -97,3 +97,17 @@ above the game once the native overlay/window integration is implemented.
 
 The source Electron project remains the behavioral reference. Large generated/game datasets are
 intentionally not copied into this initial scaffold.
+
+## Changelog
+
+`CHANGELOG.md` is generated from the git history with
+[git-cliff](https://git-cliff.org) using the configuration in `cliff.toml`
+(grouping is by subject-line patterns, since commit messages are freeform).
+Regenerate it with:
+
+```powershell
+git-cliff --output CHANGELOG.md
+```
+
+Tagged releases use the same configuration to produce their GitHub release
+notes (see `.github/workflows/release.yml`).

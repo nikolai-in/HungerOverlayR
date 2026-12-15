@@ -14,6 +14,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history + tags for git-cliff
 
       # Game data (catalog, icon index, images) lives in the Electron repo;
       # bundle it next to the exe so the release runs standalone.
@@ -47,16 +49,23 @@ jobs:
           Compress-Archive -Path $stage -DestinationPath "HungerOverlay-${{ github.ref_name }}-windows-x64.zip"
           Copy-Item target/x86_64-pc-windows-msvc/release/hunger-overlay-native.exe "HungerOverlay-${{ github.ref_name }}-windows-x64.exe"
 
-      - name: Publish GitHub release
+      - name: Install git-cliff
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            HungerOverlay-*-windows-x64.zip
-            HungerOverlay-*-windows-x64.exe
-          generate_release_notes: true
-          body: |
-            Native Rust port of HUNGER Overlay (Windows x64).
+        uses: taiki-e/install-action@git-cliff
+
+      # Release notes from the git history (cliff.toml), framed by the
+      # static install/safety blurb. The generated file's own "# Changelog"
+      # header is dropped (everything above this release's ## heading).
+      - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          git-cliff --config cliff.toml --tag "${{ github.ref_name }}" --output release-notes.md
+          $lines = Get-Content release-notes.md
+          $start = ($lines | Select-String '^## \[' | Select-Object -First 1).LineNumber - 1
+          $notes = ($lines[$start..($lines.Count - 1)] -join "`n").Trim()
+          $intro = "Native Rust port of HUNGER Overlay (Windows x64).`n`n## Changelog`n"
+          $outro = @'
 
             Download the zip, extract it, and run `hunger-overlay-native.exe`.
             The zip includes the game `data/` folder next to the exe; if you
@@ -65,6 +74,17 @@ jobs:
 
             Safety model unchanged: ordinary topmost windows, screen capture
             only — no injection, no DLL loading, no game-memory reads.
+          '@
+          Set-Content release-body.md ($intro + "`n" + $notes + "`n" + $outro) -Encoding UTF8
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            HungerOverlay-*-windows-x64.zip
+            HungerOverlay-*-windows-x64.exe
+          body_path: release-body.md
 
       - name: Upload workflow artifact
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
