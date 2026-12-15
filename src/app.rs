@@ -62,6 +62,19 @@ fn default_true() -> bool {
     true
 }
 
+/// Ctrl+Shift: the historical modifier set both default binds use.
+fn default_bind_mods() -> u32 {
+    crate::platform::KEY_MOD_CONTROL | crate::platform::KEY_MOD_SHIFT
+}
+
+fn default_overlay_vk() -> u32 {
+    0x48 // VK_H
+}
+
+fn default_click_through_vk() -> u32 {
+    0x4C // VK_L
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct NativePrefs {
@@ -101,6 +114,25 @@ struct NativePrefs {
     show_marker_images: bool,
     #[serde(default = "default_true")]
     show_item_prices: bool,
+    // Editable global hotkey binds (MOD_* bits + VK code; vk 0 = unbound).
+    // The first two default to the historical Ctrl+Shift+H / Ctrl+Shift+L;
+    // the optional two start unbound.
+    #[serde(default = "default_bind_mods")]
+    toggle_overlay_mods: u32,
+    #[serde(default = "default_overlay_vk")]
+    toggle_overlay_vk: u32,
+    #[serde(default = "default_bind_mods")]
+    toggle_click_through_mods: u32,
+    #[serde(default = "default_click_through_vk")]
+    toggle_click_through_vk: u32,
+    #[serde(default)]
+    toggle_markers_mods: u32,
+    #[serde(default)]
+    toggle_markers_vk: u32,
+    #[serde(default)]
+    sync_journal_mods: u32,
+    #[serde(default)]
+    sync_journal_vk: u32,
 }
 
 impl Default for NativePrefs {
@@ -128,6 +160,14 @@ impl Default for NativePrefs {
             show_legends: true,
             show_marker_images: false,
             show_item_prices: true,
+            toggle_overlay_mods: default_bind_mods(),
+            toggle_overlay_vk: default_overlay_vk(),
+            toggle_click_through_mods: default_bind_mods(),
+            toggle_click_through_vk: default_click_through_vk(),
+            toggle_markers_mods: 0,
+            toggle_markers_vk: 0,
+            sync_journal_mods: 0,
+            sync_journal_vk: 0,
         }
     }
 }
@@ -159,6 +199,42 @@ struct KeepCacheKey {
     done: Vec<String>,
     obj_done: Vec<String>,
     pinned: Vec<String>,
+}
+
+/// Bindable global-hotkey actions (Settings → Key binds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindAction {
+    ToggleOverlay,
+    ToggleClickThrough,
+    ToggleMarkers,
+    SyncJournal,
+}
+
+impl BindAction {
+    const ALL: [BindAction; 4] = [
+        BindAction::ToggleOverlay,
+        BindAction::ToggleClickThrough,
+        BindAction::ToggleMarkers,
+        BindAction::SyncJournal,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            BindAction::ToggleOverlay => "Toggle overlay",
+            BindAction::ToggleClickThrough => "Toggle click-through",
+            BindAction::ToggleMarkers => "Toggle in-game markers",
+            BindAction::SyncJournal => "Sync Journal",
+        }
+    }
+
+    fn id(self) -> u8 {
+        match self {
+            BindAction::ToggleOverlay => 0,
+            BindAction::ToggleClickThrough => 1,
+            BindAction::ToggleMarkers => 2,
+            BindAction::SyncJournal => 3,
+        }
+    }
 }
 
 /// Journal-sync flow state, shared between the UI and the background
@@ -223,6 +299,9 @@ pub struct App {
     video_seek_drag: Option<f64>,
     update_state: Arc<Mutex<UpdateUiState>>,
     journal_sync_state: Arc<Mutex<JournalSyncUiState>>,
+    /// Bind capture in progress (action, keys-down snapshot at arm time).
+    bind_capture: Option<(BindAction, std::collections::HashSet<u16>)>,
+    bindings_dirty: bool,
     map_zoom: f32,
     map_pan: [f32; 2],
     journal_status: Option<String>,
@@ -319,6 +398,8 @@ impl App {
             video_seek_drag: None,
             update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
             journal_sync_state: Arc::new(Mutex::new(JournalSyncUiState::Idle)),
+            bind_capture: None,
+            bindings_dirty: false,
             map_zoom: 1.0,
             map_pan: [0.0, 0.0],
             journal_status: None,
@@ -361,7 +442,7 @@ impl App {
     /// PowerShell subprocesses for seconds, and doing that inline (as
     /// before) froze the whole panel until it finished. Completion is
     /// picked up by `poll_journal_sync` from `draw`.
-    fn sync_journal(&mut self) {
+    pub fn sync_journal(&mut self) {
         {
             let mut state = self
                 .journal_sync_state
@@ -418,6 +499,110 @@ impl App {
                 }
             }
             self.refresh_progress();
+        }
+    }
+
+    /// Current global hotkey binds (all four actions; vk 0 = unbound).
+    pub fn key_binds(&self) -> Vec<crate::platform::KeyBind> {
+        use crate::platform::{HotkeyEvent, KeyBind};
+        vec![
+            KeyBind {
+                event: HotkeyEvent::ToggleOverlay,
+                modifiers: self.prefs.toggle_overlay_mods,
+                vk: self.prefs.toggle_overlay_vk,
+            },
+            KeyBind {
+                event: HotkeyEvent::ToggleClickThrough,
+                modifiers: self.prefs.toggle_click_through_mods,
+                vk: self.prefs.toggle_click_through_vk,
+            },
+            KeyBind {
+                event: HotkeyEvent::ToggleMarkers,
+                modifiers: self.prefs.toggle_markers_mods,
+                vk: self.prefs.toggle_markers_vk,
+            },
+            KeyBind {
+                event: HotkeyEvent::SyncJournal,
+                modifiers: self.prefs.sync_journal_mods,
+                vk: self.prefs.sync_journal_vk,
+            },
+        ]
+    }
+
+    pub fn take_bindings_changed(&mut self) -> bool {
+        std::mem::take(&mut self.bindings_dirty)
+    }
+
+    fn bind_for(&self, action: BindAction) -> (u32, u32) {
+        match action {
+            BindAction::ToggleOverlay => {
+                (self.prefs.toggle_overlay_mods, self.prefs.toggle_overlay_vk)
+            }
+            BindAction::ToggleClickThrough => (
+                self.prefs.toggle_click_through_mods,
+                self.prefs.toggle_click_through_vk,
+            ),
+            BindAction::ToggleMarkers => {
+                (self.prefs.toggle_markers_mods, self.prefs.toggle_markers_vk)
+            }
+            BindAction::SyncJournal => (self.prefs.sync_journal_mods, self.prefs.sync_journal_vk),
+        }
+    }
+
+    fn set_bind(&mut self, action: BindAction, modifiers: u32, vk: u32) {
+        match action {
+            BindAction::ToggleOverlay => {
+                self.prefs.toggle_overlay_mods = modifiers;
+                self.prefs.toggle_overlay_vk = vk;
+            }
+            BindAction::ToggleClickThrough => {
+                self.prefs.toggle_click_through_mods = modifiers;
+                self.prefs.toggle_click_through_vk = vk;
+            }
+            BindAction::ToggleMarkers => {
+                self.prefs.toggle_markers_mods = modifiers;
+                self.prefs.toggle_markers_vk = vk;
+            }
+            BindAction::SyncJournal => {
+                self.prefs.sync_journal_mods = modifiers;
+                self.prefs.sync_journal_vk = vk;
+            }
+        }
+        self.save_prefs();
+        self.bindings_dirty = true;
+    }
+
+    /// Global-hotkey action: flip in-game markers on/off.
+    pub fn toggle_markers_bind(&mut self) {
+        let enabled = !self.prefs.in_game_markers;
+        self.set_in_game_markers(enabled);
+    }
+
+    /// While capturing a bind, assign the first newly pressed non-modifier
+    /// key (with the modifiers held at that moment); Esc cancels.
+    fn poll_bind_capture(&mut self) {
+        let Some((action, snapshot)) = self.bind_capture.clone() else {
+            return;
+        };
+        let down = crate::platform::pressed_vks();
+        let mut fresh: Vec<u16> = down
+            .iter()
+            .copied()
+            .filter(|vk| !snapshot.contains(vk))
+            .collect();
+        fresh.sort_unstable();
+        for vk in fresh {
+            if vk == 0x1B {
+                self.bind_capture = None;
+                return;
+            }
+            if crate::platform::vk_is_modifier(vk) {
+                continue;
+            }
+            let modifiers = crate::platform::modifiers_from_vks(&down);
+            self.set_bind(action, modifiers, vk as u32);
+            self.bind_capture = None;
+            return;
         }
     }
 
@@ -1859,6 +2044,46 @@ impl App {
         }
     }
 
+    /// Editable global hotkey binds: per action, the current chord plus
+    /// Set bind (captures the next pressed combination; Esc cancels) and
+    /// Clear (unbind). Changes save and re-register immediately.
+    fn key_binds_section(&mut self, ui: &Ui) {
+        self.poll_bind_capture();
+        ui.separator();
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Key binds");
+        ui.text_wrapped(
+            "Global shortcuts, editable. “Set bind” then press the combination (Esc cancels). Changes apply immediately and are saved.",
+        );
+        for action in BindAction::ALL {
+            let (modifiers, vk) = self.bind_for(action);
+            let chord = crate::platform::chord_name(modifiers, vk);
+            ui.text(format!("{}: ", action.label()));
+            ui.same_line();
+            ui.text(if chord.is_empty() {
+                "—".to_string()
+            } else {
+                chord
+            });
+            let capturing = matches!(self.bind_capture, Some((a, _)) if a == action);
+            ui.same_line();
+            if capturing {
+                ui.text_disabled("press keys... (Esc cancels)");
+            } else {
+                if ui.small_button(format!("Set bind##bind-{}", action.id())) {
+                    let snapshot: std::collections::HashSet<u16> =
+                        crate::platform::pressed_vks().into_iter().collect();
+                    self.bind_capture = Some((action, snapshot));
+                }
+                if vk != 0 {
+                    ui.same_line();
+                    if ui.small_button(format!("Clear##bind-{}", action.id())) {
+                        self.set_bind(action, 0, 0);
+                    }
+                }
+            }
+        }
+    }
+
     fn settings(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         ui.text_colored([0.96, 0.79, 0.4, 1.0], "Overlay controls");
         if ui.button("Exit overlay") {
@@ -1943,9 +2168,28 @@ impl App {
                 }
             }
         }
-        ui.text_disabled(
-            "Ctrl+Shift+H shows/hides the overlay · Ctrl+Shift+L toggles click-through",
-        );
+        self.key_binds_section(ui);
+        let binds_summary: Vec<String> = self
+            .key_binds()
+            .iter()
+            .filter(|b| b.is_bound())
+            .map(|b| {
+                let action = match b.event {
+                    crate::platform::HotkeyEvent::ToggleOverlay => "Toggle overlay",
+                    crate::platform::HotkeyEvent::ToggleClickThrough => "Toggle click-through",
+                    crate::platform::HotkeyEvent::ToggleMarkers => "Toggle in-game markers",
+                    crate::platform::HotkeyEvent::SyncJournal => "Sync Journal",
+                };
+                format!(
+                    "{}: {}",
+                    action,
+                    crate::platform::chord_name(b.modifiers, b.vk)
+                )
+            })
+            .collect();
+        if !binds_summary.is_empty() {
+            ui.text_disabled(binds_summary.join(" · "));
+        }
         ui.input_text("Game window title", &mut self.prefs.window_title)
             .hint("HUNGER")
             .build();

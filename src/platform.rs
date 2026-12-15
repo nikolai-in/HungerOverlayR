@@ -4,6 +4,119 @@ use winit::{event::MouseButton, event_loop::EventLoopProxy, window::Window};
 pub enum HotkeyEvent {
     ToggleOverlay,
     ToggleClickThrough,
+    ToggleMarkers,
+    SyncJournal,
+}
+
+/// Win32 MOD_* modifier bits (as stored in prefs / passed to RegisterHotKey).
+pub const KEY_MOD_ALT: u32 = 0x0001;
+pub const KEY_MOD_CONTROL: u32 = 0x0002;
+pub const KEY_MOD_SHIFT: u32 = 0x0004;
+pub const KEY_MOD_WIN: u32 = 0x0008;
+
+/// One bindable action: modifier bits + virtual-key code (vk 0 = unbound).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyBind {
+    pub event: HotkeyEvent,
+    pub modifiers: u32,
+    pub vk: u32,
+}
+
+impl KeyBind {
+    pub fn is_bound(&self) -> bool {
+        self.vk != 0
+    }
+}
+
+impl Default for HotkeyEvent {
+    fn default() -> Self {
+        HotkeyEvent::ToggleOverlay
+    }
+}
+
+/// Whether a virtual-key code is a modifier (used when capturing a bind).
+pub fn vk_is_modifier(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5
+    )
+}
+
+/// Combine the currently-down keys into MOD_* bits.
+pub fn modifiers_from_vks(down: &[u16]) -> u32 {
+    let has = |vks: &[u16]| down.iter().any(|v| vks.contains(v));
+    let mut mods = 0;
+    if has(&[0x11, 0xA2, 0xA3]) {
+        mods |= KEY_MOD_CONTROL;
+    }
+    if has(&[0x10, 0xA0, 0xA1]) {
+        mods |= KEY_MOD_SHIFT;
+    }
+    if has(&[0x12, 0xA4, 0xA5]) {
+        mods |= KEY_MOD_ALT;
+    }
+    if has(&[0x5B, 0x5C]) {
+        mods |= KEY_MOD_WIN;
+    }
+    mods
+}
+
+/// Display name for a virtual-key code ("H", "F5", "Space", "VK2E"...).
+pub fn vk_name(vk: u32) -> String {
+    match vk {
+        0x08 => "Backspace".to_string(),
+        0x09 => "Tab".to_string(),
+        0x0D => "Enter".to_string(),
+        0x1B => "Esc".to_string(),
+        0x20 => "Space".to_string(),
+        0x21 => "PgUp".to_string(),
+        0x22 => "PgDn".to_string(),
+        0x23 => "End".to_string(),
+        0x24 => "Home".to_string(),
+        0x25 => "Left".to_string(),
+        0x26 => "Up".to_string(),
+        0x27 => "Right".to_string(),
+        0x28 => "Down".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        0xBA => ";".to_string(),
+        0xBB => "=".to_string(),
+        0xBC => ",".to_string(),
+        0xBD => "-".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xC0 => "`".to_string(),
+        0xDB => "[".to_string(),
+        0xDC => "\\".to_string(),
+        0xDD => "]".to_string(),
+        0xDE => "'".to_string(),
+        _ => format!("VK{vk:02X}"),
+    }
+}
+
+/// Display name for a chord ("Ctrl+Shift+H"); empty when unbound.
+pub fn chord_name(modifiers: u32, vk: u32) -> String {
+    if vk == 0 {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if modifiers & KEY_MOD_CONTROL != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if modifiers & KEY_MOD_ALT != 0 {
+        parts.push("Alt".to_string());
+    }
+    if modifiers & KEY_MOD_SHIFT != 0 {
+        parts.push("Shift".to_string());
+    }
+    if modifiers & KEY_MOD_WIN != 0 {
+        parts.push("Win".to_string());
+    }
+    parts.push(vk_name(vk));
+    parts.join("+")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,38 +174,58 @@ mod native {
         System::Threading::GetCurrentThreadId,
         UI::{
             Input::KeyboardAndMouse::{
-                RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_H, VK_L,
+                GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
             },
             WindowsAndMessaging::{
                 EnumWindows, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
                 IsWindowVisible, PeekMessageW, PostThreadMessageW, SetWindowLongPtrW, SetWindowPos,
                 UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST, MSG, PM_NOREMOVE, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, WM_HOTKEY, WM_QUIT,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, WM_HOTKEY, WM_QUIT, WM_USER,
                 WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
             },
         },
     };
 
-    use super::{EventLoopProxy, HotkeyEvent, PlatformEvent, Window};
+    use super::{chord_name, EventLoopProxy, HotkeyEvent, KeyBind, PlatformEvent, Window};
 
-    const HOTKEY_TOGGLE: i32 = 1;
-    const HOTKEY_CLICK_THROUGH: i32 = 2;
+    const HOTKEY_IDS: [(i32, HotkeyEvent); 4] = [
+        (1, HotkeyEvent::ToggleOverlay),
+        (2, HotkeyEvent::ToggleClickThrough),
+        (3, HotkeyEvent::ToggleMarkers),
+        (4, HotkeyEvent::SyncJournal),
+    ];
+
+    fn hotkey_id(event: HotkeyEvent) -> i32 {
+        HOTKEY_IDS
+            .iter()
+            .find(|(_, e)| *e == event)
+            .map(|(id, _)| *id)
+            .unwrap_or(0)
+    }
+
     pub struct Hotkeys {
         thread_id: u32,
         thread: Option<JoinHandle<()>>,
+        cmd_tx: mpsc::Sender<Vec<KeyBind>>,
     }
 
     impl Hotkeys {
-        pub fn start(proxy: EventLoopProxy<PlatformEvent>) -> Result<Self, String> {
+        pub fn start(
+            proxy: EventLoopProxy<PlatformEvent>,
+            binds: &[KeyBind],
+        ) -> Result<Self, String> {
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+            let (cmd_tx, cmd_rx) = mpsc::channel::<Vec<KeyBind>>();
+            let initial = binds.to_vec();
             let thread = thread::Builder::new()
                 .name("hunger-overlay-hotkeys".to_string())
-                .spawn(move || hotkey_thread(proxy, ready_tx))
+                .spawn(move || hotkey_thread(proxy, ready_tx, cmd_rx, initial))
                 .map_err(|e| format!("couldn't start global hotkey thread: {e}"))?;
             match ready_rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(Ok(thread_id)) => Ok(Self {
                     thread_id,
                     thread: Some(thread),
+                    cmd_tx,
                 }),
                 Ok(Err(message)) => {
                     let _ = thread.join();
@@ -101,6 +234,16 @@ mod native {
                 Err(e) => {
                     let _ = thread.join();
                     Err(format!("global hotkey thread didn't start: {e}"))
+                }
+            }
+        }
+
+        /// Replace the registered binds (unregisters all, registers the new
+        /// set). Wakes the hotkey thread's message loop with WM_USER.
+        pub fn set_binds(&self, binds: &[KeyBind]) {
+            if self.cmd_tx.send(binds.to_vec()).is_ok() {
+                unsafe {
+                    let _ = PostThreadMessageW(self.thread_id, WM_USER, 0, 0);
                 }
             }
         }
@@ -118,7 +261,49 @@ mod native {
         }
     }
 
-    fn hotkey_thread(proxy: EventLoopProxy<PlatformEvent>, ready: SyncSender<Result<u32, String>>) {
+    /// Currently-down virtual-key codes (for bind capture in the UI).
+    pub fn pressed_vks() -> Vec<u16> {
+        (0x08..=0xFE)
+            .filter(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0)
+            .collect()
+    }
+
+    fn register_binds(binds: &[KeyBind]) -> Vec<i32> {
+        let mut registered = Vec::new();
+        for bind in binds {
+            if !bind.is_bound() {
+                continue;
+            }
+            let id = hotkey_id(bind.event);
+            let ok =
+                unsafe { RegisterHotKey(null_mut(), id, bind.modifiers | MOD_NOREPEAT, bind.vk) };
+            if ok == 0 {
+                eprintln!(
+                    "Couldn't register {} (Windows error {}); that bind is inactive.",
+                    chord_name(bind.modifiers, bind.vk),
+                    std::io::Error::last_os_error()
+                );
+            } else {
+                registered.push(id);
+            }
+        }
+        registered
+    }
+
+    fn unregister_binds(ids: &[i32]) {
+        for &id in ids {
+            unsafe {
+                let _ = UnregisterHotKey(null_mut(), id);
+            }
+        }
+    }
+
+    fn hotkey_thread(
+        proxy: EventLoopProxy<PlatformEvent>,
+        ready: SyncSender<Result<u32, String>>,
+        cmd_rx: mpsc::Receiver<Vec<KeyBind>>,
+        initial: Vec<KeyBind>,
+    ) {
         let thread_id = unsafe { GetCurrentThreadId() };
         let mut msg = MSG::default();
         unsafe {
@@ -126,33 +311,17 @@ mod native {
             let _ = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
         }
 
-        let modifiers = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
-        let toggle_ok =
-            unsafe { RegisterHotKey(null_mut(), HOTKEY_TOGGLE, modifiers, VK_H as u32) };
-        if toggle_ok == 0 {
-            let _ = ready.send(Err(format!(
-                "couldn't register Ctrl+Shift+H (Windows error {})",
-                std::io::Error::last_os_error()
-            )));
-            return;
-        }
-        let click_ok =
-            unsafe { RegisterHotKey(null_mut(), HOTKEY_CLICK_THROUGH, modifiers, VK_L as u32) };
-        if click_ok == 0 {
-            unsafe {
-                let _ = UnregisterHotKey(null_mut(), HOTKEY_TOGGLE);
-            }
-            let _ = ready.send(Err(format!(
-                "couldn't register Ctrl+Shift+L (Windows error {})",
-                std::io::Error::last_os_error()
-            )));
+        let mut registered = register_binds(&initial);
+        let any_bound = initial.iter().any(|b| b.is_bound());
+        if any_bound && registered.is_empty() {
+            let _ = ready.send(Err(
+                "couldn't register any global hotkeys (they may be in use by another app)"
+                    .to_string(),
+            ));
             return;
         }
         if ready.send(Ok(thread_id)).is_err() {
-            unsafe {
-                let _ = UnregisterHotKey(null_mut(), HOTKEY_TOGGLE);
-                let _ = UnregisterHotKey(null_mut(), HOTKEY_CLICK_THROUGH);
-            }
+            unregister_binds(&registered);
             return;
         }
 
@@ -161,12 +330,21 @@ mod native {
             if result <= 0 {
                 break;
             }
-            if msg.message == WM_HOTKEY {
-                let event = match msg.wParam as i32 {
-                    HOTKEY_TOGGLE => Some(HotkeyEvent::ToggleOverlay),
-                    HOTKEY_CLICK_THROUGH => Some(HotkeyEvent::ToggleClickThrough),
-                    _ => None,
-                };
+            if msg.message == WM_USER {
+                // Bind replacement requested: apply the latest set.
+                let mut latest: Option<Vec<KeyBind>> = None;
+                while let Ok(binds) = cmd_rx.try_recv() {
+                    latest = Some(binds);
+                }
+                if let Some(binds) = latest {
+                    unregister_binds(&registered);
+                    registered = register_binds(&binds);
+                }
+            } else if msg.message == WM_HOTKEY {
+                let event = HOTKEY_IDS
+                    .iter()
+                    .find(|(id, _)| *id == msg.wParam as i32)
+                    .map(|(_, event)| *event);
                 if let Some(event) = event {
                     if proxy.send_event(PlatformEvent::Hotkey(event)).is_err() {
                         break;
@@ -174,10 +352,7 @@ mod native {
                 }
             }
         }
-        unsafe {
-            let _ = UnregisterHotKey(null_mut(), HOTKEY_TOGGLE);
-            let _ = UnregisterHotKey(null_mut(), HOTKEY_CLICK_THROUGH);
-        }
+        unregister_binds(&registered);
     }
 
     pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
@@ -580,14 +755,23 @@ mod native {
 
 #[cfg(not(windows))]
 mod native {
-    use super::{EventLoopProxy, PlatformEvent, Window};
+    use super::{EventLoopProxy, KeyBind, PlatformEvent, Window};
 
     pub struct Hotkeys;
 
     impl Hotkeys {
-        pub fn start(_proxy: EventLoopProxy<PlatformEvent>) -> Result<Self, String> {
+        pub fn start(
+            _proxy: EventLoopProxy<PlatformEvent>,
+            _binds: &[KeyBind],
+        ) -> Result<Self, String> {
             Err("global hotkeys are only supported on Windows".to_string())
         }
+
+        pub fn set_binds(&self, _binds: &[KeyBind]) {}
+    }
+
+    pub fn pressed_vks() -> Vec<u16> {
+        Vec::new()
     }
 
     pub fn set_click_through(_window: &Window, _enabled: bool) -> Result<(), String> {
@@ -635,7 +819,7 @@ mod native {
     }
 }
 
-pub use native::Hotkeys;
+pub use native::{pressed_vks, Hotkeys};
 
 pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
     native::set_click_through(window, enabled)
@@ -689,6 +873,25 @@ pub fn find_window_title(title: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chord_names_and_modifier_detection() {
+        assert_eq!(
+            chord_name(KEY_MOD_CONTROL | KEY_MOD_SHIFT, 0x48),
+            "Ctrl+Shift+H"
+        );
+        assert_eq!(chord_name(0, 0x20), "Space");
+        assert_eq!(chord_name(KEY_MOD_WIN, 0x70), "Win+F1");
+        assert_eq!(chord_name(KEY_MOD_CONTROL, 0), "");
+        assert_eq!(vk_name(0xBD), "-");
+        assert!(vk_is_modifier(0xA2));
+        assert!(!vk_is_modifier(0x48));
+        assert_eq!(
+            modifiers_from_vks(&[0x11, 0x10, 0xA2]),
+            KEY_MOD_CONTROL | KEY_MOD_SHIFT
+        );
+        assert_eq!(modifiers_from_vks(&[0x5B]), KEY_MOD_WIN);
+    }
 
     #[test]
     fn ignores_mouse_button_indices_outside_imgui_range() {

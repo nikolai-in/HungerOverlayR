@@ -102,9 +102,10 @@ fn main() {
         eprintln!("Couldn't make marker window transparent and click-through: {error}");
     }
     let mut marker_visible = false;
-    let _hotkeys = match platform::Hotkeys::start(event_proxy) {
+    let initial_binds = app.key_binds();
+    let hotkeys = match platform::Hotkeys::start(event_proxy, &initial_binds) {
         Ok(hotkeys) => {
-            eprintln!("Registered Ctrl+Shift+H and Ctrl+Shift+L.");
+            eprintln!("Registered global hotkeys.");
             Some(hotkeys)
         }
         Err(error) => {
@@ -280,6 +281,17 @@ fn main() {
                         eprintln!("Couldn't change click-through: {error}");
                     }
                 }
+                Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleMarkers)) => {
+                    app.toggle_markers_bind();
+                }
+                Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::SyncJournal)) => {
+                    // Sync runs on its own thread now; safe from here too.
+                    if !visible {
+                        visible = true;
+                        window.set_visible(true);
+                    }
+                    app.sync_journal();
+                }
                 Event::AboutToWait => {
                     // While the panel is hidden the marker layer may still be
                     // up, so stay responsive; only idle slowly when neither
@@ -412,6 +424,11 @@ fn main() {
                         return;
                     }
                     platform.prepare_render(ui, &window);
+                    if app.take_bindings_changed() {
+                        if let Some(hotkeys) = &hotkeys {
+                            hotkeys.set_binds(&app.key_binds());
+                        }
+                    }
                     if let Some(enabled) = app.take_click_through_changed() {
                         if let Err(error) = platform::set_click_through(&window, enabled) {
                             eprintln!("Couldn't change click-through: {error}");
