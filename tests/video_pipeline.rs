@@ -74,14 +74,30 @@ fn frame_png(video: &Path, ffmpeg: &Path, secs: u32) -> Option<PathBuf> {
     if out.exists() {
         return Some(out);
     }
+    // Tests run in parallel and extract the same frames: write to a
+    // per-process temp file and rename into place, so readers never see a
+    // partially written PNG.
+    let tmp = dir.join(format!("frame-{secs}.{}.tmp.png", std::process::id()));
     let status = Command::new(ffmpeg)
         .args(["-y", "-v", "error", "-ss", &secs.to_string(), "-i"])
         .arg(video)
         .args(["-frames:v", "1"])
-        .arg(&out)
+        .arg(&tmp)
         .status()
         .ok()?;
-    status.success().then_some(out)
+    if !status.success() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    match fs::rename(&tmp, &out) {
+        Ok(()) => Some(out),
+        Err(_) => {
+            // Another thread published it first (rename cannot replace on
+            // Windows); use theirs if complete.
+            let _ = fs::remove_file(&tmp);
+            out.exists().then_some(out)
+        }
+    }
 }
 
 fn load_rgba(path: &Path) -> (Vec<u8>, u32, u32) {

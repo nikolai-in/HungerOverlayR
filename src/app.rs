@@ -2,6 +2,8 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread,
 };
 
 use imgui::{Condition, Image, StyleColor, StyleVar, TreeNodeFlags, Ui, WindowFlags};
@@ -146,6 +148,18 @@ struct KeepCacheKey {
     pinned: Vec<String>,
 }
 
+/// Self-update flow state, shared between the UI and background threads.
+#[derive(Clone, Debug)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::updater::UpdateOffer),
+    Downloading,
+    Ready(String),
+    Failed(String),
+}
+
 pub struct App {
     data_dir: PathBuf,
     prefs_path: PathBuf,
@@ -182,6 +196,7 @@ pub struct App {
     live_badges_dirty: bool,
     video_mode: bool,
     video_seek_drag: Option<f64>,
+    update_state: Arc<Mutex<UpdateUiState>>,
     map_zoom: f32,
     map_pan: [f32; 2],
     map_status: Option<String>,
@@ -277,6 +292,7 @@ impl App {
             live_badges_dirty: true,
             video_mode: std::env::var_os("HUNGER_VIDEO_REPLAY").is_some(),
             video_seek_drag: None,
+            update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
             map_zoom: 1.0,
             map_pan: [0.0, 0.0],
             map_status: None,
@@ -1653,6 +1669,82 @@ impl App {
         ));
     }
 
+    fn check_for_update(&mut self) {
+        *self.update_state.lock().unwrap_or_else(|e| e.into_inner()) = UpdateUiState::Checking;
+        let state = Arc::clone(&self.update_state);
+        thread::spawn(move || {
+            let next = match crate::updater::fetch_latest_release() {
+                Ok(release) => {
+                    match crate::updater::pick_update(Some(&release), env!("CARGO_PKG_VERSION")) {
+                        Some(offer) => UpdateUiState::Available(offer),
+                        None => UpdateUiState::UpToDate,
+                    }
+                }
+                Err(error) => UpdateUiState::Failed(error),
+            };
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        });
+    }
+
+    fn download_update(&mut self, offer: &crate::updater::UpdateOffer) {
+        *self.update_state.lock().unwrap_or_else(|e| e.into_inner()) = UpdateUiState::Downloading;
+        let state = Arc::clone(&self.update_state);
+        let url = offer.url.clone();
+        let expected_sha = offer.sha256.clone();
+        thread::spawn(move || {
+            let next = (|| -> Result<String, String> {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("couldn't locate the current executable: {e}"))?;
+                let part = exe.with_extension("exe.new.part");
+                crate::updater::download_asset(&url, &part)?;
+                if let Some(expected) = &expected_sha {
+                    let actual = crate::updater::sha256_file(&part);
+                    match actual {
+                        Ok(actual) if &actual == expected => {}
+                        Ok(_) => {
+                            let _ = fs::remove_file(&part);
+                            return Err(
+                                "Downloaded update failed SHA-256 verification.".to_string()
+                            );
+                        }
+                        Err(error) => {
+                            let _ = fs::remove_file(&part);
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(part.to_string_lossy().into_owned())
+            })();
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = match next {
+                Ok(path) => UpdateUiState::Ready(path),
+                Err(error) => UpdateUiState::Failed(error),
+            };
+        });
+    }
+
+    fn apply_update(&mut self, part: &str) {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                *self.update_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    UpdateUiState::Failed(format!(
+                        "couldn't locate the current executable: {error}"
+                    ));
+                return;
+            }
+        };
+        match crate::updater::swap_exe(&exe, Path::new(part)) {
+            Ok(()) => {
+                let _ = std::process::Command::new(&exe).spawn();
+                self.quit_requested = true;
+            }
+            Err(error) => {
+                *self.update_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    UpdateUiState::Failed(format!("couldn't swap in the new version: {error}"));
+            }
+        }
+    }
+
     fn playback_controls(&mut self, ui: &Ui) {
         let state = self.live.video_playback();
         ui.separator();
@@ -1794,6 +1886,63 @@ impl App {
             self.local.characters.len()
         ));
         ui.text(format!("Preferences: {}", self.prefs_path.display()));
+
+        ui.spacing();
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Updates");
+        ui.text(format!("Version {}", env!("CARGO_PKG_VERSION")));
+        {
+            let state = self
+                .update_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match &state {
+                UpdateUiState::Checking => ui.text_disabled("Checking for updates..."),
+                UpdateUiState::UpToDate => ui.text_disabled("You're up to date."),
+                UpdateUiState::Available(offer) => {
+                    let size = offer
+                        .size
+                        .map(|bytes| format!(" ({:.1} MB)", bytes as f64 / 1_000_000.0))
+                        .unwrap_or_default();
+                    ui.text(format!("Update available: v{}{size}", offer.version));
+                }
+                UpdateUiState::Downloading => ui.text_disabled("Downloading update..."),
+                UpdateUiState::Ready(_) => {
+                    ui.text_disabled("Update downloaded and verified.");
+                }
+                UpdateUiState::Failed(error) => {
+                    ui.text_colored([1.0, 0.55, 0.32, 1.0], error.clone());
+                }
+                UpdateUiState::Idle => {}
+            }
+            match &state {
+                UpdateUiState::Available(offer) => {
+                    let offer = offer.clone();
+                    if ui.button("Download update") {
+                        self.download_update(&offer);
+                    }
+                    if let Some(page) = &offer.page {
+                        ui.same_line();
+                        let page = page.clone();
+                        if ui.button("Release page") {
+                            open_url(&page);
+                        }
+                    }
+                }
+                UpdateUiState::Ready(part) => {
+                    let part = part.clone();
+                    if ui.button("Restart to apply update") {
+                        self.apply_update(&part);
+                    }
+                }
+                UpdateUiState::Checking | UpdateUiState::Downloading => {}
+                _ => {
+                    if ui.button("Check for updates") {
+                        self.check_for_update();
+                    }
+                }
+            }
+        }
 
         ui.spacing();
         ui.text_colored([0.96, 0.79, 0.4, 1.0], "Game configuration (read-only)");
@@ -1947,6 +2096,19 @@ impl App {
             Ok(()) => self.dirty_message = None,
             Err(e) => self.dirty_message = Some(format!("Couldn't save progress: {e}")),
         }
+    }
+}
+
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
     }
 }
 

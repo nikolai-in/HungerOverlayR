@@ -108,10 +108,10 @@ pub fn pick_update(release: Option<&GithubRelease>, current: &str) -> Option<Upd
     if parse_version(&version).is_none() || compare_versions(&version, current) <= 0 {
         return None;
     }
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with("-portable.exe"))?;
+    let asset = release.assets.iter().find(|a| {
+        let name = a.name.to_ascii_lowercase();
+        name.ends_with("-portable.exe") || name.ends_with("-windows-x64.exe")
+    })?;
     let url = asset.browser_download_url.clone()?;
     let sha256 = asset
         .digest
@@ -142,6 +142,68 @@ pub fn swap_exe(exe: &Path, fresh: &Path) -> io::Result<()> {
     Ok(())
 }
 
+const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/nikolai-in/HungerOverlayR/releases/latest";
+
+/// Fetch the latest published release from GitHub (via curl.exe, like the
+/// OCR/capture PowerShell integrations elsewhere in this codebase).
+pub fn fetch_latest_release() -> Result<GithubRelease, String> {
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+        let output = Command::new("curl.exe")
+            .args([
+                "-sL",
+                "--fail",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "User-Agent: HungerOverlayR",
+                LATEST_RELEASE_URL,
+            ])
+            .output()
+            .map_err(|e| format!("couldn't run curl: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("GitHub request failed ({})", output.status));
+        }
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("bad release JSON: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("updates are only supported on Windows".to_string())
+    }
+}
+
+/// Download `url` to `dest` (following redirects), via curl.exe.
+pub fn download_asset(url: &str, dest: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+        let status = Command::new("curl.exe")
+            .args(["-sL", "--fail", "-o"])
+            .arg(dest)
+            .arg(url)
+            .status()
+            .map_err(|e| format!("couldn't run curl: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("download failed ({status})"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (url, dest);
+        Err("updates are only supported on Windows".to_string())
+    }
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(path).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
 pub fn cleanup(exe: &Path) {
     let old = exe.with_extension("exe.old");
     let part = exe.with_extension("exe.new.part");
@@ -161,6 +223,19 @@ mod tests {
         assert!(compare_versions("1.0.0", "1.0.0-beta.2") > 0);
         assert!(compare_versions("1.0.0-beta.10", "1.0.0-beta.2") > 0);
         assert_eq!(compare_versions("junk", "1.0.0"), 0);
+    }
+
+    #[test]
+    fn parses_github_release_json_and_picks_windows_exe() {
+        let sha = "b".repeat(64);
+        let json = format!(
+            r#"{{"tag_name":"v0.3.0","html_url":"https://github.com/o/r/releases/tag/v0.3.0","draft":false,"prerelease":false,"assets":[{{"name":"HungerOverlay-v0.3.0-windows-x64.zip","browser_download_url":"https://x/z.zip","size":10}},{{"name":"HungerOverlay-v0.3.0-windows-x64.exe","browser_download_url":"https://x/new.exe","size":20,"digest":"sha256:{sha}"}}]}}"#
+        );
+        let rel: GithubRelease = serde_json::from_str(&json).unwrap();
+        let offer = pick_update(Some(&rel), "0.2.0").expect("windows exe asset selected");
+        assert_eq!(offer.version, "0.3.0");
+        assert_eq!(offer.url, "https://x/new.exe");
+        assert_eq!(offer.sha256.as_deref(), Some(sha.as_str()));
     }
 
     #[test]
