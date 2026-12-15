@@ -1457,6 +1457,7 @@ fn draw_badge_legend(
         BadgeKind::Story,
         BadgeKind::Repeat,
         BadgeKind::Done,
+        BadgeKind::Price,
     ] {
         if frame.badges.iter().any(|b| b.kind == kind) {
             let text = match kind {
@@ -1464,6 +1465,7 @@ fn draw_badge_legend(
                 BadgeKind::Story => "n — story quest, n left to carry".to_string(),
                 BadgeKind::Repeat => "R n — repeatable quest, n left to carry".to_string(),
                 BadgeKind::Done => "✓ — you carry enough".to_string(),
+                BadgeKind::Price => "3c — base sell price (c/s/g)".to_string(),
             };
             lines.push((kind, text));
         }
@@ -1512,7 +1514,11 @@ fn draw_badge_legend(
             .rounding(3.0)
             .filled(true)
             .build();
-        let sample = kind.text(3);
+        let sample = if *kind == BadgeKind::Price {
+            "3c".to_string()
+        } else {
+            kind.text(3)
+        };
         draw_list.add_text(
             [swatch[0] + 3.0, swatch[1] + 1.0],
             [0.0, 0.0, 0.0, 0.55],

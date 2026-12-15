@@ -221,6 +221,34 @@ impl Record {
     }
 }
 
+/// Compact sell-price text from the record's `Base value` fact:
+/// `{amount, coin}` → `"3c"`, `{parts: [...]}` → `"3g 23s"` (coin initial
+/// appended: c= copper, s= silver, g= gold). `None` when the record has
+/// no usable Base value.
+pub fn price_text(record: &Record) -> Option<String> {
+    let value = record.facts.get("Base value")?;
+    if let Some(parts) = value.get("parts").and_then(|p| p.as_array()) {
+        let parts: Vec<String> = parts.iter().filter_map(format_coin_part).collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    } else {
+        format_coin_part(value)
+    }
+}
+
+fn format_coin_part(value: &Value) -> Option<String> {
+    let amount = value
+        .get("amount")?
+        .as_i64()
+        .or_else(|| value.get("amount")?.as_f64().map(|a| a.round() as i64))?;
+    let coin = value.get("coin")?.as_str()?;
+    let initial: String = coin.chars().next()?.to_lowercase().collect();
+    Some(format!("{amount}{initial}"))
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RawDatabase {
     pub source: Option<String>,
@@ -361,6 +389,27 @@ mod tests {
             path_of_url("/containers/tooling-bin#top"),
             "/containers/tooling-bin"
         );
+    }
+
+    #[test]
+    fn price_text_formats_single_and_multi_part_base_values() {
+        let mut record = Record::default();
+        record.facts.insert(
+            "Base value".to_string(),
+            serde_json::json!({ "amount": 3, "coin": "copper" }),
+        );
+        assert_eq!(price_text(&record).as_deref(), Some("3c"));
+        record.facts.insert(
+            "Base value".to_string(),
+            serde_json::json!({ "parts": [
+                { "amount": 3, "coin": "gold" },
+                { "amount": 23, "coin": "silver" },
+                { "amount": 7, "coin": "copper" }
+            ] }),
+        );
+        assert_eq!(price_text(&record).as_deref(), Some("3g 23s 7c"));
+        record.facts.clear();
+        assert_eq!(price_text(&record), None);
     }
 
     #[test]

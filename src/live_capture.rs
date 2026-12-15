@@ -36,6 +36,10 @@ pub struct LiveBadgeConfig {
     pub min_chance: f64,
     pub show_legends: bool,
     pub show_marker_images: bool,
+    /// Show sell prices on item badges (and price-only chips on every
+    /// recognised item); `prices` maps item path → compact price text.
+    pub show_item_prices: bool,
+    pub prices: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1186,7 +1190,25 @@ impl Supervisor {
             if paths.is_empty() {
                 continue;
             }
+            let price = if config.show_item_prices {
+                paths.iter().find_map(|p| config.prices.get(p).cloned())
+            } else {
+                None
+            };
             let Some(resolved) = badge_for(&paths, &config.badges, &config.kinds) else {
+                // No quest badge: still chip the cell with its price when
+                // prices are on (any recognised, priced item).
+                if let Some(price) = price {
+                    badges.push(ItemBadge {
+                        kind: BadgeKind::Price,
+                        left: 0,
+                        price: Some(price),
+                        frame_x: cell.cell.x as i32,
+                        frame_y: cell.cell.y as i32,
+                        frame_w: cell.cell.w as i32,
+                        frame_h: cell.cell.h as i32,
+                    });
+                }
                 continue;
             };
             let kind = match resolved.kind.as_str() {
@@ -1208,6 +1230,7 @@ impl Supervisor {
             badges.push(ItemBadge {
                 kind,
                 left,
+                price,
                 frame_x: cell.cell.x as i32,
                 frame_y: cell.cell.y as i32,
                 frame_w: cell.cell.w as i32,

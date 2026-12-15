@@ -99,6 +99,8 @@ struct NativePrefs {
     show_legends: bool,
     #[serde(default)]
     show_marker_images: bool,
+    #[serde(default = "default_true")]
+    show_item_prices: bool,
 }
 
 impl Default for NativePrefs {
@@ -125,6 +127,7 @@ impl Default for NativePrefs {
             video_preview: false,
             show_legends: true,
             show_marker_images: false,
+            show_item_prices: true,
         }
     }
 }
@@ -191,6 +194,9 @@ pub struct App {
         KeepCacheKey,
         std::sync::Arc<BTreeMap<String, keep::KeepEntry>>,
     )>,
+    /// Item path → compact sell-price text, built once from the database
+    /// (the database never changes at runtime).
+    price_map: Option<std::sync::Arc<BTreeMap<String, String>>>,
     imported: Option<DecodedProgress>,
     local: LocalProgress,
     game: BTreeMap<String, HeroProgress>,
@@ -277,6 +283,7 @@ impl App {
             quest_records,
             item_records,
             keep_cache: None,
+            price_map: None,
             imported,
             local,
             game,
@@ -464,6 +471,23 @@ impl App {
         map
     }
 
+    fn price_map(&mut self) -> std::sync::Arc<BTreeMap<String, String>> {
+        if let Some(map) = &self.price_map {
+            return std::sync::Arc::clone(map);
+        }
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(db) = &self.db {
+            for record in &db.records {
+                if let Some(price) = crate::db::price_text(record) {
+                    map.insert(record.path(), price);
+                }
+            }
+        }
+        let map = std::sync::Arc::new(map);
+        self.price_map = Some(std::sync::Arc::clone(&map));
+        map
+    }
+
     fn refresh_live_badges(&mut self) {
         if self.db.is_none() {
             return;
@@ -478,6 +502,7 @@ impl App {
         let keep_map = self.keep_map();
         let badges = keep::badge_map(&keep_map, |path| stock.get(path).copied().unwrap_or(0));
         let character = self.current_character().cloned().unwrap_or_default();
+        let prices = (*self.price_map()).clone();
         self.live.set_config(crate::live_capture::LiveBadgeConfig {
             badges,
             kinds: self.marker_kinds(),
@@ -488,6 +513,8 @@ impl App {
             min_chance: self.prefs.min_chance,
             show_legends: self.prefs.show_legends,
             show_marker_images: self.prefs.show_marker_images,
+            show_item_prices: self.prefs.show_item_prices,
+            prices,
         });
         self.live_badges_dirty = false;
     }
@@ -1893,6 +1920,12 @@ impl App {
             let mut show_marker_images = self.prefs.show_marker_images;
             if ui.checkbox("Show item image on map markers", &mut show_marker_images) {
                 self.prefs.show_marker_images = show_marker_images;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            let mut show_item_prices = self.prefs.show_item_prices;
+            if ui.checkbox("Show item prices", &mut show_item_prices) {
+                self.prefs.show_item_prices = show_item_prices;
                 self.live_badges_dirty = true;
                 self.save_prefs();
             }

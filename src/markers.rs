@@ -10,6 +10,9 @@ pub enum BadgeKind {
     Pinned,
     Story,
     Repeat,
+    /// Price-only chip for a recognised item with no quest badge; the
+    /// text comes from `ItemBadge.price`, not `left`.
+    Price,
 }
 
 impl BadgeKind {
@@ -19,6 +22,7 @@ impl BadgeKind {
             BadgeKind::Pinned => format!("★ {left}"),
             BadgeKind::Story => left.to_string(),
             BadgeKind::Repeat => format!("R {left}"),
+            BadgeKind::Price => String::new(),
         }
     }
 
@@ -28,6 +32,7 @@ impl BadgeKind {
             BadgeKind::Pinned => [0.96, 0.72, 0.28, 1.0],
             BadgeKind::Story => [0.36, 0.70, 0.94, 1.0],
             BadgeKind::Repeat => [0.78, 0.48, 0.90, 1.0],
+            BadgeKind::Price => [0.62, 0.58, 0.30, 1.0],
         }
     }
 }
@@ -36,6 +41,10 @@ impl BadgeKind {
 pub struct ItemBadge {
     pub kind: BadgeKind,
     pub left: i32,
+    /// Compact sell price (`"3c"`, `"3g 23s"`) appended to quest badge
+    /// text, or the whole text for Price-kind chips.
+    #[serde(default)]
+    pub price: Option<String>,
     pub frame_x: i32,
     pub frame_y: i32,
     pub frame_w: i32,
@@ -44,7 +53,13 @@ pub struct ItemBadge {
 
 impl ItemBadge {
     pub fn text(&self) -> String {
-        self.kind.text(self.left)
+        if self.kind == BadgeKind::Price {
+            return self.price.clone().unwrap_or_default();
+        }
+        match &self.price {
+            Some(price) => format!("{} · {price}", self.kind.text(self.left)),
+            None => self.kind.text(self.left),
+        }
     }
 }
 
@@ -193,6 +208,18 @@ mod tests {
         assert_eq!(badge_for_keep(entry.clone(), 3), Some((BadgeKind::Done, 0)));
         assert_eq!(BadgeKind::Pinned.text(2), "★ 2");
         assert_eq!(BadgeKind::Repeat.text(4), "R 4");
+        // Price composition: appended to quest badges, standalone for Price.
+        let mut badge = ItemBadge {
+            kind: BadgeKind::Pinned,
+            left: 2,
+            price: Some("3c".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(badge.text(), "★ 2 · 3c");
+        badge.kind = BadgeKind::Price;
+        assert_eq!(badge.text(), "3c");
+        badge.price = None;
+        assert_eq!(badge.text(), "");
     }
 
     #[test]
