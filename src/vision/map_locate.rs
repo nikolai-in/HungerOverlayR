@@ -143,6 +143,10 @@ pub(crate) struct FrameGrid {
     v: Vec<f32>,
     ok: Vec<u8>,
     usable: usize,
+    /// Frame-only sums (Σb, Σb² over usable cells): transform-independent,
+    /// so scoring doesn't recompute them on every evaluation.
+    sb: f64,
+    sbb: f64,
 }
 
 /// A frame prepared once per frame: integral image plus grids built lazily
@@ -208,6 +212,7 @@ fn frame_grid(
     let mut v = vec![0f32; cols * rows];
     let mut ok = vec![0u8; cols * rows];
     let mut usable = 0usize;
+    let (mut sb, mut sbb) = (0.0f64, 0.0f64);
     for j in 0..rows {
         for i in 0..cols {
             let (x0, y0) = (i as f64 * c, j as f64 * c);
@@ -218,9 +223,12 @@ fn frame_grid(
             {
                 continue;
             }
-            v[j * cols + i] = ii.box_mean(x0, y0, x1, y1) as f32;
+            let mean = ii.box_mean(x0, y0, x1, y1) as f32;
+            v[j * cols + i] = mean;
             ok[j * cols + i] = 1;
             usable += 1;
+            sb += mean as f64;
+            sbb += mean as f64 * mean as f64;
         }
     }
     FrameGrid {
@@ -230,6 +238,8 @@ fn frame_grid(
         v,
         ok,
         usable,
+        sb,
+        sbb,
     }
 }
 
@@ -247,7 +257,8 @@ fn ncc(n: f64, sa: f64, sb: f64, saa: f64, sbb: f64, sab: f64) -> f64 {
 /// NCC of the frame grid against the map for internal transform (s per
 /// prepared-map px). Cells off the map compare against the dark BG value.
 fn score(m: &PreparedMap, g: &FrameGrid, s: f64, ox: f64, oy: f64) -> f64 {
-    let (mut on, mut sa, mut sb, mut saa, mut sbb, mut sab) = (0usize, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut on, mut sa, mut saa, mut sab) = (0usize, 0.0, 0.0, 0.0);
+    let (sb, sbb) = (g.sb, g.sbb);
     let k = g.c / s;
     let side = m.side as f64;
     for j in 0..g.rows {
@@ -266,9 +277,7 @@ fn score(m: &PreparedMap, g: &FrameGrid, s: f64, ox: f64, oy: f64) -> f64 {
             }
             let b = g.v[q] as f64;
             sa += a;
-            sb += b;
             saa += a * a;
-            sbb += b * b;
             sab += a * b;
         }
     }
@@ -320,8 +329,8 @@ fn coarse_at(
                     continue;
                 }
             }
-            let (mut on, mut sa, mut sb, mut saa, mut sbb, mut sab) =
-                (0usize, 0.0, 0.0, 0.0, 0.0, 0.0);
+            let (mut on, mut sa, mut saa, mut sab) = (0usize, 0.0, 0.0, 0.0);
+            let (sb, sbb) = (g.sb, g.sbb);
             for j in 0..g.rows {
                 let mj = j as i32 - v;
                 let y_in = mj >= 0 && (mj as usize) < n;
@@ -338,9 +347,7 @@ fn coarse_at(
                     }
                     let b = g.v[q] as f64;
                     sa += a;
-                    sb += b;
                     saa += a * a;
-                    sbb += b * b;
                     sab += a * b;
                 }
             }
@@ -419,17 +426,52 @@ pub fn locate_map(
     let mut cands: Vec<MapTransform> = Vec::new();
     let s_min = p.map_or(d.s * 0.97, |p| p.s / 1.6);
     let s_max = p.map_or(d.s * MAX_ZOOM, |p| p.s * 1.6);
+    // Scales (with their optional tracking windows) up front so the coarse
+    // sweeps can run in parallel across cores: scales are independent, and
+    // the cold sweep is the dominant cost of a locate.
+    let mut sweep: Vec<(f64, Option<(f64, f64, f64, f64)>)> = Vec::new();
     let mut s = s_min;
     while s <= s_max {
-        let win = p.as_ref().map(|p| {
+        let win = p.map(|p| {
             let r = f.width as f64 * 0.4;
             let (cx, cy) = (f.width as f64 / 2.0, f.height as f64 / 2.0);
             let px = cx - ((cx - p.ox) * s) / p.s;
             let py = cy - ((cy - p.oy) * s) / p.s;
             (px - r, py - r, px + r, py + r)
         });
-        coarse_at(m, g0, s, &mut cands, win);
+        sweep.push((s, win));
         s *= SCALE_STEP;
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(sweep.len())
+        .max(1);
+    if threads > 1 && sweep.len() > 1 {
+        let chunks: Vec<Vec<MapTransform>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for worker in 0..threads {
+                let sweep = &sweep;
+                handles.push(scope.spawn(move || {
+                    let mut local: Vec<MapTransform> = Vec::new();
+                    let mut idx = worker;
+                    while idx < sweep.len() {
+                        let (s, win) = sweep[idx];
+                        coarse_at(m, g0, s, &mut local, win);
+                        idx += threads;
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for chunk in chunks {
+            cands.extend(chunk);
+        }
+    } else {
+        for (s, win) in &sweep {
+            coarse_at(m, g0, *s, &mut cands, *win);
+        }
     }
     match &p {
         Some(p) => cands.push(MapTransform {
@@ -514,6 +556,11 @@ pub fn locate_map(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         list.truncate(if li == 0 { 2 } else { 1 });
+        // A confident result on the 192 grid doesn't need the 320 pass:
+        // the remaining positional gain is well under a marker's radius.
+        if li == 1 && list.first().is_some_and(|(t, _, _)| t.score >= 0.97) {
+            break;
+        }
     }
     let best = list.into_iter().next()?;
     Some(snap_default(f, m, to_site(m, &best.0)))

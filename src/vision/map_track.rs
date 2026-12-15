@@ -33,6 +33,58 @@ pub enum TrackStep {
 pub struct MapTracker {
     slug: Option<String>,
     t: Option<MapTransform>,
+    /// (sampled signature, result) of the previous step: an unchanged
+    /// frame (map sitting still while the player reads it) reuses the
+    /// result without paying for a fresh integral image + grid + score.
+    last: Option<(Vec<u8>, TrackStep)>,
+}
+
+/// Sparse grey sample of the frame (~160×90 px), for stationary detection.
+/// Compared with a small tolerance for differing samples (the game's FPS
+/// counter and cursor animate without the map moving); a pan/zoom changes
+/// essentially every sampled texel, far beyond the tolerance.
+fn frame_signature(frame: &Frame<'_>) -> Vec<u8> {
+    let step_x = (frame.width / 160).max(1);
+    let step_y = (frame.height / 90).max(1);
+    let mut samples = Vec::with_capacity((frame.width / step_x + 1) * (frame.height / step_y + 1));
+    let mut y = 0usize;
+    while y < frame.height {
+        let mut x = 0usize;
+        while x < frame.width {
+            let p = (y * frame.width + x) * 4;
+            let grey = if p + 2 < frame.data.len() {
+                let r = frame.data[p] as u32;
+                let g = frame.data[p + 1] as u32;
+                let b = frame.data[p + 2] as u32;
+                ((r * 77 + g * 150 + b * 29) >> 8) as u8
+            } else {
+                0
+            };
+            samples.push(grey);
+            x += step_x;
+        }
+        y += step_y;
+    }
+    samples
+}
+
+/// Whether two signatures describe the same (stationary) frame: same
+/// shape and at most a handful of samples differing by more than noise.
+fn signature_matches(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let tolerance = (a.len() / 500).max(4);
+    let mut differing = 0usize;
+    for (x, y) in a.iter().zip(b) {
+        if x.abs_diff(*y) > 10 {
+            differing += 1;
+            if differing > tolerance {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl MapTracker {
@@ -42,6 +94,18 @@ impl MapTracker {
     }
 
     pub fn step(&mut self, frame: &Frame<'_>, maps: &BTreeMap<String, PreparedMap>) -> TrackStep {
+        let signature = frame_signature(frame);
+        if let Some((sig, result)) = &self.last {
+            if signature_matches(sig, &signature) {
+                return result.clone();
+            }
+        }
+        let result = self.step_inner(frame, maps);
+        self.last = Some((signature, result.clone()));
+        result
+    }
+
+    fn step_inner(&mut self, frame: &Frame<'_>, maps: &BTreeMap<String, PreparedMap>) -> TrackStep {
         if !map_screen_open(frame).open {
             self.reset();
             return TrackStep::Closed;

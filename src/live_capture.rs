@@ -178,6 +178,8 @@ impl LiveCapture {
                     map_load_rx: None,
                     map_load_done: false,
                     map_was_open: false,
+                    marker_image_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                    quest_image_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
                     tx: handler_tx,
                     status: thread_status,
                     controller: thread_controller,
@@ -321,6 +323,11 @@ type CaptureHandle = ();
 #[cfg(not(windows))]
 type GameWindow = ();
 
+/// Shared marker-image caches (Arc so they can be cloned out of the
+/// supervisor before the tracker/data borrows in `process_map_frame`).
+type MarkerImageCache = Arc<Mutex<std::collections::HashMap<String, Option<(Vec<u8>, u32, u32)>>>>;
+type QuestImageCache = Arc<Mutex<std::collections::HashMap<String, Option<String>>>>;
+
 struct Supervisor {
     title: String,
     data_dir: PathBuf,
@@ -353,6 +360,13 @@ struct Supervisor {
     >,
     map_load_done: bool,
     map_was_open: bool,
+    /// Decoded marker thumbnails by site path (also caches failures):
+    /// decoding the same item image on every frame was pure waste.
+    marker_image_cache: MarkerImageCache,
+    /// Resolved quest-marker image paths by (quest, sources, label) key:
+    /// `quest_group_image` scans every item, so it runs once per distinct
+    /// marker group, not per frame.
+    quest_image_cache: QuestImageCache,
     tx: mpsc::SyncSender<LiveMessage>,
     status: Arc<Mutex<LiveCaptureStatus>>,
     controller: Arc<Mutex<MarkerController>>,
@@ -405,6 +419,9 @@ impl Supervisor {
             LiveCaptureCommand::Enable => {
                 self.enabled = true;
                 self.video_finished = false;
+                // Start loading map pictures now, in the background, rather
+                // than on the first map-open frame.
+                self.ensure_maps();
                 self.controller
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -668,6 +685,8 @@ impl Supervisor {
     ) -> bool {
         self.ensure_maps();
         self.poll_map_load();
+        let marker_image_cache = Arc::clone(&self.marker_image_cache);
+        let quest_image_cache = Arc::clone(&self.quest_image_cache);
         let (pinned, tracked, done, pins, min_chance, _show_legends, _show_images) = inputs;
         let (slug, transform, quests_out) = {
             let (tracker, prepared, data) = match (
@@ -726,7 +745,7 @@ impl Supervisor {
                 let image_rgba = g
                     .img
                     .as_deref()
-                    .and_then(|p| decode_marker_image(&self.data_dir, p));
+                    .and_then(|p| cached_marker_image(&marker_image_cache, &self.data_dir, p));
                 out.push(QuestMarker {
                     number: 0,
                     frame_x: x.round() as i32,
@@ -753,8 +772,14 @@ impl Supervisor {
                     .unwrap_or_default();
                 // Image for the toggle: the objective's actual item (never
                 // the container the spot came from).
-                let image_rgba = crate::quest_markers::quest_group_image(data, &g, &label)
-                    .and_then(|p| decode_marker_image(&self.data_dir, &p));
+                let image_rgba = cached_quest_marker_image(
+                    &quest_image_cache,
+                    &marker_image_cache,
+                    &self.data_dir,
+                    data,
+                    &g,
+                    &label,
+                );
                 out.push(QuestMarker {
                     number: g.n as i32,
                     frame_x: x.round() as i32,
@@ -1196,6 +1221,58 @@ fn downscale_rgba(
         }
     }
     (out, dw, dh)
+}
+
+/// Cached marker thumbnail by site path (failures cached too). The pixels
+/// are cloned out of the cache — a decoded 96px thumbnail clone is far
+/// cheaper than re-opening and decoding the source image per frame.
+fn cached_marker_image(
+    cache: &MarkerImageCache,
+    data_dir: &Path,
+    site_path: &str,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.get(site_path) {
+        return cached.clone();
+    }
+    let decoded = decode_marker_image(data_dir, site_path);
+    guard.insert(site_path.to_string(), decoded.clone());
+    decoded
+}
+
+/// Cached quest-marker image: `quest_group_image` scans the whole item
+/// table, so resolve each distinct (quest, label, spot sources) group
+/// once, then serve the decoded thumbnail from the marker cache.
+fn cached_quest_marker_image(
+    quest_cache: &QuestImageCache,
+    marker_cache: &MarkerImageCache,
+    data_dir: &Path,
+    data: &crate::quest_markers::QuestMarkersData,
+    group: &crate::quest_markers::QuestMarkerGroup,
+    label: &str,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let mut key = String::with_capacity(group.quest.len() + label.len() + 16);
+    key.push_str(&group.quest);
+    key.push('\0');
+    key.push_str(label);
+    for spot in &group.spots {
+        key.push('\0');
+        if let Some(source) = &spot.source {
+            key.push_str(source);
+        }
+    }
+    let path = {
+        let mut guard = quest_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(&key) {
+            cached.clone()
+        } else {
+            let resolved = crate::quest_markers::quest_group_image(data, group, label);
+            guard.insert(key, resolved.clone());
+            resolved
+        }
+    };
+    path.as_deref()
+        .and_then(|p| cached_marker_image(marker_cache, data_dir, p))
 }
 
 /// Decode a marker thumbnail from data/images (hashed file name), resized
