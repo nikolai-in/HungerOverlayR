@@ -1483,13 +1483,22 @@ impl App {
                                     let p = to_screen(group.x, group.y);
                                     let color = crate::quest_markers::PALETTE[(group.n.max(1) - 1)
                                         % crate::quest_markers::PALETTE.len()];
+                                    draw_list
+                                        .add_circle(p, 11.5, [0.08, 0.08, 0.08, 0.92])
+                                        .filled(true)
+                                        .build();
                                     draw_list.add_circle(p, 9.0, color).filled(true).build();
+                                    let number = group.n.to_string();
+                                    let text_size = ui.calc_text_size(&number);
+                                    let text_pos =
+                                        [p[0] - text_size[0] / 2.0, p[1] - text_size[1] / 2.0];
                                     draw_list.add_text(
-                                        [p[0] - 3.5, p[1] - 6.0],
-                                        [1.0, 1.0, 1.0, 1.0],
-                                        group.n.to_string(),
+                                        [text_pos[0] + 1.0, text_pos[1] + 1.0],
+                                        [0.0, 0.0, 0.0, 0.85],
+                                        &number,
                                     );
-                                    if (mouse_pos[0] - p[0]).hypot(mouse_pos[1] - p[1]) < 10.0 {
+                                    draw_list.add_text(text_pos, [1.0, 1.0, 1.0, 1.0], &number);
+                                    if (mouse_pos[0] - p[0]).hypot(mouse_pos[1] - p[1]) < 12.0 {
                                         let title = markers
                                             .quests
                                             .get(&group.quest)
@@ -1508,6 +1517,10 @@ impl App {
                                 ) {
                                     let p = to_screen(group.x, group.y);
                                     draw_list
+                                        .add_circle(p, 8.0, [0.08, 0.08, 0.08, 0.9])
+                                        .filled(true)
+                                        .build();
+                                    draw_list
                                         .add_circle(p, 6.0, [0.96, 0.79, 0.4, 1.0])
                                         .filled(true)
                                         .build();
@@ -1515,7 +1528,7 @@ impl App {
                                         .add_circle(p, 2.5, [0.1, 0.1, 0.1, 1.0])
                                         .filled(true)
                                         .build();
-                                    if (mouse_pos[0] - p[0]).hypot(mouse_pos[1] - p[1]) < 10.0 {
+                                    if (mouse_pos[0] - p[0]).hypot(mouse_pos[1] - p[1]) < 12.0 {
                                         hover_text = Some(format!(
                                             "{}\n{}",
                                             group.label,

@@ -1136,7 +1136,6 @@ fn draw_markers_inner(
 ) {
     let sx = display_size[0] / frame.width as f32;
     let sy = display_size[1] / frame.height as f32;
-    let _ = ui;
 
     for badge in &frame.badges {
         let x = badge.frame_x as f32 * sx;
@@ -1154,50 +1153,195 @@ fn draw_markers_inner(
 
     for quest in &frame.quests {
         let center = [quest.frame_x as f32 * sx, quest.frame_y as f32 * sy];
-        let radius = (display_size[1] * 0.011).max(8.0);
+        let radius = (display_size[1] * 0.016).max(11.0);
+        let label = if quest.label.is_empty() {
+            None
+        } else if quest.count > 1 {
+            Some(format!("{} · {}", quest.label, quest.count))
+        } else {
+            Some(quest.label.clone())
+        };
         if quest.number == 0 {
-            // Map Pin spot (item/container): small gold dot + label, no number.
+            // Map Pin spot (item/container): outlined gold dot + label pill.
             draw_list
-                .add_circle(center, radius * 0.55, [0.96, 0.79, 0.4, 1.0])
+                .add_circle(center, radius * 0.7 + 2.0, [0.08, 0.08, 0.08, 0.9])
                 .filled(true)
                 .build();
-            if !quest.label.is_empty() {
-                let label = if quest.count > 1 {
-                    format!("{} · {}", quest.label, quest.count)
+            draw_list
+                .add_circle(center, radius * 0.7, [0.96, 0.79, 0.4, 1.0])
+                .filled(true)
+                .build();
+            draw_list
+                .add_circle(center, radius * 0.28, [0.12, 0.09, 0.02, 1.0])
+                .filled(true)
+                .build();
+            if let Some(label) = &label {
+                let flip = center[0] > display_size[0] * 0.62;
+                let anchor = if flip {
+                    [center[0] - radius * 0.7 - 5.0, center[1]]
                 } else {
-                    quest.label.clone()
+                    [center[0] + radius * 0.7 + 5.0, center[1]]
                 };
-                draw_list.add_text(
-                    [center[0] + radius * 0.55 + 3.0, center[1] - 6.0],
-                    [1.0, 1.0, 1.0, 1.0],
-                    label,
-                );
+                draw_label_pill(ui, draw_list, anchor, label, flip);
             }
             continue;
         }
         let palette = hunger_overlay_native::quest_markers::PALETTE;
         let color = palette[(quest.number.max(1) as usize - 1) % palette.len()];
+        // Dark outline + shadowed white number so markers stay readable on
+        // the pale parchment map at any palette colour.
+        draw_list
+            .add_circle(center, radius + 2.5, [0.08, 0.08, 0.08, 0.92])
+            .filled(true)
+            .build();
         draw_list
             .add_circle(center, radius, color)
             .filled(true)
             .build();
+        let number = quest.number.to_string();
+        let text_size = ui.calc_text_size(&number);
+        let text_pos = [
+            center[0] - text_size[0] / 2.0,
+            center[1] - text_size[1] / 2.0,
+        ];
         draw_list.add_text(
-            [center[0] - 4.0, center[1] - 7.0],
-            [0.0, 0.0, 0.0, 1.0],
-            quest.number.to_string(),
+            [text_pos[0] + 1.0, text_pos[1] + 1.0],
+            [0.0, 0.0, 0.0, 0.85],
+            &number,
         );
-        if !quest.label.is_empty() {
-            let label = if quest.count > 1 {
-                format!("{} · {}", quest.label, quest.count)
+        draw_list.add_text(text_pos, [1.0, 1.0, 1.0, 1.0], &number);
+        if let Some(label) = &label {
+            let flip = center[0] > display_size[0] * 0.62;
+            let anchor = if flip {
+                [center[0] - radius - 5.0, center[1]]
             } else {
-                quest.label.clone()
+                [center[0] + radius + 5.0, center[1]]
             };
-            draw_list.add_text(
-                [center[0] + radius + 3.0, center[1] - 7.0],
-                [1.0, 1.0, 1.0, 1.0],
-                label,
-            );
+            draw_label_pill(ui, draw_list, anchor, label, flip);
         }
+    }
+
+    if !frame.quests.is_empty() {
+        draw_quest_legend(ui, frame, display_size, draw_list);
+    }
+}
+
+/// White text on a translucent dark pill. Anchored at its left-middle, or
+/// at its right-middle when `flip` (label sits left of the marker).
+fn draw_label_pill(
+    ui: &imgui::Ui,
+    draw_list: &imgui::DrawListMut<'_>,
+    anchor: [f32; 2],
+    text: &str,
+    flip: bool,
+) {
+    let size = ui.calc_text_size(text);
+    let (pad_x, pad_y) = (6.0, 3.0);
+    let (min, text_x) = if flip {
+        (
+            [
+                anchor[0] - size[0] - pad_x * 2.0,
+                anchor[1] - size[1] / 2.0 - pad_y,
+            ],
+            anchor[0] - size[0] - pad_x,
+        )
+    } else {
+        (
+            [anchor[0], anchor[1] - size[1] / 2.0 - pad_y],
+            anchor[0] + pad_x,
+        )
+    };
+    let max = [
+        min[0] + size[0] + pad_x * 2.0,
+        anchor[1] + size[1] / 2.0 + pad_y,
+    ];
+    draw_list
+        .add_rect(min, max, [0.05, 0.05, 0.06, 0.72])
+        .rounding(4.0)
+        .filled(true)
+        .build();
+    draw_list.add_text(
+        [text_x, anchor[1] - size[1] / 2.0],
+        [1.0, 1.0, 1.0, 1.0],
+        text,
+    );
+}
+
+/// Bottom-right legend mapping marker colours/numbers to quests and pins.
+fn draw_quest_legend(
+    ui: &imgui::Ui,
+    frame: &hunger_overlay_native::markers::MarkerFrame,
+    display_size: [f32; 2],
+    draw_list: &imgui::DrawListMut<'_>,
+) {
+    let palette = hunger_overlay_native::quest_markers::PALETTE;
+    let mut lines: Vec<([f32; 4], String)> = Vec::new();
+    let mut quests: Vec<_> = frame.quests.iter().filter(|q| q.number > 0).collect();
+    quests.sort_by_key(|q| q.number);
+    // One legend line per quest (not per spot group): the number already
+    // identifies the quest, and its spots share the label.
+    let mut seen_quests = std::collections::HashSet::new();
+    for q in quests {
+        if !seen_quests.insert(q.number) {
+            continue;
+        }
+        let color = palette[(q.number.max(1) as usize - 1) % palette.len()];
+        lines.push((color, format!("{}. {}", q.number, q.label)));
+    }
+    let mut seen_pins = std::collections::HashSet::new();
+    for q in frame.quests.iter().filter(|q| q.number == 0) {
+        if !seen_pins.insert(q.label.clone()) {
+            continue;
+        }
+        let text = if q.count > 1 {
+            format!("{} · {}", q.label, q.count)
+        } else {
+            q.label.clone()
+        };
+        lines.push(([0.96, 0.79, 0.4, 1.0], text));
+    }
+    const MAX_LINES: usize = 12;
+    let total = lines.len();
+    lines.truncate(MAX_LINES);
+    if total > MAX_LINES {
+        lines.push((
+            [0.75, 0.75, 0.75, 1.0],
+            format!("+{} more", total - MAX_LINES),
+        ));
+    }
+
+    let (pad, line_h, title_h) = (10.0f32, 18.0f32, 20.0f32);
+    let text_w = lines
+        .iter()
+        .map(|(_, text)| ui.calc_text_size(text)[0])
+        .fold(0.0f32, f32::max);
+    let width = pad * 2.0 + 22.0 + text_w;
+    let height = pad * 2.0 + title_h + lines.len() as f32 * line_h;
+    let x0 = display_size[0] - width - 14.0;
+    let y0 = display_size[1] - height - 14.0;
+    draw_list
+        .add_rect(
+            [x0, y0],
+            [x0 + width, y0 + height],
+            [0.04, 0.04, 0.05, 0.78],
+        )
+        .rounding(6.0)
+        .filled(true)
+        .build();
+    draw_list.add_text(
+        [x0 + pad, y0 + pad * 0.6],
+        [0.96, 0.79, 0.4, 1.0],
+        "Markers",
+    );
+    for (i, (color, text)) in lines.iter().enumerate() {
+        let y = y0 + pad + title_h + i as f32 * line_h;
+        let dot = [x0 + pad + 6.0, y + line_h / 2.0];
+        draw_list
+            .add_circle(dot, 6.5, [0.08, 0.08, 0.08, 0.9])
+            .filled(true)
+            .build();
+        draw_list.add_circle(dot, 5.0, *color).filled(true).build();
+        draw_list.add_text([x0 + pad + 18.0, y + 2.0], [1.0, 1.0, 1.0, 1.0], text);
     }
 }
 
