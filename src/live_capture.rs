@@ -1293,12 +1293,17 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
         let color_format = buffer.color_format();
         // One copy out of the capture surface, channels swapped in place
         // (previously: to_vec() copy + a second per-pixel extend rebuild).
+        // Careful: `as_nopadding_buffer` only fills our Vec on the padded
+        // path; with no padding (the common case) it returns a slice of
+        // the capture surface and leaves the Vec untouched — assuming the
+        // Vec was filled sends empty frames and kills all markers.
         let mut raw = Vec::new();
-        let packed_len = {
-            let pixels = buffer.as_nopadding_buffer(&mut raw);
-            pixels.len()
-        };
-        raw.truncate(packed_len);
+        if buffer.has_padding() {
+            let packed_len = buffer.as_nopadding_buffer(&mut raw).len();
+            raw.truncate(packed_len);
+        } else {
+            raw.extend_from_slice(buffer.as_nopadding_buffer(&mut Vec::new()));
+        }
         if color_format == ColorFormat::Bgra8 {
             for chunk in raw.chunks_exact_mut(4) {
                 chunk.swap(0, 2);
