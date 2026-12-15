@@ -37,6 +37,16 @@ pub struct MapTracker {
     /// frame (map sitting still while the player reads it) reuses the
     /// result without paying for a fresh integral image + grid + score.
     last: Option<(Vec<u8>, TrackStep)>,
+    /// Last full identification attempt: a failing identify (map still
+    /// animating open, or not yet scoreable) is retried at most every
+    /// 250 ms instead of on every incoming frame.
+    last_identify_attempt: Option<std::time::Instant>,
+}
+
+/// `HUNGER_PERF=1` timings to stderr (upstream's `HO_PERF` equivalent).
+fn perf_enabled() -> bool {
+    static PERF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PERF.get_or_init(|| std::env::var("HUNGER_PERF").is_ok_and(|v| v == "1"))
 }
 
 /// Sparse grey sample of the frame (~160×90 px), for stationary detection.
@@ -91,6 +101,7 @@ impl MapTracker {
     pub fn reset(&mut self) {
         self.slug = None;
         self.t = None;
+        self.last_identify_attempt = None;
     }
 
     pub fn step(&mut self, frame: &Frame<'_>, maps: &BTreeMap<String, PreparedMap>) -> TrackStep {
@@ -110,9 +121,26 @@ impl MapTracker {
             self.reset();
             return TrackStep::Closed;
         }
+        if self.slug.is_none()
+            && self
+                .last_identify_attempt
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250))
+        {
+            return TrackStep::Lost { slug: None };
+        }
         let f = prepare_frame(frame);
         if self.slug.is_none() {
-            return match identify_map(&f, maps, ACCEPT_SCORE) {
+            self.last_identify_attempt = Some(std::time::Instant::now());
+            let started = std::time::Instant::now();
+            let identified = identify_map(&f, maps, ACCEPT_SCORE);
+            if perf_enabled() {
+                eprintln!(
+                    "[map-perf] identify {:?} -> {:?}",
+                    started.elapsed(),
+                    identified.as_ref().map(|(s, t)| (s.clone(), t.score))
+                );
+            }
+            return match identified {
                 Some((slug, t)) => {
                     self.t = Some(MapTransform {
                         score: t.score,
@@ -149,7 +177,16 @@ impl MapTracker {
                 }
             }
         }
-        match locate_map(&f, m, None) {
+        let cold_started = std::time::Instant::now();
+        let cold_result = locate_map(&f, m, None);
+        if perf_enabled() {
+            eprintln!(
+                "[map-perf] cold locate {:?} -> {:?}",
+                cold_started.elapsed(),
+                cold_result.map(|t| t.score)
+            );
+        }
+        match cold_result {
             Some(cold) if cold.score >= ACCEPT_SCORE => {
                 self.t = Some(cold);
                 TrackStep::Open {

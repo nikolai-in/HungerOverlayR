@@ -733,10 +733,11 @@ impl Supervisor {
                 (Some(t), Some(p), Some(d)) => (t, p, d),
                 _ => return false,
             };
-            // Track at ~720p like upstream's mapScan (4x fewer pixels to
-            // integrate/correlate); scale the transform back to full frame.
-            let (small_data, small_w, small_h) = if frame.height > 720 {
-                downscale_rgba(&frame.data, frame.width, frame.height, 720)
+            // Track at ~540p (upstream uses 360p; 720p identifying proved
+            // slow enough to notice): scale the transform back to full
+            // frame below.
+            let (small_data, small_w, small_h) = if frame.height > 540 {
+                downscale_rgba(&frame.data, frame.width, frame.height, 540)
             } else {
                 (frame.data.clone(), frame.width, frame.height)
             };
@@ -1526,8 +1527,13 @@ fn changed_share(a: &[u8], b: &[u8]) -> f64 {
     n as f64 / a.len() as f64
 }
 
-/// Nearest-neighbour downscale of an RGBA frame to `target_h` rows (for
-/// 720p map tracking; the transform is scaled back by the caller).
+/// Area-average (box) downscale of an RGBA frame to `target_h` rows (for
+/// map tracking; the transform is scaled back by the caller). Box
+/// averaging rather than nearest-neighbour matters: NN sampling at
+/// non-integer ratios moirés the fine map texture and depresses NCC
+/// scores, which pushed identifications off the cheap default-view fast
+/// path into full searches. The source blocks partition the frame, so
+/// this still touches each source pixel about once.
 fn downscale_rgba(
     data: &[u8],
     width: usize,
@@ -1540,13 +1546,31 @@ fn downscale_rgba(
     let dh = target_h.min(height);
     let mut out = vec![0u8; dw * dh * 4];
     for y in 0..dh {
-        let sy = (y * height) / dh;
+        let y0 = (y * height) / dh;
+        let y1 = (((y + 1) * height) / dh).max(y0 + 1).min(height);
         for x in 0..dw {
-            let sx = (x * width) / dw;
-            let s = (sy * width + sx) * 4;
-            let d = (y * dw + x) * 4;
-            if s + 3 < data.len() {
-                out[d..d + 4].copy_from_slice(&data[s..s + 4]);
+            let x0 = (x * width) / dw;
+            let x1 = (((x + 1) * width) / dw).max(x0 + 1).min(width);
+            let (mut sr, mut sg, mut sb, mut sa, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for sy in y0..y1 {
+                let row = sy * width * 4;
+                for sx in x0..x1 {
+                    let s = row + sx * 4;
+                    if s + 3 < data.len() {
+                        sr += data[s] as u32;
+                        sg += data[s + 1] as u32;
+                        sb += data[s + 2] as u32;
+                        sa += data[s + 3] as u32;
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                let d = (y * dw + x) * 4;
+                out[d] = (sr / n) as u8;
+                out[d + 1] = (sg / n) as u8;
+                out[d + 2] = (sb / n) as u8;
+                out[d + 3] = (sa / n) as u8;
             }
         }
     }
