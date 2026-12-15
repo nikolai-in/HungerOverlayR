@@ -57,12 +57,30 @@ pub struct QuestMarker {
     pub count: i32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MarkerFrame {
     pub width: i32,
     pub height: i32,
     pub badges: Vec<ItemBadge>,
     pub quests: Vec<QuestMarker>,
+    #[serde(default = "default_true")]
+    pub show_legends: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for MarkerFrame {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            badges: Vec::new(),
+            quests: Vec::new(),
+            show_legends: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -177,6 +195,7 @@ mod tests {
             height: 1080,
             badges: vec![ItemBadge::default()],
             quests: vec![QuestMarker::default()],
+            show_legends: true,
         });
         assert_eq!(controller.kind(), MarkerLayerKind::BadgesAndQuests);
         controller.suppress(true);

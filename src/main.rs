@@ -1209,7 +1209,7 @@ fn draw_markers_inner(
         draw_list.add_text([x + 3.0, top + 2.0], [1.0, 1.0, 1.0, 1.0], badge.text());
     }
 
-    if !frame.badges.is_empty() {
+    if frame.show_legends && !frame.badges.is_empty() {
         draw_badge_legend(ui, frame, display_size, draw_list);
     }
 
@@ -1283,7 +1283,7 @@ fn draw_markers_inner(
         }
     }
 
-    if !frame.quests.is_empty() {
+    if frame.show_legends && !frame.quests.is_empty() {
         draw_quest_legend(ui, frame, display_size, draw_list);
     }
 }
@@ -1354,26 +1354,26 @@ fn draw_badge_legend(
             lines.push((kind, text));
         }
     }
-    let (pad, line_h, title_h) = (10.0f32, 18.0f32, 20.0f32);
+    let (pad, line_h, title_h) = (12.0f32, 21.0f32, 22.0f32);
     let text_w = lines
         .iter()
         .map(|(_, text)| ui.calc_text_size(text)[0])
         .fold(0.0f32, f32::max);
-    let width = pad * 2.0 + 30.0 + text_w;
+    let width = pad * 2.0 + 36.0 + text_w;
     let height = pad * 2.0 + title_h + lines.len() as f32 * line_h;
-    let x0 = display_size[0] - width - 14.0;
-    let y0 = 14.0;
+    let x0 = display_size[0] - width - 18.0;
+    let y0 = 18.0;
     draw_list
         .add_rect(
             [x0, y0],
             [x0 + width, y0 + height],
-            [0.04, 0.04, 0.05, 0.78],
+            [0.04, 0.04, 0.05, 0.82],
         )
         .rounding(6.0)
         .filled(true)
         .build();
     draw_list.add_text(
-        [x0 + pad, y0 + pad * 0.6],
+        [x0 + pad, y0 + pad * 0.7],
         [0.96, 0.79, 0.4, 1.0],
         "Item badges",
     );
@@ -1405,7 +1405,7 @@ fn draw_badge_legend(
             &sample,
         );
         draw_list.add_text([swatch[0] + 2.0, swatch[1]], [1.0, 1.0, 1.0, 1.0], &sample);
-        draw_list.add_text([x0 + pad + 34.0, y + 2.0], [1.0, 1.0, 1.0, 1.0], text);
+        draw_list.add_text([x0 + pad + 40.0, y + 2.0], [1.0, 1.0, 1.0, 1.0], text);
     }
 }
 

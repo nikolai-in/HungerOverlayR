@@ -33,6 +33,7 @@ pub struct LiveBadgeConfig {
     pub done_quests: Vec<String>,
     pub map_pins: Vec<String>,
     pub min_chance: f64,
+    pub show_legends: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -652,11 +653,11 @@ impl Supervisor {
     fn process_map_frame(
         &mut self,
         frame: &Arc<OwnedFrame>,
-        inputs: &(Vec<String>, Vec<String>, Vec<String>, Vec<String>, f64),
+        inputs: &(Vec<String>, Vec<String>, Vec<String>, Vec<String>, f64, bool),
     ) -> bool {
         self.ensure_maps();
         self.poll_map_load();
-        let (pinned, tracked, done, pins, min_chance) = inputs;
+        let (pinned, tracked, done, pins, min_chance, _show_legends) = inputs;
         let (slug, transform, quests_out) = {
             let (tracker, prepared, data) = match (
                 self.map_tracker.as_mut(),
@@ -728,6 +729,7 @@ impl Supervisor {
                 height: frame.height as i32,
                 badges: Vec::new(),
                 quests: quests_out,
+                show_legends: inputs.5,
             });
         let message = if self.video_path.is_some() {
             format!("Video replay · map open · {count} quest markers")
@@ -854,6 +856,7 @@ impl Supervisor {
                 config.done_quests.clone(),
                 config.map_pins.clone(),
                 config.min_chance,
+                config.show_legends,
             );
             if self.process_map_frame(&frame, &map_inputs) {
                 return;
@@ -909,6 +912,7 @@ impl Supervisor {
             height: frame.height as i32,
             badges: badges.clone(),
             quests: Vec::new(),
+            show_legends: config.show_legends,
         };
         self.controller
             .lock()
@@ -1362,6 +1366,7 @@ mod tests {
             height: 1080,
             badges: vec![ItemBadge::default()],
             quests: Vec::new(),
+            show_legends: true,
         });
         drop(controller);
         assert!(live.visible_frame().is_some());

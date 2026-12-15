@@ -58,6 +58,10 @@ impl KeepTab {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct NativePrefs {
@@ -91,6 +95,8 @@ struct NativePrefs {
     marker_done: bool,
     #[serde(default)]
     video_preview: bool,
+    #[serde(default = "default_true")]
+    show_legends: bool,
 }
 
 impl Default for NativePrefs {
@@ -115,6 +121,7 @@ impl Default for NativePrefs {
             marker_repeat: true,
             marker_done: false,
             video_preview: false,
+            show_legends: true,
         }
     }
 }
@@ -430,6 +437,7 @@ impl App {
             done_quests: character.done.clone(),
             map_pins: self.prefs.map_pins.clone(),
             min_chance: self.prefs.min_chance,
+            show_legends: self.prefs.show_legends,
         });
         self.live_badges_dirty = false;
     }
@@ -1842,6 +1850,12 @@ impl App {
             let mut done = self.prefs.marker_done;
             if ui.checkbox("✓ have enough badges", &mut done) {
                 self.prefs.marker_done = done;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            let mut show_legends = self.prefs.show_legends;
+            if ui.checkbox("Show marker legends", &mut show_legends) {
+                self.prefs.show_legends = show_legends;
                 self.live_badges_dirty = true;
                 self.save_prefs();
             }

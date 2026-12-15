@@ -140,6 +140,7 @@ mod tests {
             height: 1080,
             badges: Vec::new(),
             quests: Vec::new(),
+            show_legends: true,
         };
         let surface = InGameMarkerWindow::new(frame, (0, 0, 1920, 1080));
         assert_eq!(surface.bounds(), (0, 0, 1920, 1080));
