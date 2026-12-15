@@ -73,8 +73,8 @@ fn main() {
         hunger_overlay_native::in_game_window::create_marker_surface(&event_loop, marker_bounds);
     let marker_window_id = marker_window.id();
     // Dear ImGui allows only one global context, so markers are drawn as a
-    // second frame of the main context; the resulting draw data is deep-copied
-    // and handed to the marker worker thread, which owns the marker GL
+    // second frame of the main context; the resulting draw data is flattened
+    // into owned buffers and handed to the marker worker thread, which owns the marker GL
     // context and does the render + readback + layered present off the
     // event-loop thread (see spawn_marker_worker).
     let (font_rgba, font_width, font_height) = {
@@ -391,18 +391,13 @@ fn main() {
                                 let marker_ui = imgui.frame();
                                 draw_markers(marker_ui, &frame);
                                 let marker_draw_data = imgui.render();
-                                // Deep-copy first (ends the render borrow),
-                                // then restore the main panel's display size.
-                                // Empty DrawData has a null CmdLists array and
-                                // crashes renderers; skip it.
-                                let owned_marker_draw_data = (marker_draw_data.draw_lists_count() > 0)
-                                    .then(|| {
-                                        SendOwnedDrawData(imgui::OwnedDrawData::from(
-                                            marker_draw_data,
-                                        ))
-                                    });
+                                // Flatten into owned buffers first (ends the
+                                // render borrow), then restore the main
+                                // panel's display size. Empty DrawData has a
+                                // null CmdLists array; flatten returns None.
+                                let flat_marker_frame = flatten_draw_data(marker_draw_data);
                                 imgui.io_mut().display_size = main_display_size;
-                                if let Some(owned_marker_draw_data) = owned_marker_draw_data {
+                                if let Some(flat_marker_frame) = flat_marker_frame {
                                     let (dest_x, dest_y) = marker_window
                                         .outer_position()
                                         .map(|position| (position.x, position.y))
@@ -414,7 +409,7 @@ fn main() {
                                         y: dest_y,
                                         width: marker_size.0,
                                         height: marker_size.1,
-                                        frame: owned_marker_draw_data,
+                                        frame: flat_marker_frame,
                                     };
                                     match marker_worker_tx.try_send(MarkerWorkerMsg::Draw(job)) {
                                         Ok(()) => {
@@ -610,14 +605,69 @@ fn logical_bounds(
     }
 }
 
-/// `OwnedDrawData` is a heap deep copy of one frame's draw data, exclusively
-/// owned once handed to the worker, which only reads it through the safe
-/// `DrawData` accessors and drops it (freeing the clones) on that thread.
-struct SendOwnedDrawData(imgui::OwnedDrawData);
-unsafe impl Send for SendOwnedDrawData {}
+/// One draw command flattened from ImGui: clip rect + index range into the
+/// owning list's idx buffer (vertex offset applies via base-vertex draws).
+#[derive(Clone, Copy, Debug)]
+struct FlatDrawCmd {
+    clip_rect: [f32; 4],
+    elem_count: u32,
+    idx_offset: u32,
+    vtx_offset: u32,
+}
 
-/// One marker draw job for the worker thread: a deep copy of the ImGui draw
-/// data (safe to render off-thread) plus where to present it.
+#[derive(Clone, Debug, Default)]
+struct FlatDrawList {
+    vtx: Vec<imgui::DrawVert>,
+    idx: Vec<imgui::DrawIdx>,
+    cmds: Vec<FlatDrawCmd>,
+}
+
+/// A marker frame flattened into owned buffers on the main thread, safe to
+/// render on the worker thread. (imgui::OwnedDrawData must NOT be used for
+/// this: ImDrawList_CloneOutput shallow-copies the vertex/index/command
+/// buffers, so the "owned" copy shares memory with the live frame —
+/// reading it from the worker while the next frame rewrites those buffers
+/// races, and dropping it frees buffers the live frame still uses.)
+#[derive(Clone, Debug, Default)]
+struct FlatDrawFrame {
+    lists: Vec<FlatDrawList>,
+    display_pos: [f32; 2],
+    display_size: [f32; 2],
+    framebuffer_scale: [f32; 2],
+}
+
+fn flatten_draw_data(draw_data: &imgui::DrawData) -> Option<FlatDrawFrame> {
+    if draw_data.draw_lists_count() == 0 {
+        return None;
+    }
+    Some(FlatDrawFrame {
+        display_pos: draw_data.display_pos,
+        display_size: draw_data.display_size,
+        framebuffer_scale: draw_data.framebuffer_scale,
+        lists: draw_data
+            .draw_lists()
+            .map(|list| FlatDrawList {
+                vtx: list.vtx_buffer().to_vec(),
+                idx: list.idx_buffer().to_vec(),
+                cmds: list
+                    .commands()
+                    .filter_map(|command| match command {
+                        imgui::DrawCmd::Elements { count, cmd_params } => Some(FlatDrawCmd {
+                            clip_rect: cmd_params.clip_rect,
+                            elem_count: count as u32,
+                            idx_offset: cmd_params.idx_offset as u32,
+                            vtx_offset: cmd_params.vtx_offset as u32,
+                        }),
+                        _ => None,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
+}
+
+/// One marker draw job for the worker thread: flattened draw data (owned
+/// copies, safe to render off-thread) plus where to present it.
 struct MarkerWorkerJob {
     hwnd: usize,
     overlay_hwnd: usize,
@@ -625,7 +675,7 @@ struct MarkerWorkerJob {
     y: i32,
     width: u32,
     height: u32,
-    frame: SendOwnedDrawData,
+    frame: FlatDrawFrame,
 }
 
 enum MarkerWorkerMsg {
@@ -688,8 +738,8 @@ fn bytes_of<T>(slice: &[T]) -> &[u8] {
 }
 
 /// Minimal ImGui draw-list renderer for the marker worker thread. The main
-/// thread owns the single ImGui context, so this renders deep-copied draw
-/// data (`OwnedDrawData`) with the same semantics as imgui-glow-renderer
+/// thread owns the single ImGui context, so this renders flattened draw
+/// data with the same semantics as imgui-glow-renderer
 /// (ortho projection, scissor clip rects, sRGB output) but only needs the
 /// font atlas texture — marker frames never use custom textures.
 struct MarkerGpuRenderer {
@@ -848,9 +898,7 @@ impl MarkerGpuRenderer {
     }
 
     fn render(&self, job: &MarkerWorkerJob) {
-        let Some(draw_data) = job.frame.0.draw_data() else {
-            return;
-        };
+        let draw_data = &job.frame;
         let fb_width = draw_data.display_size[0] * draw_data.framebuffer_scale[0];
         let fb_height = draw_data.display_size[1] * draw_data.framebuffer_scale[1];
         if !(fb_width > 0.0 && fb_height > 0.0) {
@@ -892,32 +940,30 @@ impl MarkerGpuRenderer {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_texture(glow::TEXTURE_2D, Some(self.font_texture));
 
-            for draw_list in draw_data.draw_lists() {
+            for draw_list in &draw_data.lists {
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
                 gl.buffer_data_u8_slice(
                     glow::ARRAY_BUFFER,
-                    bytes_of(draw_list.vtx_buffer()),
+                    bytes_of(&draw_list.vtx),
                     glow::STREAM_DRAW,
                 );
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
                 gl.buffer_data_u8_slice(
                     glow::ELEMENT_ARRAY_BUFFER,
-                    bytes_of(draw_list.idx_buffer()),
+                    bytes_of(&draw_list.idx),
                     glow::STREAM_DRAW,
                 );
-                for command in draw_list.commands() {
-                    let imgui::DrawCmd::Elements { count, cmd_params } = command else {
-                        continue;
-                    };
+                for command in &draw_list.cmds {
+                    let count = command.elem_count as usize;
                     if count == 0 {
                         continue;
                     }
                     let clip_off = draw_data.display_pos;
                     let scale = draw_data.framebuffer_scale;
-                    let clip_x1 = (cmd_params.clip_rect[0] - clip_off[0]) * scale[0];
-                    let clip_y1 = (cmd_params.clip_rect[1] - clip_off[1]) * scale[1];
-                    let clip_x2 = (cmd_params.clip_rect[2] - clip_off[0]) * scale[0];
-                    let clip_y2 = (cmd_params.clip_rect[3] - clip_off[1]) * scale[1];
+                    let clip_x1 = (command.clip_rect[0] - clip_off[0]) * scale[0];
+                    let clip_y1 = (command.clip_rect[1] - clip_off[1]) * scale[1];
+                    let clip_x2 = (command.clip_rect[2] - clip_off[0]) * scale[0];
+                    let clip_y2 = (command.clip_rect[3] - clip_off[1]) * scale[1];
                     if clip_x1 >= fb_width || clip_y1 >= fb_height || clip_x2 < 0.0 || clip_y2 < 0.0
                     {
                         continue;
@@ -933,18 +979,20 @@ impl MarkerGpuRenderer {
                             glow::TRIANGLES,
                             count as i32,
                             index_type,
-                            (cmd_params.idx_offset * std::mem::size_of::<imgui::DrawIdx>()) as i32,
-                            cmd_params.vtx_offset as i32,
+                            (command.idx_offset as usize * std::mem::size_of::<imgui::DrawIdx>())
+                                as i32,
+                            command.vtx_offset as i32,
                         );
                     } else {
                         // No glDrawElementsBaseVertex (<3.2): bake the vertex
                         // offset into a temporary index buffer for this command.
-                        let adjusted: Vec<imgui::DrawIdx> = draw_list.idx_buffer()
-                            [cmd_params.idx_offset..cmd_params.idx_offset + count]
+                        let start = command.idx_offset as usize;
+                        let Some(range) = draw_list.idx.get(start..start + count) else {
+                            continue;
+                        };
+                        let adjusted: Vec<imgui::DrawIdx> = range
                             .iter()
-                            .map(|index| {
-                                (*index as u32 + cmd_params.vtx_offset as u32) as imgui::DrawIdx
-                            })
+                            .map(|index| (*index as u32 + command.vtx_offset) as imgui::DrawIdx)
                             .collect();
                         gl.buffer_data_u8_slice(
                             glow::ELEMENT_ARRAY_BUFFER,
@@ -963,7 +1011,7 @@ impl MarkerGpuRenderer {
 /// — GL render, BGRA readback, DIB copy/`UpdateLayeredWindow` present, and
 /// the overlay z-order raise — on a dedicated thread, coalescing to the
 /// newest queued draw job. The event-loop thread only builds the marker
-/// ImGui frame and deep-copies its draw data, so overlay clicks stay
+/// ImGui frame and flattens its draw data, so overlay clicks stay
 /// responsive while markers are being drawn under software rendering.
 fn spawn_marker_worker(
     context: glutin::context::NotCurrentContext,
