@@ -209,7 +209,6 @@ pub struct App {
     update_state: Arc<Mutex<UpdateUiState>>,
     map_zoom: f32,
     map_pan: [f32; 2],
-    map_status: Option<String>,
     journal_status: Option<String>,
     hide_requested: bool,
     quit_requested: bool,
@@ -305,7 +304,6 @@ impl App {
             update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
             map_zoom: 1.0,
             map_pan: [0.0, 0.0],
-            map_status: None,
             journal_status: None,
             hide_requested: false,
             quit_requested: false,
@@ -914,6 +912,7 @@ impl App {
                         db,
                         gl,
                         images,
+                        "pinned",
                         &pinned,
                         &pinned_ids,
                         &mut selected,
@@ -930,6 +929,7 @@ impl App {
                     db,
                     gl,
                     images,
+                    "available",
                     &story_available,
                     &pinned_ids,
                     &mut selected,
@@ -946,6 +946,7 @@ impl App {
                         db,
                         gl,
                         images,
+                        "standalone",
                         &standalone_available,
                         &pinned_ids,
                         &mut selected,
@@ -1004,6 +1005,7 @@ impl App {
         db: &Database,
         gl: &glow::Context,
         images: &mut UiImages,
+        section: &str,
         rows: &[usize],
         pinned_ids: &[String],
         selected: &mut Option<usize>,
@@ -1014,6 +1016,11 @@ impl App {
             return;
         }
         for &idx in rows {
+            // The same quest can appear in several sections at once (e.g.
+            // pinned *and* available): scope every widget in the row to
+            // this section+record so their IDs can't collide (ImGui
+            // "2 visible items with conflicting ID!" warning).
+            let _row_id = ui.push_id(format!("{section}-{idx}"));
             let q = &db.records[idx];
             let meta = [
                 q.giver_name.as_deref().or(q.giver.as_deref()),
@@ -1346,32 +1353,6 @@ impl App {
         ui.text_disabled(summary);
     }
 
-    /// OCR the game window and return the slug of the map whose name was read
-    /// on screen (the in-game map shows its location name as text).
-    fn detect_current_map(&mut self) -> Result<String, String> {
-        self.ensure_map_markers();
-        if !crate::platform::find_window_title(&self.prefs.window_title) {
-            return Err(format!(
-                "Couldn't find the game window titled \"{}\".",
-                self.prefs.window_title
-            ));
-        }
-        let png = crate::capture::capture_window_to_png(&self.prefs.window_title)
-            .ok_or_else(|| "Couldn't capture the game window.".to_string())?;
-        let lines = crate::ocr::ocr_png(&png);
-        let _ = fs::remove_file(&png);
-        let lines = lines?;
-        let maps: &[crate::quest_markers::MapInfo] = self
-            .map_markers
-            .as_ref()
-            .map(|markers| markers.maps.as_slice())
-            .unwrap_or(&[]);
-        crate::quest_markers::match_map_name(&lines, maps).ok_or_else(|| {
-            "Couldn't read a known map name on screen. Open the in-game map and try again."
-                .to_string()
-        })
-    }
-
     fn map(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         self.ensure_map_markers();
         ui.text_colored([0.96, 0.79, 0.4, 1.0], "Map data and pins");
@@ -1382,26 +1363,6 @@ impl App {
             .join("raw")
             .join("expedition")
             .join("quests.en.json");
-        if ui.button("Detect current map (OCR)") {
-            match self.detect_current_map() {
-                Ok(slug) => {
-                    let name = self
-                        .map_markers
-                        .as_ref()
-                        .and_then(|markers| markers.maps.iter().find(|map| map.slug == slug))
-                        .map(|map| map.name.clone())
-                        .unwrap_or_else(|| slug.clone());
-                    self.map_selected = slug;
-                    self.map_zoom = 1.0;
-                    self.map_pan = [0.0, 0.0];
-                    self.map_status = Some(format!("Current map: {name}"));
-                }
-                Err(error) => self.map_status = Some(error),
-            }
-        }
-        if let Some(status) = &self.map_status {
-            ui.text_disabled(status.clone());
-        }
         let Some(markers) = &self.map_markers else {
             ui.text_disabled("No captured quest map data found yet.");
             ui.text_disabled(format!("Expected {}", quest_file.display()));
@@ -1813,6 +1774,12 @@ impl App {
 
     fn settings(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         ui.text_colored([0.96, 0.79, 0.4, 1.0], "Overlay controls");
+        if ui.button("Exit overlay") {
+            self.quit_requested = true;
+        }
+        ui.same_line();
+        ui.text_disabled("(Ctrl+Shift+H hides/shows the panel; closing the window also exits)");
+        ui.spacing();
         let mut opacity = self.prefs.opacity.clamp(0.3, 1.0);
         if ui.slider("Opacity", 0.3, 1.0, &mut opacity) {
             self.set_opacity_from_ui(opacity);

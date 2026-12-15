@@ -132,7 +132,10 @@ impl LiveCapture {
     }
 
     fn start_inner(window_title: String, data_dir: PathBuf, video_path: Option<PathBuf>) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<LiveMessage>(64);
+        // Shallow on purpose: frames are 8 MB at 1080p and 33 MB at 4K, and
+        // the supervisor always drains to the latest anyway — depth 64
+        // could queue gigabytes at 4K and add seconds of stale-frame lag.
+        let (tx, rx) = mpsc::sync_channel::<LiveMessage>(4);
         let (cmd_tx, cmd_rx) = mpsc::channel::<LiveCaptureCommand>();
         let status = Arc::new(Mutex::new(LiveCaptureStatus::default()));
         let controller = Arc::new(Mutex::new(MarkerController::default()));
@@ -1251,6 +1254,7 @@ impl Supervisor {
 #[cfg(windows)]
 struct LiveFrameHandler {
     sender: mpsc::SyncSender<LiveMessage>,
+    last_forward: Option<Instant>,
 }
 
 #[cfg(windows)]
@@ -1259,7 +1263,10 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: windows_capture::capture::Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { sender: ctx.flags })
+        Ok(Self {
+            sender: ctx.flags,
+            last_forward: None,
+        })
     }
 
     fn on_frame_arrived(
@@ -1269,26 +1276,38 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
     ) -> Result<(), Self::Error> {
         use windows_capture::settings::ColorFormat;
 
+        // Forward at most ~20 frames/s, dropping the rest before any
+        // copying: at 4K a frame is 33 MB, and the supervisor scans at
+        // most every 100 ms anyway (upstream caps its stream at 5 fps).
+        // 50 ms still bounds map-close detection latency well.
+        if let Some(last) = self.last_forward {
+            if last.elapsed() < Duration::from_millis(50) {
+                return Ok(());
+            }
+        }
+        self.last_forward = Some(Instant::now());
+
         let buffer = frame.buffer()?;
         let width = buffer.width() as usize;
         let height = buffer.height() as usize;
         let color_format = buffer.color_format();
+        // One copy out of the capture surface, channels swapped in place
+        // (previously: to_vec() copy + a second per-pixel extend rebuild).
         let mut raw = Vec::new();
-        let pixels = buffer.as_nopadding_buffer(&mut raw).to_vec();
-        let (chunks, _rest) = pixels.as_chunks::<4>();
-        let mut rgba = Vec::with_capacity(chunks.len() * 4);
-        for pixel in chunks {
-            match color_format {
-                ColorFormat::Bgra8 => {
-                    rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]])
-                }
-                _ => rgba.extend_from_slice(pixel),
+        let packed_len = {
+            let pixels = buffer.as_nopadding_buffer(&mut raw);
+            pixels.len()
+        };
+        raw.truncate(packed_len);
+        if color_format == ColorFormat::Bgra8 {
+            for chunk in raw.chunks_exact_mut(4) {
+                chunk.swap(0, 2);
             }
         }
         let _ = self.sender.try_send(LiveMessage::Frame(OwnedFrame {
             width,
             height,
-            data: rgba,
+            data: raw,
         }));
         Ok(())
     }
