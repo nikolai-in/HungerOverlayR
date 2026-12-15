@@ -740,7 +740,39 @@ pub fn pinned_for(
         let Some(info) = pin_info(data, pin) else {
             continue;
         };
-        let spots = pin_spots(data, map_slug, pin, min_chance);
+        let mut spots = pin_spots(data, map_slug, pin, min_chance);
+        if info.kind == "item" && spots.is_empty() {
+            // Drop-only item (no fixed gather/loose/key spots anywhere on
+            // this map, e.g. Arsenic): upstream shows nothing for such a
+            // pin, which reads as broken. Fall back to the best container
+            // drop sources on this map (top 3 by chance) so the pin still
+            // marks where the item can actually be found.
+            if let Some(slug) = pin.strip_prefix("item:") {
+                for drop in drop_sources(data, map_slug, slug, min_chance)
+                    .into_iter()
+                    .take(3)
+                {
+                    if drop.chance <= 0.0 {
+                        continue;
+                    }
+                    if let Some(container_spots) = data
+                        .containers
+                        .get(&drop.ns)
+                        .and_then(|c| c.spots.get(map_slug))
+                    {
+                        for s in container_spots {
+                            spots.push(ItemFixedSpot {
+                                x: s.x,
+                                y: s.y,
+                                how: "box".to_string(),
+                                chance: Some(drop.chance),
+                                source: Some(drop.label.clone()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         if info.kind == "box" {
             for s in spots {
                 out.push(PinnedGroup {
@@ -1327,5 +1359,73 @@ mod tests {
             ..group.clone()
         };
         assert_eq!(quest_group_image(&data, &stray, "Search the area"), None);
+    }
+
+    #[test]
+    fn pinned_for_falls_back_to_drop_containers_for_spotless_items() {
+        // Arsenic-like item: no fixed spots, only a container drop. The pin
+        // must still mark that container's spots on maps where it occurs.
+        let mut containers = BTreeMap::new();
+        containers.insert(
+            "physician-s-cabinet".to_string(),
+            ContainerEntry {
+                label: "Physician's Cabinet".to_string(),
+                spots: BTreeMap::from([(
+                    "sarlat-farm".to_string(),
+                    vec![PointXY { x: 10, y: 20 }, PointXY { x: 500, y: 500 }],
+                )]),
+                ..Default::default()
+            },
+        );
+        let mut items = BTreeMap::new();
+        items.insert(
+            "arsenic".to_string(),
+            ItemSpotEntry {
+                label: "Arsenic".to_string(),
+                img: Some("/media/items/arsenic.webp".to_string()),
+                drops: vec![ItemDrop {
+                    ns: "physician-s-cabinet".to_string(),
+                    chance: 0.1051,
+                }],
+                ..Default::default()
+            },
+        );
+        let data = QuestMarkersData {
+            containers,
+            items,
+            ..Default::default()
+        };
+        let groups = pinned_for(
+            &data,
+            "sarlat-farm",
+            &["item:arsenic".to_string()],
+            0.1,
+            60.0,
+        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label, "Arsenic");
+        assert_eq!(
+            groups[0].spots[0].source.as_deref(),
+            Some("Physician's Cabinet")
+        );
+        assert_eq!(pin_lines(&groups[0]), vec!["Physician's Cabinet (11 %)"]);
+        // No such containers on other maps: still nothing.
+        assert!(pinned_for(
+            &data,
+            "jacques-bridge",
+            &["item:arsenic".to_string()],
+            0.1,
+            60.0,
+        )
+        .is_empty());
+        // Below the chance filter the fallback does not apply either.
+        assert!(pinned_for(
+            &data,
+            "sarlat-farm",
+            &["item:arsenic".to_string()],
+            0.5,
+            60.0,
+        )
+        .is_empty());
     }
 }
