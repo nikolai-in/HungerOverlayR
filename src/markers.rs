@@ -126,7 +126,10 @@ impl MarkerController {
     }
 
     pub fn publish(&mut self, frame: MarkerFrame) {
-        if self.enabled && !self.suppressed {
+        // Skip republishing an identical frame (upstream's scanner dedupes
+        // its results the same way): the visible frame is unchanged, so
+        // downstream consumers would only rebuild the same markers.
+        if self.enabled && !self.suppressed && self.frame.as_ref() != Some(&frame) {
             self.frame = Some(frame);
         }
     }

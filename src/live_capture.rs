@@ -20,7 +20,8 @@ use crate::{
         image::Frame as VisionFrame,
         map_locate::{prepare_map, to_screen, PreparedMap},
         map_track::{MapTracker, TrackStep},
-        recognise::{CellStatus, Recogniser},
+        recognise::{CellStatus, PartialRegion, Recogniser},
+        screen::RegionRect,
     },
 };
 
@@ -164,6 +165,11 @@ impl LiveCapture {
                     front_candidate: None,
                     last_frame_at: None,
                     last_relayout: None,
+                    last_scan_at: None,
+                    inventory_open: false,
+                    luma_baseline: None,
+                    luma_previous: None,
+                    last_luma_check: None,
                     last_start_attempt: Instant::now() - Duration::from_secs(3),
                     video_path,
                     video_stop: None,
@@ -340,7 +346,20 @@ struct Supervisor {
     game_in_front: bool,
     front_candidate: Option<(bool, Instant)>,
     last_frame_at: Option<Instant>,
+    /// Last grid search (full relayout or region search); drives the
+    /// video-replay 1 s cadence and the live 10 s safety relayout.
     last_relayout: Option<Instant>,
+    /// Scan throttle state (upstream scanDue): focused scans run at most
+    /// every 100 ms while a menu is open, closed-world checks every
+    /// 200 ms, background scans ~1/s. `None` = scan immediately.
+    last_scan_at: Option<Instant>,
+    inventory_open: bool,
+    /// Change-detection state for region relayouts (upstream capture.js):
+    /// luma samples at the last grid search / last check, and when the
+    /// last check ran.
+    luma_baseline: Option<Vec<u8>>,
+    luma_previous: Option<Vec<u8>>,
+    last_luma_check: Option<Instant>,
     last_start_attempt: Instant,
     video_path: Option<PathBuf>,
     video_stop: Option<Arc<AtomicBool>>,
@@ -688,6 +707,20 @@ impl Supervisor {
         let marker_image_cache = Arc::clone(&self.marker_image_cache);
         let quest_image_cache = Arc::clone(&self.quest_image_cache);
         let (pinned, tracked, done, pins, min_chance, _show_legends, _show_images) = inputs;
+        // Cheap closed check first, at native resolution: the help-box
+        // correlation only samples that corner (upstream's boxOpen), so a
+        // closed map costs a few thousand samples instead of a full-frame
+        // 720p downscale on every idle frame.
+        {
+            let full = VisionFrame::new(&frame.data, frame.width, frame.height);
+            if !crate::vision::map_screen::map_screen_open(&full).open {
+                self.map_was_open = false;
+                if let Some(tracker) = self.map_tracker.as_mut() {
+                    tracker.reset();
+                }
+                return false;
+            }
+        }
         let (slug, transform, quests_out) = {
             let (tracker, prepared, data) = match (
                 self.map_tracker.as_mut(),
@@ -873,6 +906,11 @@ impl Supervisor {
                 if sustained {
                     self.game_in_front = raw;
                     self.front_candidate = None;
+                    if raw {
+                        // Back in front: scan immediately, don't let the
+                        // background throttle delay the first frame.
+                        self.last_scan_at = None;
+                    }
                 }
             }
         }
@@ -883,23 +921,31 @@ impl Supervisor {
             controller.suppress(!foreground);
         }
         if !foreground {
+            // Upstream scanDue: ~1 scan/s in the background, frames in
+            // between are skipped unread (here: after the cheap focus
+            // check above, before any scanning or status churn).
+            if self.video_path.is_none()
+                && self
+                    .last_scan_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(950))
+            {
+                return;
+            }
+            self.last_scan_at = Some(Instant::now());
             self.set_status(true, true, "Waiting for the game window to be in front...");
             return;
         }
 
         // Fast path while the in-game map is open: skip the (expensive)
-        // inventory recogniser entirely. A cheap help-box template check on
-        // a 720p downscale detects the map closing within one frame, so
+        // inventory recogniser entirely. A cheap native-res help-box
+        // template check detects the map closing within one frame, so
         // markers clear immediately instead of lingering through a full
         // recogniser+locate cycle.
         if self.map_was_open {
-            let (small_data, small_w, small_h) = if frame.height > 720 {
-                downscale_rgba(&frame.data, frame.width, frame.height, 720)
-            } else {
-                (frame.data.clone(), frame.width, frame.height)
-            };
-            let small = VisionFrame::new(&small_data, small_w, small_h);
-            if !crate::vision::map_screen::map_screen_open(&small).open {
+            // Native-res help-box check (samples only that corner);
+            // `process_map_frame` downscales only once the map is open.
+            let full = VisionFrame::new(&frame.data, frame.width, frame.height);
+            if !crate::vision::map_screen::map_screen_open(&full).open {
                 self.map_was_open = false;
                 if let Some(tracker) = self.map_tracker.as_mut() {
                     tracker.reset();
@@ -932,18 +978,128 @@ impl Supervisor {
             return;
         }
 
-        let vision_frame = VisionFrame::new(&frame.data, frame.width, frame.height);
-        // Re-search the grid about once a second, like the Electron scanner:
-        // a relayout scan matches changed cells eagerly, while cheap re-reads
-        // in between reuse the cache. Without it the layout (and pending
-        // two-scan debounce) never refreshes on live, animated frames.
-        let relayout = self
-            .last_relayout
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-        if relayout {
-            self.last_relayout = Some(Instant::now());
+        // Scan-rate cap (upstream runs its capture stream at a fixed 5 fps;
+        // we drain frames at capture rate, so throttle explicitly): while
+        // a menu is open, scan at most every 100 ms; closed-world checks
+        // every 200 ms. The map fast path above is exempt (close latency),
+        // and video replay keeps its frame-for-frame behaviour.
+        if self.video_path.is_none() {
+            let interval = if self.inventory_open {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(200)
+            };
+            if self.last_scan_at.is_some_and(|t| t.elapsed() < interval) {
+                return;
+            }
         }
-        let result = recogniser.recognise(&vision_frame, index, false, relayout, None);
+        self.last_scan_at = Some(Instant::now());
+
+        let vision_frame = VisionFrame::new(&frame.data, frame.width, frame.height);
+        // Grid-search strategy, ported from upstream capture.js: sparse
+        // luma samples (every 100 ms) are compared with the baseline taken
+        // at the last grid search; a search runs only once the screen has
+        // held still between two checks (settled — not while a container
+        // opens or a tooltip follows the mouse), and then only in a crop
+        // around the change (full relayout when most of the frame changed
+        // or nothing matches the baseline). Between searches the layout
+        // is reused and cells are re-read through the content cache.
+        // A 10 s safety relayout covers anything the samples missed.
+        let mut relayout = false;
+        let mut region: Option<PartialRegion> = None;
+        let mut fresh_samples: Option<Vec<u8>> = None;
+        if self.video_path.is_some() {
+            // Replay: keep the simple 1 s full-search cadence.
+            relayout = self
+                .last_relayout
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        } else if !self.inventory_open {
+            // First scan of a newly opened menu (the layout was cleared
+            // while closed): search the whole frame.
+            relayout = true;
+        } else {
+            let due_check = self
+                .last_luma_check
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
+            if due_check {
+                self.last_luma_check = Some(Instant::now());
+                let samples = luma_samples(&frame);
+                let (share, changed) = changed_area(
+                    &samples,
+                    self.luma_baseline.as_deref(),
+                    frame.width,
+                    frame.height,
+                );
+                let settled = self
+                    .luma_previous
+                    .as_ref()
+                    .is_some_and(|p| changed_share(&samples, p) < 0.002);
+                self.luma_previous = Some(samples.clone());
+                fresh_samples = Some(samples);
+                let whole = changed.is_some_and(|b| {
+                    (b.w * b.h) as f64 > (frame.width * frame.height) as f64 * 0.4
+                });
+                // Scrolling never "settles", so a sustained large change
+                // (a scroll/container opening in progress) forces a search
+                // at most every 500 ms instead of waiting for stillness:
+                // badges re-match mid-scroll rather than vanishing until
+                // the scroll ends. Small changes (tooltip following the
+                // mouse) still wait for settle.
+                let scrolling = share >= 0.01
+                    && self
+                        .last_relayout
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
+                let ready = settled || scrolling;
+                if share >= 1.0 || (ready && whole) {
+                    relayout = true;
+                } else if ready && share >= 0.002 {
+                    if let Some(b) = changed {
+                        // A cell and a bit of margin, so cells crossing the
+                        // edge of the changed box are searched whole.
+                        let m = ((frame.height as f64 / 1440.0) * 140.0).round() as usize;
+                        let x = b.x.saturating_sub(m);
+                        let y = b.y.saturating_sub(m);
+                        let x1 = (b.x + b.w + m).min(frame.width);
+                        let y1 = (b.y + b.h + m).min(frame.height);
+                        region = Some(PartialRegion {
+                            crop: RegionRect {
+                                x,
+                                y,
+                                w: x1 - x,
+                                h: y1 - y,
+                            },
+                            changed: b,
+                        });
+                    }
+                }
+            }
+            if region.is_none()
+                && !relayout
+                && self
+                    .last_relayout
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+            {
+                relayout = true;
+            }
+        }
+        let searched = relayout || region.is_some();
+        let result = recogniser.recognise(&vision_frame, index, false, relayout, region);
+        if searched {
+            self.last_relayout = Some(Instant::now());
+            if self.video_path.is_none() {
+                self.luma_baseline =
+                    Some(fresh_samples.take().unwrap_or_else(|| luma_samples(&frame)));
+                self.last_luma_check = Some(Instant::now());
+            }
+        }
+        if result.open {
+            self.inventory_open = true;
+        } else {
+            self.inventory_open = false;
+            self.luma_baseline = None;
+            self.luma_previous = None;
+            self.last_luma_check = None;
+        }
         if self.video_path.is_some() {
             // Build the preview snapshot from disjoint field accesses so it
             // can happen while `index`/`recogniser`/`config` borrows are live.
@@ -988,8 +1144,37 @@ impl Supervisor {
             return;
         }
 
+        // Badges from the currently published frame, by cell geometry: a
+        // Pending cell (content changed, awaiting the two-scan debounce —
+        // e.g. mid-scroll) keeps its previous badge instead of blinking
+        // out until the new content settles and matches.
+        let previous_badges: std::collections::HashMap<(i32, i32, i32, i32), ItemBadge> = self
+            .controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frame()
+            .map(|f| {
+                f.badges
+                    .iter()
+                    .map(|b| ((b.frame_x, b.frame_y, b.frame_w, b.frame_h), b.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut badges = Vec::new();
         for cell in &result.cells {
+            if cell.status == CellStatus::Pending {
+                let key = (
+                    cell.cell.x as i32,
+                    cell.cell.y as i32,
+                    cell.cell.w as i32,
+                    cell.cell.h as i32,
+                );
+                if let Some(previous) = previous_badges.get(&key) {
+                    badges.push(previous.clone());
+                }
+                continue;
+            }
             if !matches!(cell.status, CellStatus::Item | CellStatus::Shared) {
                 continue;
             }
@@ -1196,6 +1381,127 @@ fn probe_info(ffmpeg: &PathBuf, video_path: &PathBuf) -> Option<(u32, u32, Optio
 /// `ffmpeg` on PATH), `HUNGER_VIDEO_FPS` (decoded frames per second,
 /// default 10), `HUNGER_VIDEO_WIDTH` (downscale width, default native).
 /// Sends `LiveMessage::Closed` when the replay ends or ffmpeg fails.
+/// Sparse brightness samples of a frame (every 24 px), to tell cheaply
+/// whether — and where — the screen changed. Port of upstream
+/// scan.js `lumaSamples`.
+fn luma_samples(frame: &OwnedFrame) -> Vec<u8> {
+    const STEP: usize = 24;
+    let (width, height) = (frame.width, frame.height);
+    let mut out = Vec::with_capacity((width / STEP + 1) * (height / STEP + 1));
+    let mut y = STEP / 2;
+    while y < height {
+        let mut x = STEP / 2;
+        while x < width {
+            let p = (y * width + x) * 4;
+            let grey = if p + 2 < frame.data.len() {
+                let r = frame.data[p] as u32;
+                let g = frame.data[p + 1] as u32;
+                let b = frame.data[p + 2] as u32;
+                ((r * 77 + g * 150 + b * 29) >> 8) as u8
+            } else {
+                0
+            };
+            out.push(grey);
+            x += STEP;
+        }
+        y += STEP;
+    }
+    out
+}
+
+/// Share of samples differing by more than `by` levels, and the rectangle
+/// (frame pixels) around them. Port of upstream scan.js `changedArea` /
+/// `changedShare`: sizes differing (or no baseline) reports share 1.
+fn changed_area(
+    a: &[u8],
+    b: Option<&[u8]>,
+    width: usize,
+    height: usize,
+) -> (f64, Option<RegionRect>) {
+    const STEP: usize = 24;
+    const BY: i32 = 20;
+    let Some(b) = b else {
+        return (
+            1.0,
+            Some(RegionRect {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            }),
+        );
+    };
+    if a.len() != b.len() || a.is_empty() {
+        return (
+            1.0,
+            Some(RegionRect {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            }),
+        );
+    }
+    let cols = if width > STEP / 2 {
+        (width - 1 - STEP / 2) / STEP + 1
+    } else {
+        0
+    };
+    if cols == 0 {
+        return (
+            1.0,
+            Some(RegionRect {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            }),
+        );
+    }
+    let (mut n, mut x0, mut y0, mut x1, mut y1) = (0usize, usize::MAX, usize::MAX, 0usize, 0usize);
+    for (i, (&va, &vb)) in a.iter().zip(b).enumerate() {
+        if (va as i32 - vb as i32).abs() <= BY {
+            continue;
+        }
+        n += 1;
+        let (c, r) = (i % cols, i / cols);
+        x0 = x0.min(c);
+        y0 = y0.min(r);
+        x1 = x1.max(c);
+        y1 = y1.max(r);
+    }
+    if n == 0 {
+        return (0.0, None);
+    }
+    // A change can reach up to a sample spacing past the outermost
+    // changed samples.
+    let x = x0.saturating_sub(1) * STEP;
+    let y = y0.saturating_sub(1) * STEP;
+    let xe = ((x1 + 2) * STEP).min(width);
+    let ye = ((y1 + 2) * STEP).min(height);
+    (
+        n as f64 / a.len() as f64,
+        Some(RegionRect {
+            x,
+            y,
+            w: xe.saturating_sub(x),
+            h: ye.saturating_sub(y),
+        }),
+    )
+}
+
+fn changed_share(a: &[u8], b: &[u8]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 1.0;
+    }
+    let n = a
+        .iter()
+        .zip(b)
+        .filter(|(&va, &vb)| (va as i32 - vb as i32).abs() > 20)
+        .count();
+    n as f64 / a.len() as f64
+}
+
 /// Nearest-neighbour downscale of an RGBA frame to `target_h` rows (for
 /// 720p map tracking; the transform is scaled back by the caller).
 fn downscale_rgba(
@@ -1550,6 +1856,50 @@ mod tests {
         let parsed = parse_duration(with_duration).expect("duration should parse");
         assert!((parsed - 22.87).abs() < 0.01, "got {parsed}");
         assert_eq!(parse_duration("no duration here"), None);
+    }
+
+    #[test]
+    fn luma_samples_and_changed_area_find_the_changed_corner() {
+        let (w, h) = (48usize, 48usize);
+        let mut data = vec![0u8; w * h * 4];
+        let frame = OwnedFrame {
+            width: w,
+            height: h,
+            data: data.clone(),
+        };
+        let baseline = luma_samples(&frame);
+        // 24px step starting at 12: samples at (12,12), (36,12), (12,36), (36,36).
+        assert_eq!(baseline.len(), 4);
+        assert_eq!(changed_area(&baseline, Some(&baseline), w, h), (0.0, None));
+        // No baseline always reports a whole-frame change.
+        assert_eq!(changed_area(&baseline, None, w, h).0, 1.0);
+
+        let p = (12 * w + 12) * 4;
+        data[p] = 255;
+        data[p + 1] = 255;
+        data[p + 2] = 255;
+        data[p + 3] = 255;
+        let changed = OwnedFrame {
+            width: w,
+            height: h,
+            data,
+        };
+        let samples = luma_samples(&changed);
+        assert_eq!(samples[0], 255);
+        let (share, bx) = changed_area(&samples, Some(&baseline), w, h);
+        assert_eq!(share, 0.25);
+        // The changed sample's box extends one step past it, clamped to the frame.
+        assert_eq!(
+            bx,
+            Some(RegionRect {
+                x: 0,
+                y: 0,
+                w: 48,
+                h: 48
+            })
+        );
+        assert_eq!(changed_share(&samples, &baseline), 0.25);
+        assert_eq!(changed_share(&samples, &samples), 0.0);
     }
 
     #[test]
