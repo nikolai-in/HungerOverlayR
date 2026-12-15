@@ -55,6 +55,9 @@ pub struct QuestMarker {
     pub frame_y: i32,
     pub label: String,
     pub count: i32,
+    /// RGBA thumbnail of the pin's item/container, drawn next to the marker
+    /// when the show-marker-images toggle is on.
+    pub image_rgba: Option<(Vec<u8>, u32, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,6 +68,8 @@ pub struct MarkerFrame {
     pub quests: Vec<QuestMarker>,
     #[serde(default = "default_true")]
     pub show_legends: bool,
+    #[serde(default)]
+    pub show_marker_images: bool,
 }
 
 fn default_true() -> bool {
@@ -79,6 +84,7 @@ impl Default for MarkerFrame {
             badges: Vec::new(),
             quests: Vec::new(),
             show_legends: true,
+            show_marker_images: false,
         }
     }
 }
@@ -196,6 +202,7 @@ mod tests {
             badges: vec![ItemBadge::default()],
             quests: vec![QuestMarker::default()],
             show_legends: true,
+            show_marker_images: false,
         });
         assert_eq!(controller.kind(), MarkerLayerKind::BadgesAndQuests);
         controller.suppress(true);

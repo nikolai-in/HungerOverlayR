@@ -346,7 +346,10 @@ fn main() {
                                 let marker_ui = imgui.frame();
                                 draw_markers(marker_ui, &frame);
                                 let marker_draw_data = imgui.render();
-                                let flat_marker_frame = flatten_draw_data(marker_draw_data);
+                                let flat_marker_frame = flatten_draw_data(
+                                    marker_draw_data,
+                                    take_marker_images(),
+                                );
                                 imgui.io_mut().display_size = main_display_size;
                                 if let Some(flat_marker_frame) = flat_marker_frame {
                                     let (dest_x, dest_y) = marker_window
@@ -443,7 +446,10 @@ fn main() {
                                 // render borrow), then restore the main
                                 // panel's display size. Empty DrawData has a
                                 // null CmdLists array; flatten returns None.
-                                let flat_marker_frame = flatten_draw_data(marker_draw_data);
+                                let flat_marker_frame = flatten_draw_data(
+                                    marker_draw_data,
+                                    take_marker_images(),
+                                );
                                 imgui.io_mut().display_size = main_display_size;
                                 if let Some(flat_marker_frame) = flat_marker_frame {
                                     let (dest_x, dest_y) = marker_window
@@ -661,6 +667,63 @@ struct FlatDrawCmd {
     elem_count: u32,
     idx_offset: u32,
     vtx_offset: u32,
+    texture_id: usize,
+}
+
+/// TextureId base for marker item images: BASE + slot indexes into
+/// `FlatDrawFrame::images`; any other id renders with the font texture.
+const MARKER_IMAGE_TEXTURE_BASE: usize = 0x4000_0000;
+
+#[derive(Clone, Debug)]
+struct FlatImage {
+    hash: u64,
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+thread_local! {
+    /// Images collected while building the marker ImGui frame on the UI
+    /// thread, taken by `flatten_draw_data` right after `imgui.render()`.
+    static MARKER_FRAME_IMAGES: std::cell::RefCell<Vec<FlatImage>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn marker_image_slot(rgba: &[u8], width: u32, height: u32) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |b: u8| {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for b in width.to_le_bytes() {
+        mix(b);
+    }
+    for b in height.to_le_bytes() {
+        mix(b);
+    }
+    for chunk in rgba.chunks(8) {
+        for &b in chunk {
+            mix(b);
+        }
+    }
+    MARKER_FRAME_IMAGES.with(|images| {
+        let mut images = images.borrow_mut();
+        if let Some(slot) = images.iter().position(|img| img.hash == hash) {
+            slot
+        } else {
+            images.push(FlatImage {
+                hash,
+                rgba: rgba.to_vec(),
+                width,
+                height,
+            });
+            images.len() - 1
+        }
+    })
+}
+
+fn take_marker_images() -> Vec<FlatImage> {
+    MARKER_FRAME_IMAGES.with(|images| std::mem::take(&mut *images.borrow_mut()))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -679,16 +742,18 @@ struct FlatDrawList {
 #[derive(Clone, Debug, Default)]
 struct FlatDrawFrame {
     lists: Vec<FlatDrawList>,
+    images: Vec<FlatImage>,
     display_pos: [f32; 2],
     display_size: [f32; 2],
     framebuffer_scale: [f32; 2],
 }
 
-fn flatten_draw_data(draw_data: &imgui::DrawData) -> Option<FlatDrawFrame> {
+fn flatten_draw_data(draw_data: &imgui::DrawData, images: Vec<FlatImage>) -> Option<FlatDrawFrame> {
     if draw_data.draw_lists_count() == 0 {
         return None;
     }
     Some(FlatDrawFrame {
+        images,
         display_pos: draw_data.display_pos,
         display_size: draw_data.display_size,
         framebuffer_scale: draw_data.framebuffer_scale,
@@ -705,6 +770,7 @@ fn flatten_draw_data(draw_data: &imgui::DrawData) -> Option<FlatDrawFrame> {
                             elem_count: count as u32,
                             idx_offset: cmd_params.idx_offset as u32,
                             vtx_offset: cmd_params.vtx_offset as u32,
+                            texture_id: cmd_params.texture_id.id(),
                         }),
                         _ => None,
                     })
@@ -799,6 +865,7 @@ struct MarkerGpuRenderer {
     font_texture: GlTexture,
     matrix_location: GlUniformLocation,
     base_vertex: bool,
+    image_textures: std::cell::RefCell<std::collections::HashMap<u64, GlTexture>>,
 }
 
 impl MarkerGpuRenderer {
@@ -941,8 +1008,70 @@ impl MarkerGpuRenderer {
                 font_texture,
                 matrix_location,
                 base_vertex,
+                image_textures: std::cell::RefCell::new(std::collections::HashMap::new()),
             })
         }
+    }
+
+    /// Texture for a draw command: the font atlas for normal ids, or a
+    /// worker-owned upload of the corresponding marker image (cached by
+    /// content hash; marker item images are created on this context because
+    /// main-context textures cannot be sampled across contexts).
+    fn texture_for(&self, frame: &FlatDrawFrame, texture_id: usize) -> Option<GlTexture> {
+        if texture_id < MARKER_IMAGE_TEXTURE_BASE {
+            return Some(self.font_texture);
+        }
+        let image = frame.images.get(texture_id - MARKER_IMAGE_TEXTURE_BASE)?;
+        {
+            let cache = self.image_textures.borrow();
+            if let Some(texture) = cache.get(&image.hash) {
+                return Some(*texture);
+            }
+        }
+        let gl = &self.gl;
+        let texture = unsafe { gl.create_texture().ok()? };
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                image.width as i32,
+                image.height as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&image.rgba)),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        let mut cache = self.image_textures.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(image.hash, texture);
+        Some(texture)
     }
 
     fn render(&self, job: &MarkerWorkerJob) {
@@ -1016,6 +1145,10 @@ impl MarkerGpuRenderer {
                     {
                         continue;
                     }
+                    let Some(texture) = self.texture_for(draw_data, command.texture_id) else {
+                        continue;
+                    };
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     gl.scissor(
                         clip_x1 as i32,
                         (fb_height - clip_y2) as i32,
@@ -1184,6 +1317,7 @@ fn draw_markers_inner(
 ) {
     let sx = display_size[0] / frame.width as f32;
     let sy = display_size[1] / frame.height as f32;
+    MARKER_FRAME_IMAGES.with(|images| images.borrow_mut().clear());
 
     for badge in &frame.badges {
         let x = badge.frame_x as f32 * sx;
@@ -1215,18 +1349,51 @@ fn draw_markers_inner(
 
     for quest in &frame.quests {
         let center = [quest.frame_x as f32 * sx, quest.frame_y as f32 * sy];
-        let radius = (display_size[1] * 0.016).max(11.0);
-        let label = if quest.label.is_empty() {
-            None
-        } else if quest.count > 1 {
-            Some(format!("{} · {}", quest.label, quest.count))
-        } else {
-            Some(quest.label.clone())
+        // Compact markers with no text labels; the legend maps numbers to
+        // quests, and the optional item image sits beside the marker.
+        let radius = (display_size[1] * 0.009).max(7.0);
+        let draw_image = |draw_list: &imgui::DrawListMut<'_>| {
+            if !frame.show_marker_images {
+                return;
+            }
+            let Some((rgba, iw, ih)) = &quest.image_rgba else {
+                return;
+            };
+            if *iw == 0 || *ih == 0 {
+                return;
+            }
+            let side = (radius * 3.0).clamp(20.0, 36.0);
+            let scale = side / (*iw).max(*ih) as f32;
+            let (w, h) = (*iw as f32 * scale, *ih as f32 * scale);
+            let flip = center[0] > display_size[0] * 0.62;
+            let min = if flip {
+                [center[0] - radius - 6.0 - w, center[1] - h / 2.0]
+            } else {
+                [center[0] + radius + 6.0, center[1] - h / 2.0]
+            };
+            let max = [min[0] + w, min[1] + h];
+            draw_list
+                .add_rect(
+                    [min[0] - 2.0, min[1] - 2.0],
+                    [max[0] + 2.0, max[1] + 2.0],
+                    [0.08, 0.08, 0.08, 0.85],
+                )
+                .rounding(4.0)
+                .filled(true)
+                .build();
+            let slot = marker_image_slot(rgba, *iw, *ih);
+            draw_list
+                .add_image(
+                    imgui::TextureId::new(MARKER_IMAGE_TEXTURE_BASE + slot),
+                    min,
+                    max,
+                )
+                .build();
         };
         if quest.number == 0 {
-            // Map Pin spot (item/container): outlined gold dot + label pill.
+            // Map Pin spot (item/container): small outlined gold dot.
             draw_list
-                .add_circle(center, radius * 0.7 + 2.0, [0.08, 0.08, 0.08, 0.9])
+                .add_circle(center, radius * 0.7 + 1.5, [0.08, 0.08, 0.08, 0.9])
                 .filled(true)
                 .build();
             draw_list
@@ -1237,15 +1404,7 @@ fn draw_markers_inner(
                 .add_circle(center, radius * 0.28, [0.12, 0.09, 0.02, 1.0])
                 .filled(true)
                 .build();
-            if let Some(label) = &label {
-                let flip = center[0] > display_size[0] * 0.62;
-                let anchor = if flip {
-                    [center[0] - radius * 0.7 - 5.0, center[1]]
-                } else {
-                    [center[0] + radius * 0.7 + 5.0, center[1]]
-                };
-                draw_label_pill(ui, draw_list, anchor, label, flip);
-            }
+            draw_image(draw_list);
             continue;
         }
         let palette = hunger_overlay_native::quest_markers::PALETTE;
@@ -1253,7 +1412,7 @@ fn draw_markers_inner(
         // Dark outline + shadowed white number so markers stay readable on
         // the pale parchment map at any palette colour.
         draw_list
-            .add_circle(center, radius + 2.5, [0.08, 0.08, 0.08, 0.92])
+            .add_circle(center, radius + 2.0, [0.08, 0.08, 0.08, 0.92])
             .filled(true)
             .build();
         draw_list
@@ -1272,61 +1431,12 @@ fn draw_markers_inner(
             &number,
         );
         draw_list.add_text(text_pos, [1.0, 1.0, 1.0, 1.0], &number);
-        if let Some(label) = &label {
-            let flip = center[0] > display_size[0] * 0.62;
-            let anchor = if flip {
-                [center[0] - radius - 5.0, center[1]]
-            } else {
-                [center[0] + radius + 5.0, center[1]]
-            };
-            draw_label_pill(ui, draw_list, anchor, label, flip);
-        }
+        draw_image(draw_list);
     }
 
     if frame.show_legends && !frame.quests.is_empty() {
         draw_quest_legend(ui, frame, display_size, draw_list);
     }
-}
-
-/// White text on a translucent dark pill. Anchored at its left-middle, or
-/// at its right-middle when `flip` (label sits left of the marker).
-fn draw_label_pill(
-    ui: &imgui::Ui,
-    draw_list: &imgui::DrawListMut<'_>,
-    anchor: [f32; 2],
-    text: &str,
-    flip: bool,
-) {
-    let size = ui.calc_text_size(text);
-    let (pad_x, pad_y) = (6.0, 3.0);
-    let (min, text_x) = if flip {
-        (
-            [
-                anchor[0] - size[0] - pad_x * 2.0,
-                anchor[1] - size[1] / 2.0 - pad_y,
-            ],
-            anchor[0] - size[0] - pad_x,
-        )
-    } else {
-        (
-            [anchor[0], anchor[1] - size[1] / 2.0 - pad_y],
-            anchor[0] + pad_x,
-        )
-    };
-    let max = [
-        min[0] + size[0] + pad_x * 2.0,
-        anchor[1] + size[1] / 2.0 + pad_y,
-    ];
-    draw_list
-        .add_rect(min, max, [0.05, 0.05, 0.06, 0.72])
-        .rounding(4.0)
-        .filled(true)
-        .build();
-    draw_list.add_text(
-        [text_x, anchor[1] - size[1] / 2.0],
-        [1.0, 1.0, 1.0, 1.0],
-        text,
-    );
 }
 
 /// Top-right legend explaining the item badge colours/text.

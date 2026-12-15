@@ -34,6 +34,7 @@ pub struct LiveBadgeConfig {
     pub map_pins: Vec<String>,
     pub min_chance: f64,
     pub show_legends: bool,
+    pub show_marker_images: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -653,11 +654,19 @@ impl Supervisor {
     fn process_map_frame(
         &mut self,
         frame: &Arc<OwnedFrame>,
-        inputs: &(Vec<String>, Vec<String>, Vec<String>, Vec<String>, f64, bool),
+        inputs: &(
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            f64,
+            bool,
+            bool,
+        ),
     ) -> bool {
         self.ensure_maps();
         self.poll_map_load();
-        let (pinned, tracked, done, pins, min_chance, _show_legends) = inputs;
+        let (pinned, tracked, done, pins, min_chance, _show_legends, _show_images) = inputs;
         let (slug, transform, quests_out) = {
             let (tracker, prepared, data) = match (
                 self.map_tracker.as_mut(),
@@ -686,12 +695,17 @@ impl Supervisor {
             let mut out: Vec<QuestMarker> = Vec::new();
             for g in crate::quest_markers::pinned_for(data, &slug, pins, *min_chance, 60.0) {
                 let (x, y) = to_screen(&transform, g.x, g.y);
+                let image_rgba = g
+                    .img
+                    .as_deref()
+                    .and_then(|p| decode_marker_image(&self.data_dir, p));
                 out.push(QuestMarker {
                     number: 0,
                     frame_x: x.round() as i32,
                     frame_y: y.round() as i32,
                     label: g.label.clone(),
                     count: g.spots.len() as i32,
+                    image_rgba,
                 });
             }
             let numbered = crate::quest_markers::active_quests(Some(data), pinned, tracked, done);
@@ -709,12 +723,32 @@ impl Supervisor {
                     })
                     .or_else(|| quest.map(|q| q.title.clone()))
                     .unwrap_or_default();
+                // Image for the toggle: the spot's source item/container if
+                // known, else the objective's linked item, else none.
+                let image_rgba = g
+                    .spots
+                    .iter()
+                    .filter_map(|s| s.source.as_deref())
+                    .find_map(|source| {
+                        data.items
+                            .values()
+                            .find(|e| e.label == source)
+                            .and_then(|e| e.img.as_deref())
+                            .or_else(|| {
+                                data.containers
+                                    .values()
+                                    .find(|c| c.label == source)
+                                    .and_then(|c| c.img.as_deref())
+                            })
+                    })
+                    .and_then(|p| decode_marker_image(&self.data_dir, p));
                 out.push(QuestMarker {
                     number: g.n as i32,
                     frame_x: x.round() as i32,
                     frame_y: y.round() as i32,
                     label,
                     count: g.spots.len() as i32,
+                    image_rgba,
                 });
             }
             (slug, transform, out)
@@ -730,6 +764,7 @@ impl Supervisor {
                 badges: Vec::new(),
                 quests: quests_out,
                 show_legends: inputs.5,
+                show_marker_images: inputs.6,
             });
         let message = if self.video_path.is_some() {
             format!("Video replay · map open · {count} quest markers")
@@ -857,6 +892,7 @@ impl Supervisor {
                 config.map_pins.clone(),
                 config.min_chance,
                 config.show_legends,
+                config.show_marker_images,
             );
             if self.process_map_frame(&frame, &map_inputs) {
                 return;
@@ -913,6 +949,7 @@ impl Supervisor {
             badges: badges.clone(),
             quests: Vec::new(),
             show_legends: config.show_legends,
+            show_marker_images: config.show_marker_images,
         };
         self.controller
             .lock()
@@ -1078,6 +1115,15 @@ fn probe_info(ffmpeg: &PathBuf, video_path: &PathBuf) -> Option<(u32, u32, Optio
 /// Sends `LiveMessage::Closed` when the replay ends or ffmpeg fails.
 /// Load quest-marker data and prepare grey map pictures (2048px) for the
 /// tracker, decoding the map WebPs in parallel. Runs on the loader thread.
+/// Decode a marker thumbnail from data/images (hashed file name), resized
+/// to at most 96px. `None` on any failure (wrong path, decode error).
+fn decode_marker_image(data_dir: &Path, site_path: &str) -> Option<(Vec<u8>, u32, u32)> {
+    let file = crate::image_path::image_file(&data_dir.join("images"), site_path);
+    let img = image::open(&file).ok()?.thumbnail(96, 96).to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
 fn load_maps(
     data_dir: &Path,
 ) -> (
@@ -1367,6 +1413,7 @@ mod tests {
             badges: vec![ItemBadge::default()],
             quests: Vec::new(),
             show_legends: true,
+            show_marker_images: false,
         });
         drop(controller);
         assert!(live.visible_frame().is_some());

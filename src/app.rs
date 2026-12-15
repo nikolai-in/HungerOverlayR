@@ -97,6 +97,8 @@ struct NativePrefs {
     video_preview: bool,
     #[serde(default = "default_true")]
     show_legends: bool,
+    #[serde(default)]
+    show_marker_images: bool,
 }
 
 impl Default for NativePrefs {
@@ -122,6 +124,7 @@ impl Default for NativePrefs {
             marker_done: false,
             video_preview: false,
             show_legends: true,
+            show_marker_images: false,
         }
     }
 }
@@ -438,6 +441,7 @@ impl App {
             map_pins: self.prefs.map_pins.clone(),
             min_chance: self.prefs.min_chance,
             show_legends: self.prefs.show_legends,
+            show_marker_images: self.prefs.show_marker_images,
         });
         self.live_badges_dirty = false;
     }
@@ -1856,6 +1860,12 @@ impl App {
             let mut show_legends = self.prefs.show_legends;
             if ui.checkbox("Show marker legends", &mut show_legends) {
                 self.prefs.show_legends = show_legends;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            let mut show_marker_images = self.prefs.show_marker_images;
+            if ui.checkbox("Show item image on map markers", &mut show_marker_images) {
+                self.prefs.show_marker_images = show_marker_images;
                 self.live_badges_dirty = true;
                 self.save_prefs();
             }
