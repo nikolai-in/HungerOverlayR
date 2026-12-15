@@ -3,7 +3,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -90,9 +90,10 @@ pub enum LiveCaptureCommand {
     SetConfig(Box<LiveBadgeConfig>),
 }
 
+/// Frame-channel messages (commands travel on their own unbounded channel
+/// so UI sends never block behind a busy supervisor).
 #[derive(Clone, Debug)]
 enum LiveMessage {
-    Command(LiveCaptureCommand),
     Frame(OwnedFrame),
     Closed,
 }
@@ -105,7 +106,10 @@ pub struct LiveCaptureStatus {
 }
 
 pub struct LiveCapture {
-    tx: mpsc::SyncSender<LiveMessage>,
+    // Commands travel on their own unbounded channel: sending one must
+    // never block the UI thread while the supervisor is busy processing a
+    // frame (map locate/decode can take seconds in debug builds).
+    cmd_tx: mpsc::Sender<LiveCaptureCommand>,
     status: Arc<Mutex<LiveCaptureStatus>>,
     controller: Arc<Mutex<MarkerController>>,
     preview: Arc<Mutex<Option<PreviewSnapshot>>>,
@@ -126,6 +130,7 @@ impl LiveCapture {
 
     fn start_inner(window_title: String, data_dir: PathBuf, video_path: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<LiveMessage>(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<LiveCaptureCommand>();
         let status = Arc::new(Mutex::new(LiveCaptureStatus::default()));
         let controller = Arc::new(Mutex::new(MarkerController::default()));
         let thread_status = Arc::clone(&status);
@@ -168,16 +173,17 @@ impl LiveCapture {
                     map_tracker: None,
                     map_prepared: None,
                     map_data: None,
-                    map_load_attempted: false,
+                    map_load_rx: None,
+                    map_load_done: false,
                     tx: handler_tx,
                     status: thread_status,
                     controller: thread_controller,
                 };
-                supervisor.run(rx);
+                supervisor.run(rx, cmd_rx);
             })
             .ok();
         Self {
-            tx,
+            cmd_tx,
             status,
             controller,
             preview,
@@ -191,9 +197,7 @@ impl LiveCapture {
             .unwrap_or_else(|e| e.into_inner())
             .set_enabled(true);
         self.set_status(true, false, "In-game markers starting...");
-        let _ = self
-            .tx
-            .send(LiveMessage::Command(LiveCaptureCommand::Enable));
+        let _ = self.cmd_tx.send(LiveCaptureCommand::Enable);
     }
 
     pub fn disable(&mut self) {
@@ -207,25 +211,19 @@ impl LiveCapture {
             .clear();
         *self.preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.set_status(false, false, "In-game markers off");
-        let _ = self
-            .tx
-            .send(LiveMessage::Command(LiveCaptureCommand::Disable));
+        let _ = self.cmd_tx.send(LiveCaptureCommand::Disable);
     }
 
     pub fn set_window_title(&mut self, title: &str) {
         let _ = self
-            .tx
-            .send(LiveMessage::Command(LiveCaptureCommand::SetWindowTitle(
-                title.to_string(),
-            )));
+            .cmd_tx
+            .send(LiveCaptureCommand::SetWindowTitle(title.to_string()));
     }
 
     pub fn set_config(&mut self, config: LiveBadgeConfig) {
         let _ = self
-            .tx
-            .send(LiveMessage::Command(LiveCaptureCommand::SetConfig(
-                Box::new(config),
-            )));
+            .cmd_tx
+            .send(LiveCaptureCommand::SetConfig(Box::new(config)));
     }
 
     pub fn suppress(&mut self, suppressed: bool) {
@@ -344,15 +342,25 @@ struct Supervisor {
     map_tracker: Option<MapTracker>,
     map_prepared: Option<BTreeMap<String, PreparedMap>>,
     map_data: Option<crate::quest_markers::QuestMarkersData>,
-    map_load_attempted: bool,
+    map_load_rx: Option<
+        mpsc::Receiver<(
+            crate::quest_markers::QuestMarkersData,
+            BTreeMap<String, PreparedMap>,
+        )>,
+    >,
+    map_load_done: bool,
     tx: mpsc::SyncSender<LiveMessage>,
     status: Arc<Mutex<LiveCaptureStatus>>,
     controller: Arc<Mutex<MarkerController>>,
 }
 
 impl Supervisor {
-    fn run(&mut self, rx: mpsc::Receiver<LiveMessage>) {
+    fn run(&mut self, rx: mpsc::Receiver<LiveMessage>, cmd_rx: mpsc::Receiver<LiveCaptureCommand>) {
         loop {
+            while let Ok(command) = cmd_rx.try_recv() {
+                self.handle_command(command);
+            }
+            self.poll_map_load();
             let message = match rx.recv_timeout(Duration::from_millis(16)) {
                 Ok(message) => message,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -371,14 +379,12 @@ impl Supervisor {
             };
 
             match message {
-                LiveMessage::Command(command) => self.handle_command(command),
                 LiveMessage::Closed => self.handle_closed(),
                 LiveMessage::Frame(frame) => {
                     let mut latest = frame;
                     while let Ok(next) = rx.try_recv() {
                         match next {
                             LiveMessage::Frame(frame) => latest = frame,
-                            LiveMessage::Command(command) => self.handle_command(command),
                             LiveMessage::Closed => self.handle_closed(),
                         }
                     }
@@ -601,41 +607,41 @@ impl Supervisor {
         }
     }
 
-    /// Load quest-marker data + prepared grey map pictures once (lazily, on
-    /// the supervisor thread; decoding the 2048px map WebPs can take a
-    /// moment in debug builds).
+    /// Start loading quest-marker data + prepared grey map pictures on a
+    /// background thread (decoding 4096px WebPs synchronously here froze
+    /// frame processing — and, via the old bounded command channel, the UI
+    /// thread too). Completion is picked up by `poll_map_load`.
     fn ensure_maps(&mut self) {
-        if self.map_load_attempted {
+        if self.map_data.is_some() || self.map_load_rx.is_some() || self.map_load_done {
             return;
         }
-        self.map_load_attempted = true;
-        let raw_dir = self.data_dir.join("maps").join("raw");
-        let Some(data) =
-            crate::quest_markers::load_quest_markers(&raw_dir, &self.data_dir.join("db.json"))
-        else {
+        let data_dir = self.data_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        self.map_load_rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(load_maps(&data_dir));
+        });
+    }
+
+    fn poll_map_load(&mut self) {
+        let Some(rx) = &self.map_load_rx else {
             return;
         };
-        let mut prepared = BTreeMap::new();
-        for m in &data.maps {
-            let Some(image_path) = &m.image else {
-                continue;
-            };
-            let file = crate::image_path::image_file(&self.data_dir.join("images"), image_path);
-            let Ok(img) = image::open(&file) else {
-                continue;
-            };
-            let grey = img
-                .resize_exact(2048, 2048, image::imageops::FilterType::Triangle)
-                .to_luma8();
-            prepared.insert(
-                m.slug.clone(),
-                prepare_map(grey.as_raw(), 2048, m.w.max(1.0)),
-            );
-        }
-        if !prepared.is_empty() {
-            self.map_tracker = Some(MapTracker::default());
-            self.map_prepared = Some(prepared);
-            self.map_data = Some(data);
+        match rx.try_recv() {
+            Ok((data, prepared)) => {
+                self.map_load_rx = None;
+                self.map_load_done = true;
+                if !prepared.is_empty() {
+                    self.map_data = Some(data);
+                    self.map_prepared = Some(prepared);
+                    self.map_tracker = Some(MapTracker::default());
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.map_load_rx = None;
+                self.map_load_done = true;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 
@@ -649,6 +655,7 @@ impl Supervisor {
         inputs: &(Vec<String>, Vec<String>, Vec<String>, Vec<String>, f64),
     ) -> bool {
         self.ensure_maps();
+        self.poll_map_load();
         let (pinned, tracked, done, pins, min_chance) = inputs;
         let (slug, transform, quests_out) = {
             let (tracker, prepared, data) = match (
@@ -1065,6 +1072,48 @@ fn probe_info(ffmpeg: &PathBuf, video_path: &PathBuf) -> Option<(u32, u32, Optio
 /// `ffmpeg` on PATH), `HUNGER_VIDEO_FPS` (decoded frames per second,
 /// default 10), `HUNGER_VIDEO_WIDTH` (downscale width, default native).
 /// Sends `LiveMessage::Closed` when the replay ends or ffmpeg fails.
+/// Load quest-marker data and prepare grey map pictures (2048px) for the
+/// tracker, decoding the map WebPs in parallel. Runs on the loader thread.
+fn load_maps(
+    data_dir: &Path,
+) -> (
+    crate::quest_markers::QuestMarkersData,
+    BTreeMap<String, PreparedMap>,
+) {
+    let raw_dir = data_dir.join("maps").join("raw");
+    let Some(data) = crate::quest_markers::load_quest_markers(&raw_dir, &data_dir.join("db.json"))
+    else {
+        return (
+            crate::quest_markers::QuestMarkersData::default(),
+            BTreeMap::new(),
+        );
+    };
+    let images_dir = data_dir.join("images");
+    let prepared: BTreeMap<String, PreparedMap> = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for m in &data.maps {
+            let Some(image_path) = &m.image else {
+                continue;
+            };
+            let file = crate::image_path::image_file(&images_dir, image_path);
+            let slug = m.slug.clone();
+            let site_side = m.w.max(1.0);
+            handles.push(scope.spawn(move || {
+                let img = image::open(&file).ok()?;
+                let grey = img
+                    .resize_exact(2048, 2048, image::imageops::FilterType::Triangle)
+                    .to_luma8();
+                Some((slug, prepare_map(grey.as_raw(), 2048, site_side)))
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    (data, prepared)
+}
+
 fn run_video_replay(
     video_path: PathBuf,
     tx: mpsc::SyncSender<LiveMessage>,
