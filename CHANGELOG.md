@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.6.0] - 2026-12-16
+
+### Bug Fixes
+
+- Fix staged-quest gating: collect objectives always active, case-insensitive kinds ([`6de6c4e`](https://github.com/nikolai-in/HungerOverlayR/commit/6de6c4e591fa23e1d670fabd181f76c81ed761d6))
+
+
+### Other
+
+- Normalize combined objective keys so done objectives hide their map spots ([`56be20d`](https://github.com/nikolai-in/HungerOverlayR/commit/56be20d6b74e1f47e6438e535e55a70e85745393))
+
+- Hide done objectives' map spots (with collect/inspect pairing) ([`44e6106`](https://github.com/nikolai-in/HungerOverlayR/commit/44e6106bd6cdf844c3491dc82bfcb5b89ead075e))
+
+- Remove stage gating from map markers (display-only staging) ([`63f46bc`](https://github.com/nikolai-in/HungerOverlayR/commit/63f46bccc037691fb68c9f0418e41b28c1eb5f26))
+
+- Display staged quest objectives; drop quest ordering displays ([`78d0ba8`](https://github.com/nikolai-in/HungerOverlayR/commit/78d0ba8409d6f156d06cf9891b6ad119bd6e2183))
+
 ## [v0.5.0] - 2026-12-16
 
 ### Bug Fixes
