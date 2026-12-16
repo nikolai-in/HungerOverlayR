@@ -142,6 +142,7 @@ mod tests {
             quests: Vec::new(),
             show_legends: true,
             show_marker_images: false,
+            marker_opacity: 1.0,
         };
         let surface = InGameMarkerWindow::new(frame, (0, 0, 1920, 1080));
         assert_eq!(surface.bounds(), (0, 0, 1920, 1080));

@@ -65,6 +65,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one_f32() -> f32 {
+    1.0
+}
+
 /// Ctrl+Shift: the historical modifier set both default binds use.
 fn default_bind_mods() -> u32 {
     crate::platform::KEY_MOD_CONTROL | crate::platform::KEY_MOD_SHIFT
@@ -120,6 +124,9 @@ struct NativePrefs {
     show_marker_images: bool,
     #[serde(default = "default_true")]
     show_item_prices: bool,
+    /// Global in-game marker opacity (0.2..1.0).
+    #[serde(default = "default_one_f32")]
+    marker_opacity: f32,
     // Editable global hotkey binds (MOD_* bits + VK code; vk 0 = unbound).
     // The first two default to the historical Ctrl+Shift+H / Ctrl+Shift+L;
     // the optional two start unbound.
@@ -174,6 +181,7 @@ impl Default for NativePrefs {
             show_legends: true,
             show_marker_images: false,
             show_item_prices: true,
+            marker_opacity: 1.0,
             toggle_overlay_mods: default_bind_mods(),
             toggle_overlay_vk: default_overlay_vk(),
             toggle_click_through_mods: default_bind_mods(),
@@ -809,6 +817,7 @@ impl App {
             prices,
             collect_unknowns: self.prefs.collect_icons,
             hidden_items: self.prefs.map_hidden.clone(),
+            marker_opacity: self.prefs.marker_opacity,
         });
         self.live_badges_dirty = false;
     }
@@ -888,27 +897,43 @@ impl App {
 
                 if let Some(error) = &self.startup_error {
                     ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
-                    return;
-                }
-
-                if let Some(index) = self.selected {
+                } else if let Some(index) = self.selected {
                     self.detail(ui, index, gl, images);
-                    return;
+                } else {
+                    match self.section {
+                        Section::Search => self.search(ui, gl, images),
+                        Section::Quests => self.quests(ui, gl, images),
+                        Section::Keep => self.keep_items(ui, gl, images),
+                        Section::Map => self.map(ui, gl, images),
+                        Section::Teach => self.teach(ui, gl, images),
+                        Section::Settings => self.settings(ui, gl, images),
+                    }
+                    if let Some(message) = &self.dirty_message {
+                        ui.separator();
+                        ui.text_disabled(message);
+                    }
                 }
-
-                match self.section {
-                    Section::Search => self.search(ui, gl, images),
-                    Section::Quests => self.quests(ui, gl, images),
-                    Section::Keep => self.keep_items(ui, gl, images),
-                    Section::Map => self.map(ui, gl, images),
-                    Section::Teach => self.teach(ui, gl, images),
-                    Section::Settings => self.settings(ui, gl, images),
-                }
-                if let Some(message) = &self.dirty_message {
-                    ui.separator();
-                    ui.text_disabled(message);
-                }
+                self.draw_resize_grip(ui);
             });
+    }
+
+    /// Visible resize affordance in the bottom-right corner (the panel is
+    /// borderless; resizing works from any edge/corner — see main.rs).
+    fn draw_resize_grip(&self, ui: &Ui) {
+        let [w, h] = ui.window_size();
+        if w < 48.0 || h < 48.0 {
+            return;
+        }
+        let draw_list = ui.get_window_draw_list();
+        for i in 0..3 {
+            let o = i as f32 * 5.0;
+            let bx = w - 8.0;
+            let by = h - 8.0;
+            draw_list
+                .add_line([bx - o, by], [bx, by - o], [1.0, 1.0, 1.0, 0.35])
+                .thickness(1.5)
+                .build();
+        }
     }
 
     fn header(&mut self, ui: &Ui) {
@@ -1125,9 +1150,25 @@ impl App {
                 let done = self
                     .current_character()
                     .is_some_and(|c| o.key.as_ref().is_some_and(|k| c.obj_done.contains(k)));
-                ui.bullet_text(format!(
-                    "{}{}{}",
-                    if done { "[x] " } else { "[ ] " },
+                // Real checkbox instead of literal "[ ]"/"[x]" text;
+                // toggling persists locally (and unticks imported dones).
+                let mut done_now = done;
+                let changed = {
+                    let _disabled = ui.begin_disabled(o.key.is_none());
+                    ui.checkbox(format!("##objective-{i}"), &mut done_now)
+                };
+                if changed {
+                    if let (Some(character), Some(key)) =
+                        (self.prefs.character.clone(), o.key.clone())
+                    {
+                        progress::set_obj_done(&mut self.local, &character, &key, done_now);
+                        self.refresh_progress();
+                        self.save_local_progress();
+                    }
+                }
+                ui.same_line();
+                ui.text(format!(
+                    "{}{}",
                     o.text,
                     o.kind
                         .as_deref()
@@ -1364,73 +1405,103 @@ impl App {
             .size([0.0, 0.0])
             .child_flags(imgui::ChildFlags::BORDERS)
             .build(|| {
-                ui.text_colored([0.96, 0.79, 0.4, 1.0], "Pinned");
-                if pinned.is_empty() {
-                    ui.text_disabled("Pin a quest to keep it at the top of this list.");
-                } else {
-                    self.quest_rows(
-                        ui,
-                        db,
-                        gl,
-                        images,
-                        "pinned",
-                        &pinned,
-                        &pinned_ids,
-                        &mut selected,
-                        &mut actions,
-                    );
-                }
-                ui.spacing();
-                ui.text_colored(
-                    [0.6, 0.8, 1.0, 1.0],
-                    format!("Available now ({})", story_available.len()),
-                );
-                self.quest_rows(
-                    ui,
-                    db,
-                    gl,
-                    images,
-                    "available",
-                    &story_available,
-                    &pinned_ids,
-                    &mut selected,
-                    &mut actions,
-                );
-                if !standalone_available.is_empty() {
-                    ui.spacing();
-                    ui.text_colored(
-                        [0.6, 0.8, 1.0, 1.0],
-                        format!("Standalone and repeatable ({})", standalone_available.len()),
-                    );
-                    self.quest_rows(
-                        ui,
-                        db,
-                        gl,
-                        images,
-                        "standalone",
-                        &standalone_available,
-                        &pinned_ids,
-                        &mut selected,
-                        &mut actions,
-                    );
-                }
-                ui.spacing();
-                ui.text_colored([0.6, 0.8, 1.0, 1.0], "Quest giver progress");
-                let mut givers: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-                for q in &quests {
-                    let name = q
-                        .giver_name
-                        .as_deref()
-                        .or(q.giver.as_deref())
-                        .unwrap_or("Unknown");
-                    let entry = givers.entry(name.to_string()).or_default();
-                    entry.1 += 1;
-                    if done.contains(q.id.as_str()) {
-                        entry.0 += 1;
+                // Collapsible sections (gold = pinned, blue = the rest).
+                let pinned_open = {
+                    let _c = ui.push_style_color(StyleColor::Text, [0.96, 0.79, 0.4, 1.0]);
+                    ui.collapsing_header("Pinned##section-pinned", TreeNodeFlags::empty())
+                };
+                if pinned_open {
+                    if pinned.is_empty() {
+                        ui.text_disabled("Pin a quest to keep it at the top of this list.");
+                    } else {
+                        self.quest_rows(
+                            ui,
+                            db,
+                            gl,
+                            images,
+                            "pinned",
+                            &pinned,
+                            &pinned_ids,
+                            &mut selected,
+                            &mut actions,
+                        );
                     }
                 }
-                for (giver, (n_done, total)) in givers {
-                    ui.bullet_text(format!("{giver}: {n_done}/{total}"));
+                ui.spacing();
+                let available_open = {
+                    let _c = ui.push_style_color(StyleColor::Text, [0.6, 0.8, 1.0, 1.0]);
+                    ui.collapsing_header(
+                        format!(
+                            "Available now ({})##section-available",
+                            story_available.len()
+                        ),
+                        TreeNodeFlags::empty(),
+                    )
+                };
+                if available_open {
+                    self.quest_rows(
+                        ui,
+                        db,
+                        gl,
+                        images,
+                        "available",
+                        &story_available,
+                        &pinned_ids,
+                        &mut selected,
+                        &mut actions,
+                    );
+                }
+                if !standalone_available.is_empty() {
+                    ui.spacing();
+                    let standalone_open = {
+                        let _c = ui.push_style_color(StyleColor::Text, [0.6, 0.8, 1.0, 1.0]);
+                        ui.collapsing_header(
+                            format!(
+                                "Standalone and repeatable ({})##section-standalone",
+                                standalone_available.len()
+                            ),
+                            TreeNodeFlags::empty(),
+                        )
+                    };
+                    if standalone_open {
+                        self.quest_rows(
+                            ui,
+                            db,
+                            gl,
+                            images,
+                            "standalone",
+                            &standalone_available,
+                            &pinned_ids,
+                            &mut selected,
+                            &mut actions,
+                        );
+                    }
+                }
+                ui.spacing();
+                let givers_open = {
+                    let _c = ui.push_style_color(StyleColor::Text, [0.6, 0.8, 1.0, 1.0]);
+                    ui.collapsing_header(
+                        "Quest giver progress##section-givers",
+                        TreeNodeFlags::empty(),
+                    )
+                };
+                if givers_open {
+                    let mut givers: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                    for q in &quests {
+                        let name = q
+                            .giver_name
+                            .as_deref()
+                            .or(q.giver.as_deref())
+                            .unwrap_or("Unknown");
+                        let entry = givers.entry(name.to_string()).or_default();
+                        entry.1 += 1;
+                        if done.contains(q.id.as_str()) {
+                            entry.0 += 1;
+                        }
+                    }
+                    for (giver, (n_done, total)) in givers {
+                        ui.bullet_text(format!("{giver}: {n_done}/{total}"));
+                    }
                 }
             });
 
@@ -2594,6 +2665,12 @@ impl App {
         let mut font_scale = self.prefs.font_scale.clamp(0.75, 1.75);
         if ui.slider("Font size", 0.75, 1.75, &mut font_scale) {
             self.set_font_scale(font_scale);
+        }
+        let mut marker_opacity = self.prefs.marker_opacity.clamp(0.2, 1.0);
+        if ui.slider("Map marker opacity", 0.2, 1.0, &mut marker_opacity) {
+            self.prefs.marker_opacity = marker_opacity;
+            self.live_badges_dirty = true;
+            self.save_prefs();
         }
         if ui.checkbox(
             "Click-through (mouse passes to the game)",

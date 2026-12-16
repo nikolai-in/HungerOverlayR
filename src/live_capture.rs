@@ -47,6 +47,8 @@ pub struct LiveBadgeConfig {
     /// Item slugs whose pins/markers are disabled (Map tab Hide toggles,
     /// e.g. for items already collected).
     pub hidden_items: Vec<String>,
+    /// Global marker opacity (0..1) from Settings.
+    pub marker_opacity: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -742,6 +744,7 @@ impl Supervisor {
             bool,
             bool,
             Vec<String>,
+            f32,
         ),
     ) -> bool {
         self.ensure_maps();
@@ -749,8 +752,17 @@ impl Supervisor {
         let marker_image_cache = Arc::clone(&self.marker_image_cache);
         let quest_image_cache = Arc::clone(&self.quest_image_cache);
         let quest_slug_cache = Arc::clone(&self.quest_slug_cache);
-        let (pinned, tracked, done, pins, min_chance, _show_legends, _show_images, hidden_items) =
-            inputs;
+        let (
+            pinned,
+            tracked,
+            done,
+            pins,
+            min_chance,
+            _show_legends,
+            _show_images,
+            hidden_items,
+            marker_opacity,
+        ) = inputs;
         let hidden: std::collections::HashSet<&str> =
             hidden_items.iter().map(String::as_str).collect();
         // Cheap closed check first, at native resolution: the help-box
@@ -888,6 +900,7 @@ impl Supervisor {
                 quests: quests_out,
                 show_legends: inputs.5,
                 show_marker_images: inputs.6,
+                marker_opacity: *marker_opacity,
             });
         let message = if self.video_path.is_some() {
             format!("Video replay · map open · {count} quest markers")
@@ -1018,6 +1031,7 @@ impl Supervisor {
                 config.show_legends,
                 config.show_marker_images,
                 config.hidden_items.clone(),
+                config.marker_opacity,
             );
             if !self.process_map_frame(&frame, &map_inputs) {
                 // Maps not ready yet, or the map closed between the check
@@ -1199,6 +1213,7 @@ impl Supervisor {
                 config.show_legends,
                 config.show_marker_images,
                 config.hidden_items.clone(),
+                config.marker_opacity,
             );
             if self.process_map_frame(&frame, &map_inputs) {
                 return;
@@ -1304,6 +1319,7 @@ impl Supervisor {
             quests: Vec::new(),
             show_legends: config.show_legends,
             show_marker_images: config.show_marker_images,
+            marker_opacity: config.marker_opacity,
         };
         self.controller
             .lock()
@@ -2111,6 +2127,7 @@ mod tests {
             quests: Vec::new(),
             show_legends: true,
             show_marker_images: false,
+            marker_opacity: 1.0,
         });
         drop(controller);
         assert!(live.visible_frame().is_some());

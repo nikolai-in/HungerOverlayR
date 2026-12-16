@@ -55,6 +55,12 @@ pub struct LocalCharacterProgress {
     pub marked: Vec<String>,
     #[serde(default)]
     pub unmarked: Vec<String>,
+    /// Objectives ticked off locally (merged over imported obj_done).
+    #[serde(rename = "objDone", default)]
+    pub obj_done: Vec<String>,
+    /// Imported/game objective-dones the user unticked locally.
+    #[serde(rename = "objUndone", default)]
+    pub obj_undone: Vec<String>,
     #[serde(rename = "syncedAt")]
     pub synced_at: Option<String>,
 }
@@ -244,6 +250,18 @@ pub fn set_marked(local: &mut LocalProgress, name: &str, id: &str, done: bool) {
     }
 }
 
+/// Tick/untick a single quest objective locally (mirrors set_marked).
+pub fn set_obj_done(local: &mut LocalProgress, name: &str, key: &str, done: bool) {
+    let c = local.characters.entry(name.to_string()).or_default();
+    c.obj_done.retain(|x| x != key);
+    c.obj_undone.retain(|x| x != key);
+    if done {
+        c.obj_done.push(key.to_string());
+    } else {
+        c.obj_undone.push(key.to_string());
+    }
+}
+
 pub fn merge_progress(
     decoded: Option<&DecodedProgress>,
     local: Option<&LocalProgress>,
@@ -274,6 +292,13 @@ pub fn merge_progress(
             c.active = l.active.clone();
             c.marked = l.marked.clone();
             c.unmarked = l.unmarked.clone();
+            // Objective dones: imported/game ∪ local ticks − local unticks.
+            let obj_off: HashSet<&str> = l.obj_undone.iter().map(String::as_str).collect();
+            let mut merged_obj = Vec::new();
+            dedup_push(&mut merged_obj, c.obj_done.iter().cloned());
+            dedup_push(&mut merged_obj, l.obj_done.iter().cloned());
+            merged_obj.retain(|id| !obj_off.contains(id.as_str()));
+            c.obj_done = merged_obj;
             if let Some(ts) = &l.synced_at {
                 if synced_at.as_ref().is_none_or(|cur| ts > cur) {
                     synced_at = Some(ts.clone());
@@ -371,6 +396,21 @@ mod tests {
         assert!(eva.tracked.is_empty());
         assert!(!eva.done.contains(&"guest-only".to_string()));
         assert_eq!(p.characters["hugo"].done, vec!["x"]);
+    }
+
+    #[test]
+    fn local_obj_done_ticks_and_unticks_merge_over_imported() {
+        let mut local = LocalProgress::default();
+        set_obj_done(&mut local, "eva", "still-alive|#1", true);
+        set_obj_done(&mut local, "eva", "still-alive|#0", false);
+        let merged = merge_progress(
+            Some(&decode_progress(Some(&sample_progress())).unwrap()),
+            Some(&local),
+            None,
+        );
+        let eva = &merged.characters["eva"];
+        assert!(eva.obj_done.contains(&"still-alive|#1".to_string()));
+        assert!(!eva.obj_done.contains(&"still-alive|#0".to_string()));
     }
 
     #[test]

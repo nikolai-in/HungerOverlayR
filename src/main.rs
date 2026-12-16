@@ -30,8 +30,19 @@ use winit::{
     event::{ElementState, Event, MouseButton, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
     monitor::MonitorHandle,
-    window::{Window, WindowAttributes, WindowLevel},
+    window::{CursorIcon, Window, WindowAttributes, WindowLevel},
 };
+
+/// Resize cursor for the hovered window edges (panel resizing affordance).
+fn cursor_icon_for_edges(edges: hunger_overlay_native::window_bounds::ResizeEdges) -> CursorIcon {
+    match (edges.left, edges.right, edges.top, edges.bottom) {
+        (true, _, true, _) | (_, true, _, true) => CursorIcon::NwseResize,
+        (_, true, true, _) | (true, _, _, true) => CursorIcon::NeswResize,
+        (true, _, _, _) | (_, true, _, _) => CursorIcon::EwResize,
+        (_, _, true, _) | (_, _, _, true) => CursorIcon::NsResize,
+        _ => CursorIcon::Default,
+    }
+}
 
 struct PointerGesture {
     edges: hunger_overlay_native::window_bounds::ResizeEdges,
@@ -132,10 +143,13 @@ fn main() {
     event_loop
         .run(move |event, target| {
             if let Event::WindowEvent {
+                window_id,
                 event: window_event,
-                ..
             } = &event
             {
+                // Panel gestures only (the marker window also delivers
+                // cursor/mouse events; they must not drive panel drags).
+                if *window_id == window.id() {
                 match window_event {
                     WindowEvent::CursorMoved { position, .. } => {
                         // Winit cursor positions are relative to the client area.
@@ -173,7 +187,23 @@ fn main() {
                                         screen_cursor.1 - offset.1,
                                     ));
                                 }
+                                if gesture.edges.any() {
+                                    window.set_cursor(cursor_icon_for_edges(gesture.edges));
+                                }
                             }
+                        } else if !app.click_through_enabled() {
+                            // Hover affordance: resize cursors near edges.
+                            let scale = window.scale_factor().max(0.01);
+                            let inner = window.inner_size();
+                            let threshold = (12.0 * scale).ceil() as i32;
+                            let edges = hunger_overlay_native::window_bounds::resize_edges(
+                                local_cursor.0,
+                                local_cursor.1,
+                                inner.width,
+                                inner.height,
+                                threshold,
+                            );
+                            window.set_cursor(cursor_icon_for_edges(edges));
                         }
                     }
                     WindowEvent::MouseInput {
@@ -191,7 +221,7 @@ fn main() {
                                         // cursor_pos is already client-local.
                                         let local_x = cursor.0;
                                         let local_y = cursor.1;
-                                        let threshold = (8.0 * scale).ceil() as i32;
+                                        let threshold = (12.0 * scale).ceil() as i32;
                                         let edges =
                                             hunger_overlay_native::window_bounds::resize_edges(
                                                 local_x,
@@ -232,6 +262,7 @@ fn main() {
                             }
                         } else {
                             pointer_gesture = None;
+                            window.set_cursor(CursorIcon::Default);
                             if let Some(bounds) = pending_bounds.take() {
                                 app.save_bounds(bounds);
                                 last_bounds_save = Instant::now();
@@ -239,6 +270,7 @@ fn main() {
                         }
                     }
                     _ => {}
+                }
                 }
             }
             match event {
@@ -1360,6 +1392,26 @@ fn boost_marker_font(imgui: &mut imgui::Context, marker_h: f32) -> f32 {
     prev
 }
 
+/// Scale a colour's alpha by `factor` (marker opacity slider).
+fn with_alpha(color: [f32; 4], factor: f32) -> [f32; 4] {
+    [
+        color[0],
+        color[1],
+        color[2],
+        (color[3] * factor).clamp(0.0, 1.0),
+    ]
+}
+
+/// Effective marker opacity for a frame (unset/legacy 0 means opaque).
+fn effective_marker_opacity(frame: &hunger_overlay_native::markers::MarkerFrame) -> f32 {
+    let opacity = frame.marker_opacity;
+    if opacity <= 0.0 {
+        1.0
+    } else {
+        opacity.clamp(0.05, 1.0)
+    }
+}
+
 /// Colour for a price token by coin initial: copper/silver/gold.
 fn coin_color(coin: char) -> [f32; 4] {
     match coin {
@@ -1392,11 +1444,12 @@ fn draw_price_digits(
     mut x: f32,
     y: f32,
     price: &str,
+    opacity: f32,
 ) -> f32 {
     for (amount, coin) in hunger_overlay_native::markers::parse_price_parts(price) {
         let token = format!("{amount}{coin}");
-        draw_list.add_text([x + 1.0, y + 1.0], [0.0, 0.0, 0.0, 0.7], &token);
-        draw_list.add_text([x, y], coin_color(coin), &token);
+        draw_list.add_text([x + 1.0, y + 1.0], [0.0, 0.0, 0.0, 0.7 * opacity], &token);
+        draw_list.add_text([x, y], with_alpha(coin_color(coin), opacity), &token);
         x += ui.calc_text_size(&token)[0] + 3.0;
     }
     x
@@ -1410,6 +1463,7 @@ fn draw_markers_inner(
 ) {
     let sx = display_size[0] / frame.width as f32;
     let sy = display_size[1] / frame.height as f32;
+    let mo = effective_marker_opacity(frame);
     MARKER_FRAME_IMAGES.with(|images| images.borrow_mut().clear());
 
     // Slim badge strip along the cell's bottom edge: a chip only as wide
@@ -1431,18 +1485,22 @@ fn draw_markers_inner(
                 .add_rect(
                     [x - 1.0, top - 1.0],
                     [x + chip_w + 1.0, top + chip_h + 1.0],
-                    [0.08, 0.08, 0.08, 0.9],
+                    [0.08, 0.08, 0.08, 0.9 * mo],
                 )
                 .rounding(3.0)
                 .filled(true)
                 .build();
             draw_list
-                .add_rect([x, top], [x + chip_w, top + chip_h], badge.kind.color())
+                .add_rect(
+                    [x, top],
+                    [x + chip_w, top + chip_h],
+                    with_alpha(badge.kind.color(), mo),
+                )
                 .rounding(2.0)
                 .filled(true)
                 .build();
-            draw_list.add_text([x + 5.0, top + 3.0], [0.0, 0.0, 0.0, 0.55], &label);
-            draw_list.add_text([x + 4.0, top + 2.0], [1.0, 1.0, 1.0, 1.0], &label);
+            draw_list.add_text([x + 5.0, top + 3.0], [0.0, 0.0, 0.0, 0.55 * mo], &label);
+            draw_list.add_text([x + 4.0, top + 2.0], [1.0, 1.0, 1.0, mo], &label);
         }
         if let Some(price) = &badge.price {
             let w = price_digits_width(ui, price);
@@ -1454,12 +1512,12 @@ fn draw_markers_inner(
                     .add_rect(
                         [start_x - 5.0, text_y - 2.0],
                         [start_x + w + 5.0, text_y + text_h + 2.0],
-                        [0.02, 0.02, 0.03, 0.55],
+                        [0.02, 0.02, 0.03, 0.55 * mo],
                     )
                     .rounding(5.0)
                     .filled(true)
                     .build();
-                draw_price_digits(ui, draw_list, start_x, text_y, price);
+                draw_price_digits(ui, draw_list, start_x, text_y, price, mo);
             }
         }
     }
@@ -1497,7 +1555,7 @@ fn draw_markers_inner(
                 .add_rect(
                     [min[0] - 2.0, min[1] - 2.0],
                     [max[0] + 2.0, max[1] + 2.0],
-                    [0.08, 0.08, 0.08, 0.85],
+                    [0.08, 0.08, 0.08, 0.85 * mo],
                 )
                 .rounding(4.0)
                 .filled(true)
@@ -1509,20 +1567,25 @@ fn draw_markers_inner(
                     min,
                     max,
                 )
+                .col([1.0, 1.0, 1.0, mo])
                 .build();
         };
         if quest.number == 0 {
             // Map Pin spot (item/container): small outlined gold dot.
             draw_list
-                .add_circle(center, radius * 0.7 + 1.5, [0.08, 0.08, 0.08, 0.9])
+                .add_circle(center, radius * 0.7 + 1.5, [0.08, 0.08, 0.08, 0.9 * mo])
                 .filled(true)
                 .build();
             draw_list
-                .add_circle(center, radius * 0.7, [0.96, 0.79, 0.4, 1.0])
+                .add_circle(center, radius * 0.7, with_alpha([0.96, 0.79, 0.4, 1.0], mo))
                 .filled(true)
                 .build();
             draw_list
-                .add_circle(center, radius * 0.28, [0.12, 0.09, 0.02, 1.0])
+                .add_circle(
+                    center,
+                    radius * 0.28,
+                    with_alpha([0.12, 0.09, 0.02, 1.0], mo),
+                )
                 .filled(true)
                 .build();
             draw_image(draw_list);
@@ -1533,11 +1596,11 @@ fn draw_markers_inner(
         // Dark outline + shadowed white number so markers stay readable on
         // the pale parchment map at any palette colour.
         draw_list
-            .add_circle(center, radius + 2.0, [0.08, 0.08, 0.08, 0.92])
+            .add_circle(center, radius + 2.0, [0.08, 0.08, 0.08, 0.92 * mo])
             .filled(true)
             .build();
         draw_list
-            .add_circle(center, radius, color)
+            .add_circle(center, radius, with_alpha(color, mo))
             .filled(true)
             .build();
         let number = quest.number.to_string();
@@ -1548,10 +1611,10 @@ fn draw_markers_inner(
         ];
         draw_list.add_text(
             [text_pos[0] + 1.0, text_pos[1] + 1.0],
-            [0.0, 0.0, 0.0, 0.85],
+            [0.0, 0.0, 0.0, 0.85 * mo],
             &number,
         );
-        draw_list.add_text(text_pos, [1.0, 1.0, 1.0, 1.0], &number);
+        draw_list.add_text(text_pos, [1.0, 1.0, 1.0, mo], &number);
         draw_image(draw_list);
     }
 
@@ -1568,6 +1631,7 @@ fn draw_badge_legend(
     draw_list: &imgui::DrawListMut<'_>,
 ) {
     use hunger_overlay_native::markers::BadgeKind;
+    let mo = effective_marker_opacity(frame);
     let mut lines: Vec<(BadgeKind, String)> = Vec::new();
     for kind in [
         BadgeKind::Pinned,
@@ -1600,14 +1664,14 @@ fn draw_badge_legend(
         .add_rect(
             [x0, y0],
             [x0 + width, y0 + height],
-            [0.04, 0.04, 0.05, 0.82],
+            [0.04, 0.04, 0.05, 0.82 * mo],
         )
         .rounding(6.0)
         .filled(true)
         .build();
     draw_list.add_text(
         [x0 + pad, y0 + pad * 0.7],
-        [0.96, 0.79, 0.4, 1.0],
+        [0.96, 0.79, 0.4, mo],
         "Item badges",
     );
     for (i, (kind, text)) in lines.iter().enumerate() {
@@ -1617,7 +1681,7 @@ fn draw_badge_legend(
             .add_rect(
                 [swatch[0] - 1.0, swatch[1] - 1.0],
                 [swatch[0] + 27.0, swatch[1] + line_h - 4.0],
-                [0.08, 0.08, 0.08, 0.9],
+                [0.08, 0.08, 0.08, 0.9 * mo],
             )
             .rounding(3.0)
             .filled(true)
@@ -1629,18 +1693,18 @@ fn draw_badge_legend(
                 .add_rect(
                     swatch,
                     [swatch[0] + 25.0, swatch[1] + line_h - 5.0],
-                    [0.05, 0.05, 0.06, 0.9],
+                    [0.05, 0.05, 0.06, 0.9 * mo],
                 )
                 .rounding(3.0)
                 .filled(true)
                 .build();
-            draw_price_digits(ui, draw_list, swatch[0] + 3.0, swatch[1], "9c");
+            draw_price_digits(ui, draw_list, swatch[0] + 3.0, swatch[1], "9c", mo);
         } else {
             draw_list
                 .add_rect(
                     swatch,
                     [swatch[0] + 25.0, swatch[1] + line_h - 5.0],
-                    kind.color(),
+                    with_alpha(kind.color(), mo),
                 )
                 .rounding(3.0)
                 .filled(true)
@@ -1648,12 +1712,12 @@ fn draw_badge_legend(
             let sample = kind.text(3);
             draw_list.add_text(
                 [swatch[0] + 3.0, swatch[1] + 1.0],
-                [0.0, 0.0, 0.0, 0.55],
+                [0.0, 0.0, 0.0, 0.55 * mo],
                 &sample,
             );
-            draw_list.add_text([swatch[0] + 2.0, swatch[1]], [1.0, 1.0, 1.0, 1.0], &sample);
+            draw_list.add_text([swatch[0] + 2.0, swatch[1]], [1.0, 1.0, 1.0, mo], &sample);
         }
-        draw_list.add_text([x0 + pad + 40.0, y + 2.0], [1.0, 1.0, 1.0, 1.0], text);
+        draw_list.add_text([x0 + pad + 40.0, y + 2.0], [1.0, 1.0, 1.0, mo], text);
     }
 }
 
@@ -1710,29 +1774,29 @@ fn draw_quest_legend(
     let height = pad * 2.0 + title_h + lines.len() as f32 * line_h;
     let x0 = display_size[0] - width - 14.0;
     let y0 = display_size[1] - height - 14.0;
+    let mo = effective_marker_opacity(frame);
     draw_list
         .add_rect(
             [x0, y0],
             [x0 + width, y0 + height],
-            [0.04, 0.04, 0.05, 0.78],
+            [0.04, 0.04, 0.05, 0.78 * mo],
         )
         .rounding(6.0)
         .filled(true)
         .build();
-    draw_list.add_text(
-        [x0 + pad, y0 + pad * 0.6],
-        [0.96, 0.79, 0.4, 1.0],
-        "Markers",
-    );
+    draw_list.add_text([x0 + pad, y0 + pad * 0.6], [0.96, 0.79, 0.4, mo], "Markers");
     for (i, (color, text)) in lines.iter().enumerate() {
         let y = y0 + pad + title_h + i as f32 * line_h;
         let dot = [x0 + pad + 6.0, y + line_h / 2.0];
         draw_list
-            .add_circle(dot, 6.5, [0.08, 0.08, 0.08, 0.9])
+            .add_circle(dot, 6.5, [0.08, 0.08, 0.08, 0.9 * mo])
             .filled(true)
             .build();
-        draw_list.add_circle(dot, 5.0, *color).filled(true).build();
-        draw_list.add_text([x0 + pad + 18.0, y + 2.0], [1.0, 1.0, 1.0, 1.0], text);
+        draw_list
+            .add_circle(dot, 5.0, with_alpha(*color, mo))
+            .filled(true)
+            .build();
+        draw_list.add_text([x0 + pad + 18.0, y + 2.0], [1.0, 1.0, 1.0, mo], text);
     }
 }
 

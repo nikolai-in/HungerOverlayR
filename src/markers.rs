@@ -98,10 +98,17 @@ pub struct MarkerFrame {
     pub show_legends: bool,
     #[serde(default)]
     pub show_marker_images: bool,
+    /// Global marker opacity multiplier (0..1), from Settings.
+    #[serde(default = "default_one")]
+    pub marker_opacity: f32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_one() -> f32 {
+    1.0
 }
 
 impl Default for MarkerFrame {
@@ -113,6 +120,7 @@ impl Default for MarkerFrame {
             quests: Vec::new(),
             show_legends: true,
             show_marker_images: false,
+            marker_opacity: 1.0,
         }
     }
 }
@@ -253,6 +261,7 @@ mod tests {
             quests: vec![QuestMarker::default()],
             show_legends: true,
             show_marker_images: false,
+            marker_opacity: 1.0,
         });
         assert_eq!(controller.kind(), MarkerLayerKind::BadgesAndQuests);
         controller.suppress(true);
