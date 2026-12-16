@@ -865,6 +865,9 @@ pub struct QuestMarkerGroup {
     pub x: f64,
     pub y: f64,
     pub spots: Vec<QuestSpot>,
+    /// Upcoming stage of a staged quest (non-Collect objective after
+    /// the current story stage): drawn grayed out / translucent.
+    pub dimmed: bool,
 }
 
 fn kind_is_collect(kind: Option<&str>) -> bool {
@@ -921,12 +924,14 @@ pub fn markers_for(
         // staged quests can still branch (e.g. Testing the Waters:
         // collect+inspect per spring, any order), so hiding
         // future-stage spots on a list-order guess made live markers
-        // disappear. Staging is displayed in the detail view instead.
+        // disappear. Upcoming stages still draw, but grayed out
+        // (see dimmed_okeys below).
         // Pairing: when a quest has equal numbers of collect and
         // non-collect objectives (collect+inspect pairs per location),
         // completing one side completes the pair - e.g. ticking the
         // Jacques collect hides the Jacques inspect spot too.
         let mut hidden_okeys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut dimmed_okeys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         if let Some(info) = data.quests.get(&q.slug) {
             let collects: Vec<&MapQuestObjective> = info
                 .objectives
@@ -970,6 +975,28 @@ pub fn markers_for(
                     }
                 }
             }
+            // Upcoming stages of a staged quest draw grayed out:
+            // non-Collect objectives after the current story stage
+            // (first not-done non-Collect step, as in the detail view).
+            // Collect objectives are always active, never dimmed.
+            if quest_is_staged(info) {
+                let current = info.objectives.iter().position(|o| {
+                    !kind_is_collect(o.kind.as_deref())
+                        && !o
+                            .okey
+                            .as_ref()
+                            .is_some_and(|k| done_set.contains(k.as_str()))
+                });
+                if let Some(cur) = current {
+                    for o in info.objectives.iter().skip(cur + 1) {
+                        if !kind_is_collect(o.kind.as_deref()) {
+                            if let Some(ok) = o.okey.as_deref() {
+                                dimmed_okeys.insert(ok);
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut groups: Vec<QuestMarkerGroup> = Vec::new();
         for s in spots.iter().filter(|m| {
@@ -979,10 +1006,13 @@ pub fn markers_for(
                     .as_ref()
                     .is_some_and(|ok| hidden_okeys.contains(ok.as_str()))
         }) {
-            if let Some(g) = groups
-                .iter_mut()
-                .find(|c| c.how == s.how && (c.x - s.x).hypot(c.y - s.y) <= radius)
-            {
+            let dimmed = s
+                .okey
+                .as_ref()
+                .is_some_and(|ok| dimmed_okeys.contains(ok.as_str()));
+            if let Some(g) = groups.iter_mut().find(|c| {
+                c.how == s.how && c.dimmed == dimmed && (c.x - s.x).hypot(c.y - s.y) <= radius
+            }) {
                 g.spots.push(s.clone());
                 let len = g.spots.len() as f64;
                 g.x = g.spots.iter().map(|p| p.x).sum::<f64>() / len;
@@ -995,6 +1025,7 @@ pub fn markers_for(
                     x: s.x,
                     y: s.y,
                     spots: vec![s.clone()],
+                    dimmed,
                 });
             }
         }
@@ -1363,8 +1394,19 @@ mod tests {
 
         // Markers are NOT stage-gated (branches like Testing-the-Waters'
         // per-spring collect+inspect pairs can be done in any order),
-        // but spots of DONE objectives hide.
+        // but spots of DONE objectives hide. Upcoming stages of staged
+        // quests draw dimmed; collect objectives never dim.
         let m = markers_for(&data, "map1", &numbered, 0.0, 60.0, &[]);
+        let dimmed_for = |groups: &[QuestMarkerGroup], okey: &str| {
+            groups
+                .iter()
+                .find(|g| g.spots[0].okey.as_deref() == Some(okey))
+                .map(|g| g.dimmed)
+        };
+        assert_eq!(dimmed_for(&m, "messenger|discover-a"), Some(false));
+        assert_eq!(dimmed_for(&m, "messenger|inspect-b"), Some(true));
+        assert_eq!(dimmed_for(&m, "gatherer|balm"), Some(false));
+        assert_eq!(dimmed_for(&m, "mixed|spring"), Some(false));
         assert_eq!(m.len(), 6);
         for okey in [
             "messenger|discover-a",
@@ -1392,6 +1434,8 @@ mod tests {
         assert!(m
             .iter()
             .any(|g| g.spots[0].okey.as_deref() == Some("messenger|inspect-b")));
+        // With stage 1 done, the inspect spot is the current stage.
+        assert_eq!(dimmed_for(&m, "messenger|inspect-b"), Some(false));
         // Collect+inspect pairing (equal counts): completing the mixed
         // collect hides its paired discover spot too (and vice versa).
         let m = markers_for(
@@ -1662,6 +1706,7 @@ mod tests {
                 source: Some("Tooling Bin".to_string()),
                 ..Default::default()
             }],
+            dimmed: false,
         };
         // Named in the objective text wins over the likelier drop; the
         // container image is never returned.

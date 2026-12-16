@@ -37,6 +37,8 @@ pub struct LiveBadgeConfig {
     pub map_pins: Vec<String>,
     pub min_chance: f64,
     pub show_legends: bool,
+    /// Legend anchor corner(s) from Settings.
+    pub legend_position: crate::markers::LegendPosition,
     pub show_marker_images: bool,
     /// Show sell prices on item badges (and price-only chips on every
     /// recognised item); `prices` maps item path → compact price text.
@@ -758,6 +760,7 @@ impl Supervisor {
             Vec<String>,
             f32,
             Vec<String>,
+            crate::markers::LegendPosition,
         ),
     ) -> bool {
         self.ensure_maps();
@@ -776,6 +779,7 @@ impl Supervisor {
             hidden_items,
             marker_opacity,
             obj_done,
+            legend_position,
         ) = inputs;
         let hidden: std::collections::HashSet<&str> =
             hidden_items.iter().map(String::as_str).collect();
@@ -865,6 +869,7 @@ impl Supervisor {
                     label: g.label.clone(),
                     count: g.spots.len() as i32,
                     image_rgba,
+                    dimmed: false,
                 });
             }
             let numbered = crate::quest_markers::active_quests(Some(data), pinned, tracked, done);
@@ -905,6 +910,7 @@ impl Supervisor {
                     label,
                     count: g.spots.len() as i32,
                     image_rgba,
+                    dimmed: g.dimmed,
                 });
             }
             (slug, transform, out)
@@ -922,6 +928,7 @@ impl Supervisor {
                 show_legends: inputs.5,
                 show_marker_images: inputs.6,
                 marker_opacity: *marker_opacity,
+                legend_position: *legend_position,
             });
         let message = if self.video_path.is_some() {
             format!("Video replay · map open · {count} quest markers")
@@ -1054,6 +1061,7 @@ impl Supervisor {
                 config.hidden_items.clone(),
                 config.marker_opacity,
                 config.obj_done.clone(),
+                config.legend_position,
             );
             if !self.process_map_frame(&frame, &map_inputs) {
                 // Maps not ready yet, or the map closed between the check
@@ -1251,6 +1259,7 @@ impl Supervisor {
                 config.hidden_items.clone(),
                 config.marker_opacity,
                 config.obj_done.clone(),
+                config.legend_position,
             );
             if self.process_map_frame(&frame, &map_inputs) {
                 return;
@@ -1357,6 +1366,7 @@ impl Supervisor {
             show_legends: config.show_legends,
             show_marker_images: config.show_marker_images,
             marker_opacity: config.marker_opacity,
+            legend_position: config.legend_position,
         };
         self.controller
             .lock()
@@ -2446,6 +2456,7 @@ mod tests {
             show_legends: true,
             show_marker_images: false,
             marker_opacity: 1.0,
+            legend_position: Default::default(),
         });
         drop(controller);
         assert!(live.visible_frame().is_some());

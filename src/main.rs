@@ -354,6 +354,7 @@ fn main() {
                     let font_scale = app.font_scale();
                     imgui.io_mut().font_global_scale =
                         (1.0 / platform.hidpi_factor()) as f32 * font_scale;
+                    apply_scaled_panel_style(&mut imgui, font_scale);
                     if let Some(bounds) = pending_bounds {
                         if last_bounds_save.elapsed() >= Duration::from_millis(250) {
                             app.save_bounds(bounds);
@@ -1522,10 +1523,6 @@ fn draw_markers_inner(
         }
     }
 
-    if frame.show_legends && !frame.badges.is_empty() {
-        draw_badge_legend(ui, frame, display_size, draw_list);
-    }
-
     for quest in &frame.quests {
         let center = [quest.frame_x as f32 * sx, quest.frame_y as f32 * sy];
         // Compact markers with no text labels; the legend maps numbers to
@@ -1535,6 +1532,7 @@ fn draw_markers_inner(
             if !frame.show_marker_images {
                 return;
             }
+            let img_mo = if quest.dimmed { mo * 0.45 } else { mo };
             let Some((rgba, iw, ih)) = &quest.image_rgba else {
                 return;
             };
@@ -1555,7 +1553,7 @@ fn draw_markers_inner(
                 .add_rect(
                     [min[0] - 2.0, min[1] - 2.0],
                     [max[0] + 2.0, max[1] + 2.0],
-                    [0.08, 0.08, 0.08, 0.85 * mo],
+                    [0.08, 0.08, 0.08, 0.85 * img_mo],
                 )
                 .rounding(4.0)
                 .filled(true)
@@ -1567,7 +1565,7 @@ fn draw_markers_inner(
                     min,
                     max,
                 )
-                .col([1.0, 1.0, 1.0, mo])
+                .col([1.0, 1.0, 1.0, img_mo])
                 .build();
         };
         if quest.number == 0 {
@@ -1592,15 +1590,24 @@ fn draw_markers_inner(
             continue;
         }
         let palette = hunger_overlay_native::quest_markers::PALETTE;
-        let color = palette[(quest.number.max(1) as usize - 1) % palette.len()];
+        // Upcoming-stage spots draw grayed out and translucent (the
+        // number stays full-strength so the quest is still identifiable).
+        let (color, alpha_mo) = if quest.dimmed {
+            ([0.52, 0.52, 0.55, 1.0], mo * 0.45)
+        } else {
+            (
+                palette[(quest.number.max(1) as usize - 1) % palette.len()],
+                mo,
+            )
+        };
         // Dark outline + shadowed white number so markers stay readable on
         // the pale parchment map at any palette colour.
         draw_list
-            .add_circle(center, radius + 2.0, [0.08, 0.08, 0.08, 0.92 * mo])
+            .add_circle(center, radius + 2.0, [0.08, 0.08, 0.08, 0.92 * alpha_mo])
             .filled(true)
             .build();
         draw_list
-            .add_circle(center, radius, with_alpha(color, mo))
+            .add_circle(center, radius, with_alpha(color, alpha_mo))
             .filled(true)
             .build();
         let number = quest.number.to_string();
@@ -1618,18 +1625,93 @@ fn draw_markers_inner(
         draw_image(draw_list);
     }
 
-    if frame.show_legends && !frame.quests.is_empty() {
-        draw_quest_legend(ui, frame, display_size, draw_list);
+    if frame.show_legends {
+        let (badge_corner, quest_corner) = legend_corners(frame.legend_position);
+        let same = badge_corner == quest_corner;
+        let top = matches!(badge_corner, LegendCorner::TopLeft | LegendCorner::TopRight);
+        // Stack the two legends when they share a corner: at the top
+        // the badge legend goes first; at the bottom the quest legend
+        // hugs the corner and the badge legend sits above it.
+        let mut badge_h = 0.0;
+        let mut quest_h = 0.0;
+        if same && !top && !frame.quests.is_empty() {
+            quest_h = draw_quest_legend(ui, frame, display_size, draw_list, quest_corner, 0.0);
+        }
+        if !frame.badges.is_empty() {
+            let offset = if same && !top && quest_h > 0.0 {
+                quest_h + 8.0
+            } else {
+                0.0
+            };
+            badge_h = draw_badge_legend(ui, frame, display_size, draw_list, badge_corner, offset);
+        }
+        if !frame.quests.is_empty() && (!same || top) {
+            let offset = if same && badge_h > 0.0 {
+                badge_h + 8.0
+            } else {
+                0.0
+            };
+            draw_quest_legend(ui, frame, display_size, draw_list, quest_corner, offset);
+        }
     }
 }
 
-/// Top-right legend explaining the item badge colours/text.
+/// Screen corner a legend docks to (Settings: legend position).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegendCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// (badge-legend corner, quest-legend corner) for a position setting.
+fn legend_corners(
+    position: hunger_overlay_native::markers::LegendPosition,
+) -> (LegendCorner, LegendCorner) {
+    use hunger_overlay_native::markers::LegendPosition;
+    match position {
+        LegendPosition::Default => (LegendCorner::TopRight, LegendCorner::BottomRight),
+        LegendPosition::TopLeft => (LegendCorner::TopLeft, LegendCorner::TopLeft),
+        LegendPosition::TopRight => (LegendCorner::TopRight, LegendCorner::TopRight),
+        LegendPosition::BottomLeft => (LegendCorner::BottomLeft, LegendCorner::BottomLeft),
+        LegendPosition::BottomRight => (LegendCorner::BottomRight, LegendCorner::BottomRight),
+    }
+}
+
+/// Top-left origin of a legend box docked at `corner`, pushed
+/// `stack_offset` px away from the corner along the stacking axis.
+fn legend_origin(
+    corner: LegendCorner,
+    display_size: [f32; 2],
+    width: f32,
+    height: f32,
+    stack_offset: f32,
+) -> [f32; 2] {
+    let margin = 16.0;
+    let x = match corner {
+        LegendCorner::TopLeft | LegendCorner::BottomLeft => margin,
+        LegendCorner::TopRight | LegendCorner::BottomRight => display_size[0] - width - margin,
+    };
+    let y = match corner {
+        LegendCorner::TopLeft | LegendCorner::TopRight => margin + stack_offset,
+        LegendCorner::BottomLeft | LegendCorner::BottomRight => {
+            display_size[1] - height - margin - stack_offset
+        }
+    };
+    [x, y]
+}
+
+/// Legend explaining the item badge colours/text, docked at `corner`
+/// (pushed `stack_offset` px from it when stacked). Returns its height.
 fn draw_badge_legend(
     ui: &imgui::Ui,
     frame: &hunger_overlay_native::markers::MarkerFrame,
     display_size: [f32; 2],
     draw_list: &imgui::DrawListMut<'_>,
-) {
+    corner: LegendCorner,
+    stack_offset: f32,
+) -> f32 {
     use hunger_overlay_native::markers::BadgeKind;
     let mo = effective_marker_opacity(frame);
     let mut lines: Vec<(BadgeKind, String)> = Vec::new();
@@ -1658,8 +1740,7 @@ fn draw_badge_legend(
         .fold(0.0f32, f32::max);
     let width = pad * 2.0 + 36.0 + text_w;
     let height = pad * 2.0 + title_h + lines.len() as f32 * line_h;
-    let x0 = display_size[0] - width - 18.0;
-    let y0 = 18.0;
+    let [x0, y0] = legend_origin(corner, display_size, width, height, stack_offset);
     draw_list
         .add_rect(
             [x0, y0],
@@ -1719,15 +1800,20 @@ fn draw_badge_legend(
         }
         draw_list.add_text([x0 + pad + 40.0, y + 2.0], [1.0, 1.0, 1.0, mo], text);
     }
+    height
 }
 
-/// Bottom-right legend mapping marker colours/numbers to quests and pins.
+/// Legend mapping marker colours/numbers to quests and pins, docked
+/// at `corner` (pushed `stack_offset` px from it when stacked).
+/// Returns its height.
 fn draw_quest_legend(
     ui: &imgui::Ui,
     frame: &hunger_overlay_native::markers::MarkerFrame,
     display_size: [f32; 2],
     draw_list: &imgui::DrawListMut<'_>,
-) {
+    corner: LegendCorner,
+    stack_offset: f32,
+) -> f32 {
     let palette = hunger_overlay_native::quest_markers::PALETTE;
     let mut lines: Vec<([f32; 4], String)> = Vec::new();
     let mut quests: Vec<_> = frame.quests.iter().filter(|q| q.number > 0).collect();
@@ -1737,11 +1823,18 @@ fn draw_quest_legend(
     // needs a line per objective, not just the first spot's label.
     let mut seen_quests = std::collections::HashSet::new();
     for q in quests {
-        if !seen_quests.insert((q.number, q.label.clone())) {
+        if !seen_quests.insert((q.number, q.label.clone(), q.dimmed)) {
             continue;
         }
-        let color = palette[(q.number.max(1) as usize - 1) % palette.len()];
-        lines.push((color, format!("{}. {}", q.number, q.label)));
+        // Upcoming-stage lines get a gray swatch and a suffix, matching
+        // the grayed-out markers on the map.
+        let color = if q.dimmed {
+            [0.55, 0.55, 0.58, 1.0]
+        } else {
+            palette[(q.number.max(1) as usize - 1) % palette.len()]
+        };
+        let suffix = if q.dimmed { " (next stage)" } else { "" };
+        lines.push((color, format!("{}. {}{}", q.number, q.label, suffix)));
     }
     let mut seen_pins = std::collections::HashSet::new();
     for q in frame.quests.iter().filter(|q| q.number == 0) {
@@ -1772,8 +1865,7 @@ fn draw_quest_legend(
         .fold(0.0f32, f32::max);
     let width = pad * 2.0 + 22.0 + text_w;
     let height = pad * 2.0 + title_h + lines.len() as f32 * line_h;
-    let x0 = display_size[0] - width - 14.0;
-    let y0 = display_size[1] - height - 14.0;
+    let [x0, y0] = legend_origin(corner, display_size, width, height, stack_offset);
     let mo = effective_marker_opacity(frame);
     draw_list
         .add_rect(
@@ -1798,6 +1890,24 @@ fn draw_quest_legend(
             .build();
         draw_list.add_text([x0 + pad + 18.0, y + 2.0], [1.0, 1.0, 1.0, mo], text);
     }
+    height
+}
+
+/// Scale panel layout metrics with the font-size setting: scaling
+/// glyphs alone (font_global_scale) left paddings/spacings fixed, so
+/// extreme sizes distorted the layout (cramped at 1.75x, airy at 0.75x).
+/// Base values mirror `initialize_imgui` / ImGui defaults at scale 1.
+fn apply_scaled_panel_style(imgui: &mut Context, scale: f32) {
+    let style = imgui.style_mut();
+    let s = |v: f32| v * scale;
+    style.window_padding = [s(10.0), s(8.0)];
+    style.frame_padding = [s(7.0), s(4.0)];
+    style.cell_padding = [s(4.0), s(2.0)];
+    style.item_spacing = [s(6.0), s(5.0)];
+    style.item_inner_spacing = [s(4.0), s(4.0)];
+    style.indent_spacing = s(21.0);
+    style.scrollbar_size = s(14.0);
+    style.grab_min_size = s(10.0);
 }
 
 fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {

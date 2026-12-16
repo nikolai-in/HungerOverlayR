@@ -121,6 +121,10 @@ struct NativePrefs {
     video_preview: bool,
     #[serde(default = "default_true")]
     show_legends: bool,
+    /// Legend anchor: "", "top-left", "top-right", "bottom-left" or
+    /// "bottom-right" (empty/unknown = the split default).
+    #[serde(default)]
+    legend_position: String,
     #[serde(default)]
     show_marker_images: bool,
     #[serde(default = "default_true")]
@@ -184,6 +188,7 @@ impl Default for NativePrefs {
             marker_done: false,
             video_preview: false,
             show_legends: true,
+            legend_position: String::new(),
             show_marker_images: false,
             show_item_prices: true,
             marker_opacity: 1.0,
@@ -818,6 +823,7 @@ impl App {
             map_pins: self.prefs.map_pins.clone(),
             min_chance: self.prefs.min_chance,
             show_legends: self.prefs.show_legends,
+            legend_position: crate::markers::LegendPosition::from_pref(&self.prefs.legend_position),
             show_marker_images: self.prefs.show_marker_images,
             show_item_prices: self.prefs.show_item_prices,
             prices,
@@ -948,18 +954,18 @@ impl App {
         ui.text_colored([0.93, 0.88, 0.77, 1.0], "HUNGER");
         ui.same_line();
         ui.text_colored([0.80, 0.62, 0.36, 1.0], "Overlay");
-        if let Some(db) = &self.db {
-            ui.same_line();
-            ui.text_disabled(format!("{} entries", db.records.len()));
-        }
+        ui.same_line();
+        ui.text_disabled(format!("v{}", env!("CARGO_PKG_VERSION")));
     }
 
     fn navigation(&mut self, ui: &Ui) {
-        let inbox_count = self.learn.inbox().len();
-        let teach_label = if inbox_count > 0 {
-            format!("Teach ({inbox_count})")
-        } else {
+        // A dot instead of the inbox count: at minimum panel width the
+        // counted label ("Teach (400)") squeezed/clipped the tab row.
+        // The count still shows inside the Teach tab itself.
+        let teach_label = if self.learn.inbox().is_empty() {
             "Teach".to_string()
+        } else {
+            "Teach •".to_string()
         };
         let tabs = [
             ("Search".to_string(), Section::Search),
@@ -1341,7 +1347,7 @@ impl App {
             if let Some(text) = &block.text {
                 ui.text_wrapped(text);
             }
-            for row in &block.rows {
+            for (ri, row) in block.rows.iter().enumerate() {
                 let mut label = row.title.clone();
                 if let Some(detail) = &row.detail {
                     label.push_str(" — ");
@@ -1351,7 +1357,22 @@ impl App {
                     label.push_str(" · ");
                     label.push_str(&db::value_to_display(value));
                 }
-                ui.bullet_text(label);
+                // Essentials rows carry no href, but when the named
+                // record exists in the catalog (exact title match) the
+                // row links to it like the block links below.
+                let target = self.db.as_ref().and_then(|d| {
+                    d.records
+                        .iter()
+                        .position(|r| r.title.eq_ignore_ascii_case(&row.title))
+                });
+                match target {
+                    Some(target) => {
+                        if ui.small_button(format!("{label}##ess-row-{bi}-{ri}")) {
+                            navigate_to = Some(target);
+                        }
+                    }
+                    None => ui.bullet_text(label),
+                }
             }
             // Block links (vendors/containers/recipes) as nav buttons,
             // like Rewards/tab rows (previously never rendered).
@@ -2153,10 +2174,19 @@ impl App {
                                         }
                                     }
                                     let p = to_screen(group.x, group.y);
-                                    let color = crate::quest_markers::PALETTE[(group.n.max(1) - 1)
-                                        % crate::quest_markers::PALETTE.len()];
+                                    // Upcoming-stage spots: grayed out and
+                                    // translucent, like the live markers.
+                                    let (color, outline_a) = if group.dimmed {
+                                        ([0.52, 0.52, 0.55, 0.5], 0.5)
+                                    } else {
+                                        (
+                                            crate::quest_markers::PALETTE[(group.n.max(1) - 1)
+                                                % crate::quest_markers::PALETTE.len()],
+                                            0.92,
+                                        )
+                                    };
                                     draw_list
-                                        .add_circle(p, 11.5, [0.08, 0.08, 0.08, 0.92])
+                                        .add_circle(p, 11.5, [0.08, 0.08, 0.08, outline_a])
                                         .filled(true)
                                         .build();
                                     draw_list.add_circle(p, 9.0, color).filled(true).build();
@@ -2176,8 +2206,13 @@ impl App {
                                             .get(&group.quest)
                                             .map(|q| q.title.as_str())
                                             .unwrap_or(&group.quest);
-                                        hover_text =
-                                            Some(format!("{}. {} ({})", group.n, title, group.how));
+                                        hover_text = Some(format!(
+                                            "{}. {} ({}{})",
+                                            group.n,
+                                            title,
+                                            group.how,
+                                            if group.dimmed { " · next stage" } else { "" }
+                                        ));
                                     }
                                 }
                                 for group in crate::quest_markers::pinned_for(
@@ -2645,16 +2680,31 @@ impl App {
             .build();
         if !self.teach_query.is_empty() {
             let q = self.teach_query.to_lowercase();
-            let mut shown = 0usize;
-            for rec in self
-                .item_records
-                .iter()
-                .filter(|r| r.section == "items" && r.title.to_lowercase().contains(&q))
-            {
-                if shown >= 8 {
-                    break;
+            // Items first, then gathering records (most exist as both;
+            // dedupe by slug keeping the /items/ path). Shown in a
+            // capped list with the total count so partial matches do
+            // not silently hide behind the cap.
+            let mut matches: Vec<usize> = Vec::new();
+            let mut seen_slugs: HashSet<String> = HashSet::new();
+            if let Some(db) = &self.db {
+                for wanted in ["items", "gathering"] {
+                    for (idx, rec) in db.records.iter().enumerate() {
+                        if rec.section != wanted || !rec.title.to_lowercase().contains(&q) {
+                            continue;
+                        }
+                        let slug = crate::vision::icon_index::slug_of(&rec.path()).to_string();
+                        if seen_slugs.insert(slug) {
+                            matches.push(idx);
+                        }
+                    }
                 }
-                shown += 1;
+            }
+            let total = matches.len();
+            let db = self.db.as_ref();
+            for &idx in matches.iter().take(16) {
+                let Some(rec) = db.and_then(|d| d.records.get(idx)) else {
+                    continue;
+                };
                 let path = rec.path();
                 let selected = self.teach_pick.as_ref().is_some_and(|(p, _)| *p == path);
                 if ui
@@ -2665,7 +2715,11 @@ impl App {
                     self.teach_pick = Some((path, rec.title.clone()));
                 }
             }
-            if shown == 0 {
+            if total > 16 {
+                ui.text_disabled(format!(
+                    "{total} matches — showing first 16; keep typing to narrow down."
+                ));
+            } else if total == 0 {
                 ui.text_disabled("No items match.");
             }
         }
@@ -2792,112 +2846,139 @@ impl App {
     }
 
     fn settings(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Overlay controls");
-        if ui.button("Exit overlay") {
-            self.quit_requested = true;
+        if ui.collapsing_header("Panel & display", TreeNodeFlags::DEFAULT_OPEN) {
+            if ui.button("Exit overlay") {
+                self.quit_requested = true;
+            }
+            ui.same_line();
+            ui.text_disabled("(Ctrl+Shift+H hides/shows the panel; closing the window also exits)");
+            ui.spacing();
+            let mut opacity = self.prefs.opacity.clamp(0.3, 1.0);
+            if ui.slider("Opacity", 0.3, 1.0, &mut opacity) {
+                self.set_opacity_from_ui(opacity);
+            }
+            let mut font_scale = self.prefs.font_scale.clamp(0.75, 1.75);
+            if ui.slider("Font size", 0.75, 1.75, &mut font_scale) {
+                self.set_font_scale(font_scale);
+            }
+            if ui.checkbox(
+                "Click-through (mouse passes to the game)",
+                &mut self.prefs.click_through,
+            ) {
+                self.click_through_changed = Some(self.prefs.click_through);
+                self.save_prefs();
+            }
         }
-        ui.same_line();
-        ui.text_disabled("(Ctrl+Shift+H hides/shows the panel; closing the window also exits)");
-        ui.spacing();
-        let mut opacity = self.prefs.opacity.clamp(0.3, 1.0);
-        if ui.slider("Opacity", 0.3, 1.0, &mut opacity) {
-            self.set_opacity_from_ui(opacity);
-        }
-        let mut font_scale = self.prefs.font_scale.clamp(0.75, 1.75);
-        if ui.slider("Font size", 0.75, 1.75, &mut font_scale) {
-            self.set_font_scale(font_scale);
-        }
-        let mut marker_opacity = self.prefs.marker_opacity.clamp(0.2, 1.0);
-        if ui.slider("Map marker opacity", 0.2, 1.0, &mut marker_opacity) {
-            self.prefs.marker_opacity = marker_opacity;
-            self.live_badges_dirty = true;
-            self.save_prefs();
-        }
-        if ui.checkbox(
-            "Click-through (mouse passes to the game)",
-            &mut self.prefs.click_through,
-        ) {
-            self.click_through_changed = Some(self.prefs.click_through);
-            self.save_prefs();
-        }
-        let mut in_game_markers = self.prefs.in_game_markers;
-        if ui.checkbox("In-game item markers", &mut in_game_markers) {
-            self.set_in_game_markers(in_game_markers);
-        }
-        if self.prefs.in_game_markers {
-            let mut pinned = self.prefs.marker_pinned;
-            if ui.checkbox("★ pinned badges", &mut pinned) {
-                self.prefs.marker_pinned = pinned;
+        if ui.collapsing_header("In-game markers", TreeNodeFlags::DEFAULT_OPEN) {
+            let mut marker_opacity = self.prefs.marker_opacity.clamp(0.2, 1.0);
+            if ui.slider("Map marker opacity", 0.2, 1.0, &mut marker_opacity) {
+                self.prefs.marker_opacity = marker_opacity;
                 self.live_badges_dirty = true;
                 self.save_prefs();
             }
-            let mut story = self.prefs.marker_story;
-            if ui.checkbox("Story badges", &mut story) {
-                self.prefs.marker_story = story;
-                self.live_badges_dirty = true;
-                self.save_prefs();
+            let mut in_game_markers = self.prefs.in_game_markers;
+            if ui.checkbox("In-game item markers", &mut in_game_markers) {
+                self.set_in_game_markers(in_game_markers);
             }
-            let mut repeat = self.prefs.marker_repeat;
-            if ui.checkbox("Repeatable badges", &mut repeat) {
-                self.prefs.marker_repeat = repeat;
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            let mut done = self.prefs.marker_done;
-            if ui.checkbox("✓ have enough badges", &mut done) {
-                self.prefs.marker_done = done;
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            let mut show_legends = self.prefs.show_legends;
-            if ui.checkbox("Show marker legends", &mut show_legends) {
-                self.prefs.show_legends = show_legends;
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            let mut show_marker_images = self.prefs.show_marker_images;
-            if ui.checkbox("Show item image on map markers", &mut show_marker_images) {
-                self.prefs.show_marker_images = show_marker_images;
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            let mut show_item_prices = self.prefs.show_item_prices;
-            if ui.checkbox("Show item prices", &mut show_item_prices) {
-                self.prefs.show_item_prices = show_item_prices;
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            let mut collect_icons = self.prefs.collect_icons;
-            if ui.checkbox("Keep unrecognised icons to teach", &mut collect_icons) {
-                self.prefs.collect_icons = collect_icons;
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            let mut hover_ocr = self.prefs.hover_ocr_teach;
-            if ui.checkbox("Read hovered item names for Teach (OCR)", &mut hover_ocr) {
-                self.prefs.hover_ocr_teach = hover_ocr;
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            if ui.is_item_hovered() {
-                ui.tooltip_text(
-                    "Hover an unrecognised item in-game: its tooltip name is OCR-read and suggested in the Teach tab for one-click confirmation.",
-                );
-            }
-            let status = self.live_status();
-            ui.text_disabled(status.message);
-            ui.text_wrapped(
-                "Tip: the game must be in borderless-windowed or windowed mode — exclusive fullscreen hides overlays and screen capture may deliver no frames.",
-            );
-            if self.video_mode {
-                let mut show_preview = self.prefs.video_preview;
-                if ui.checkbox("Show video replay preview", &mut show_preview) {
-                    self.prefs.video_preview = show_preview;
+            if self.prefs.in_game_markers {
+                let mut pinned = self.prefs.marker_pinned;
+                if ui.checkbox("★ pinned badges", &mut pinned) {
+                    self.prefs.marker_pinned = pinned;
+                    self.live_badges_dirty = true;
                     self.save_prefs();
                 }
-                if self.prefs.video_preview {
-                    self.video_preview(ui, gl, images);
-                    self.playback_controls(ui);
+                let mut story = self.prefs.marker_story;
+                if ui.checkbox("Story badges", &mut story) {
+                    self.prefs.marker_story = story;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut repeat = self.prefs.marker_repeat;
+                if ui.checkbox("Repeatable badges", &mut repeat) {
+                    self.prefs.marker_repeat = repeat;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut done = self.prefs.marker_done;
+                if ui.checkbox("✓ have enough badges", &mut done) {
+                    self.prefs.marker_done = done;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut show_legends = self.prefs.show_legends;
+                if ui.checkbox("Show marker legends", &mut show_legends) {
+                    self.prefs.show_legends = show_legends;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                if self.prefs.show_legends {
+                    let current =
+                        crate::markers::LegendPosition::from_pref(&self.prefs.legend_position);
+                    if let Some(combo) = ui.begin_combo("Legend position", current.label()) {
+                        for pos in [
+                            crate::markers::LegendPosition::Default,
+                            crate::markers::LegendPosition::TopLeft,
+                            crate::markers::LegendPosition::TopRight,
+                            crate::markers::LegendPosition::BottomLeft,
+                            crate::markers::LegendPosition::BottomRight,
+                        ] {
+                            if ui
+                                .selectable_config(pos.label())
+                                .selected(pos == current)
+                                .build()
+                            {
+                                self.prefs.legend_position = pos.as_pref().to_string();
+                                self.live_badges_dirty = true;
+                                self.save_prefs();
+                            }
+                        }
+                        drop(combo);
+                    }
+                }
+                let mut show_marker_images = self.prefs.show_marker_images;
+                if ui.checkbox("Show item image on map markers", &mut show_marker_images) {
+                    self.prefs.show_marker_images = show_marker_images;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut show_item_prices = self.prefs.show_item_prices;
+                if ui.checkbox("Show item prices", &mut show_item_prices) {
+                    self.prefs.show_item_prices = show_item_prices;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut collect_icons = self.prefs.collect_icons;
+                if ui.checkbox("Keep unrecognised icons to teach", &mut collect_icons) {
+                    self.prefs.collect_icons = collect_icons;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut hover_ocr = self.prefs.hover_ocr_teach;
+                if ui.checkbox("Read hovered item names for Teach (OCR)", &mut hover_ocr) {
+                    self.prefs.hover_ocr_teach = hover_ocr;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(
+                    "Hover an unrecognised item in-game: its tooltip name is OCR-read and suggested in the Teach tab for one-click confirmation.",
+                );
+                }
+                let status = self.live_status();
+                ui.text_disabled(status.message);
+                ui.text_wrapped(
+                "Tip: the game must be in borderless-windowed or windowed mode — exclusive fullscreen hides overlays and screen capture may deliver no frames.",
+            );
+                if self.video_mode {
+                    let mut show_preview = self.prefs.video_preview;
+                    if ui.checkbox("Show video replay preview", &mut show_preview) {
+                        self.prefs.video_preview = show_preview;
+                        self.save_prefs();
+                    }
+                    if self.prefs.video_preview {
+                        self.video_preview(ui, gl, images);
+                        self.playback_controls(ui);
+                    }
                 }
             }
         }
@@ -2924,135 +3005,127 @@ impl App {
         if !binds_summary.is_empty() {
             ui.text_disabled(binds_summary.join(" · "));
         }
-        ui.input_text("Game window title", &mut self.prefs.window_title)
-            .hint("HUNGER")
-            .build();
-        if ui.is_item_deactivated_after_edit() {
-            self.prefs.window_title = self.prefs.window_title.trim().to_string();
-            self.save_prefs();
-            if self.prefs.in_game_markers {
-                let title = self.prefs.window_title.clone();
-                self.live.set_window_title(&title);
+        if ui.collapsing_header("Game window & data", TreeNodeFlags::empty()) {
+            ui.input_text("Game window title", &mut self.prefs.window_title)
+                .hint("HUNGER")
+                .build();
+            if ui.is_item_deactivated_after_edit() {
+                self.prefs.window_title = self.prefs.window_title.trim().to_string();
+                self.save_prefs();
+                if self.prefs.in_game_markers {
+                    let title = self.prefs.window_title.clone();
+                    self.live.set_window_title(&title);
+                }
             }
-        }
-        ui.text(if self.game_window_found {
-            format!(
-                "Found a visible window titled \\\"{}\\\".",
-                self.prefs.window_title
-            )
-        } else {
-            format!(
-                "No visible window titled \\\"{}\\\" found.",
-                self.prefs.window_title
-            )
-        });
-
-        ui.spacing();
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Local data");
-        ui.text_wrapped(format!("Game data: {}", self.data_dir.display()));
-        ui.text(format!(
-            "Catalog records: {}",
-            self.db.as_ref().map(|d| d.records.len()).unwrap_or(0)
-        ));
-        ui.text(format!(
-            "Imported site progress: {}",
-            if self.imported.is_some() {
-                "loaded"
+            ui.text(if self.game_window_found {
+                format!(
+                    "Found a visible window titled \\\"{}\\\".",
+                    self.prefs.window_title
+                )
             } else {
-                "not found"
-            }
-        ));
-        ui.text(format!(
-            "Journal sync records: {}",
-            self.local.characters.len()
-        ));
-        ui.text(format!("Preferences: {}", self.prefs_path.display()));
+                format!(
+                    "No visible window titled \\\"{}\\\" found.",
+                    self.prefs.window_title
+                )
+            });
 
-        ui.spacing();
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Updates");
-        ui.text(format!("Version {}", env!("CARGO_PKG_VERSION")));
-        {
-            let state = self
-                .update_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            match &state {
-                UpdateUiState::Checking => ui.text_disabled("Checking for updates..."),
-                UpdateUiState::UpToDate => ui.text_disabled("You're up to date."),
-                UpdateUiState::Available(offer) => {
-                    let size = offer
-                        .size
-                        .map(|bytes| format!(" ({:.1} MB)", bytes as f64 / 1_000_000.0))
-                        .unwrap_or_default();
-                    ui.text(format!("Update available: v{}{size}", offer.version));
+            ui.separator();
+            ui.text_wrapped(format!("Game data: {}", self.data_dir.display()));
+            ui.text(format!(
+                "Catalog records: {}",
+                self.db.as_ref().map(|d| d.records.len()).unwrap_or(0)
+            ));
+            ui.text(format!(
+                "Imported site progress: {}",
+                if self.imported.is_some() {
+                    "loaded"
+                } else {
+                    "not found"
                 }
-                UpdateUiState::Downloading => ui.text_disabled("Downloading update..."),
-                UpdateUiState::Ready(_) => {
-                    ui.text_disabled("Update downloaded and verified.");
-                }
-                UpdateUiState::Failed(error) => {
-                    ui.text_colored([1.0, 0.55, 0.32, 1.0], error.clone());
-                }
-                UpdateUiState::Idle => {}
-            }
-            match &state {
-                UpdateUiState::Available(offer) => {
-                    let offer = offer.clone();
-                    if ui.button("Download update") {
-                        self.download_update(&offer);
+            ));
+            ui.text(format!(
+                "Journal sync records: {}",
+                self.local.characters.len()
+            ));
+            ui.text(format!("Preferences: {}", self.prefs_path.display()));
+        }
+
+        if ui.collapsing_header("Updates", TreeNodeFlags::empty()) {
+            ui.text(format!("Version {}", env!("CARGO_PKG_VERSION")));
+            {
+                let state = self
+                    .update_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match &state {
+                    UpdateUiState::Checking => ui.text_disabled("Checking for updates..."),
+                    UpdateUiState::UpToDate => ui.text_disabled("You're up to date."),
+                    UpdateUiState::Available(offer) => {
+                        let size = offer
+                            .size
+                            .map(|bytes| format!(" ({:.1} MB)", bytes as f64 / 1_000_000.0))
+                            .unwrap_or_default();
+                        ui.text(format!("Update available: v{}{size}", offer.version));
                     }
-                    if let Some(page) = &offer.page {
-                        ui.same_line();
-                        let page = page.clone();
-                        if ui.button("Release page") {
-                            open_url(&page);
+                    UpdateUiState::Downloading => ui.text_disabled("Downloading update..."),
+                    UpdateUiState::Ready(_) => {
+                        ui.text_disabled("Update downloaded and verified.");
+                    }
+                    UpdateUiState::Failed(error) => {
+                        ui.text_colored([1.0, 0.55, 0.32, 1.0], error.clone());
+                    }
+                    UpdateUiState::Idle => {}
+                }
+                match &state {
+                    UpdateUiState::Available(offer) => {
+                        let offer = offer.clone();
+                        if ui.button("Download update") {
+                            self.download_update(&offer);
+                        }
+                        if let Some(page) = &offer.page {
+                            ui.same_line();
+                            let page = page.clone();
+                            if ui.button("Release page") {
+                                open_url(&page);
+                            }
+                        }
+                    }
+                    UpdateUiState::Ready(part) => {
+                        let part = part.clone();
+                        if ui.button("Restart to apply update") {
+                            self.apply_update(&part);
+                        }
+                    }
+                    UpdateUiState::Checking | UpdateUiState::Downloading => {}
+                    _ => {
+                        if ui.button("Check for updates") {
+                            self.check_for_update();
                         }
                     }
                 }
-                UpdateUiState::Ready(part) => {
-                    let part = part.clone();
-                    if ui.button("Restart to apply update") {
-                        self.apply_update(&part);
-                    }
-                }
-                UpdateUiState::Checking | UpdateUiState::Downloading => {}
-                _ => {
-                    if ui.button("Check for updates") {
-                        self.check_for_update();
-                    }
-                }
             }
         }
-
-        ui.spacing();
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Game configuration (read-only)");
-        if let Some(s) = &self.game_saves.settings {
-            ui.text(format!(
-                "Resolution: {}x{} · Mode: {} · Language: {}",
-                s.width.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-                s.height
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-                game_saves::mode_name(s.fullscreen_mode).unwrap_or("unknown"),
-                s.culture.as_deref().unwrap_or("unknown")
-            ));
-            for warning in game_saves::settings_warnings(Some(s)) {
-                ui.text_colored([1.0, 0.55, 0.32, 1.0], warning);
+        if ui.collapsing_header("Game configuration (read-only)", TreeNodeFlags::empty()) {
+            if let Some(s) = &self.game_saves.settings {
+                ui.text(format!(
+                    "Resolution: {}x{} · Mode: {} · Language: {}",
+                    s.width.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                    s.height
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "?".into()),
+                    game_saves::mode_name(s.fullscreen_mode).unwrap_or("unknown"),
+                    s.culture.as_deref().unwrap_or("unknown")
+                ));
+                for warning in game_saves::settings_warnings(Some(s)) {
+                    ui.text_colored([1.0, 0.55, 0.32, 1.0], warning);
+                }
+            } else {
+                ui.text_disabled(
+                    "Game settings save not found. The game files are only read, never modified.",
+                );
             }
-        } else {
-            ui.text_disabled(
-                "Game settings save not found. The game files are only read, never modified.",
-            );
         }
-        ui.spacing();
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Port status");
-        ui.bullet_text("Native Dear ImGui interface and local catalog search are active.");
-        ui.bullet_text("Quest progress and item counts are saved locally.");
-        ui.bullet_text(
-            "Journal OCR sync and live in-game item markers are available from Settings.",
-        );
-        ui.bullet_text("Interactive quest-map rendering and live in-game map tracking are active.");
     }
 
     fn character_picker(&mut self, ui: &Ui) {

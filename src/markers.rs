@@ -86,6 +86,61 @@ pub struct QuestMarker {
     /// RGBA thumbnail of the pin's item/container, drawn next to the marker
     /// when the show-marker-images toggle is on.
     pub image_rgba: Option<(Vec<u8>, u32, u32)>,
+    /// Upcoming stage of a staged quest: drawn grayed out / translucent
+    /// instead of the quest's palette colour.
+    #[serde(default)]
+    pub dimmed: bool,
+}
+
+/// Where the on-screen legends are anchored (Settings). `Default` keeps
+/// the original split: item-badge legend top-right, quest legend
+/// bottom-right. The corner choices stack both legends at that corner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LegendPosition {
+    #[default]
+    #[serde(rename = "default")]
+    Default,
+    #[serde(rename = "top-left")]
+    TopLeft,
+    #[serde(rename = "top-right")]
+    TopRight,
+    #[serde(rename = "bottom-left")]
+    BottomLeft,
+    #[serde(rename = "bottom-right")]
+    BottomRight,
+}
+
+impl LegendPosition {
+    /// Parse the persisted pref string (unknown/empty → `Default`).
+    pub fn from_pref(value: &str) -> Self {
+        match value {
+            "top-left" => Self::TopLeft,
+            "top-right" => Self::TopRight,
+            "bottom-left" => Self::BottomLeft,
+            "bottom-right" => Self::BottomRight,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn as_pref(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::TopLeft => "top-left",
+            Self::TopRight => "top-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Default => "Default (badges top-right, quests bottom-right)",
+            Self::TopLeft => "Top-left",
+            Self::TopRight => "Top-right",
+            Self::BottomLeft => "Bottom-left",
+            Self::BottomRight => "Bottom-right",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,6 +156,9 @@ pub struct MarkerFrame {
     /// Global marker opacity multiplier (0..1), from Settings.
     #[serde(default = "default_one")]
     pub marker_opacity: f32,
+    /// Legend anchor corner(s), from Settings.
+    #[serde(default)]
+    pub legend_position: LegendPosition,
 }
 
 fn default_true() -> bool {
@@ -121,6 +179,7 @@ impl Default for MarkerFrame {
             show_legends: true,
             show_marker_images: false,
             marker_opacity: 1.0,
+            legend_position: LegendPosition::Default,
         }
     }
 }
@@ -262,6 +321,7 @@ mod tests {
             show_legends: true,
             show_marker_images: false,
             marker_opacity: 1.0,
+            legend_position: LegendPosition::TopRight,
         });
         assert_eq!(controller.kind(), MarkerLayerKind::BadgesAndQuests);
         controller.suppress(true);
