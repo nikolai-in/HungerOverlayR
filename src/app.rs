@@ -1632,6 +1632,8 @@ impl App {
             self.prefs.map_pins.push(pin.to_string());
         }
         self.save_prefs();
+        // Refresh the live config so in-game map pins follow immediately.
+        self.live_badges_dirty = true;
     }
 
     /// "Pin on map" bar for item/container detail views (mirrors upstream):
@@ -1696,8 +1698,23 @@ impl App {
 
     fn map(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         self.ensure_map_markers();
+        // Slugs of items still needed by unfinished quests (for the
+        // "Quest items here" pin list below); computed before the
+        // `markers` borrow because keep_map needs &mut self.
+        let needed_slugs: Vec<String> = if self.db.is_some() {
+            self.keep_map()
+                .keys()
+                .filter_map(|p| {
+                    p.strip_prefix("/items/")
+                        .or_else(|| p.strip_prefix("/gathering/"))
+                        .map(|s| s.to_string())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         ui.text_colored([0.96, 0.79, 0.4, 1.0], "Map data and pins");
-        ui.text_wrapped("Quest/item marker data is read from the same captured files as the original overlay. Interactive map rendering and in-game marker placement are in a later milestone.");
+        ui.text_wrapped("Numbered markers are your active quests; gold dots are your Map Pins. Pin quest items below (or from an item's detail view) to mark where to find them, here and on the in-game map.");
         let quest_file = self
             .data_dir
             .join("maps")
@@ -1736,7 +1753,7 @@ impl App {
             }
             drop(combo);
         }
-        let mut pending_unpins: Vec<String> = Vec::new();
+        let mut pending_pin_toggles: Vec<String> = Vec::new();
         if let Some(map) = markers
             .maps
             .iter()
@@ -1908,7 +1925,57 @@ impl App {
                     ui.bullet_text(label);
                     ui.same_line();
                     if ui.small_button(format!("x##unpin-{pin}")) {
-                        pending_unpins.push(pin.clone());
+                        pending_pin_toggles.push(pin.clone());
+                    }
+                }
+            }
+
+            // Quest items findable on this map: pin/unpin them as Map
+            // Pins (gold dots here and on the in-game map).
+            if !needed_slugs.is_empty() {
+                let loot = crate::quest_markers::worth_looting(
+                    markers,
+                    &map.slug,
+                    &needed_slugs,
+                    self.prefs.min_chance,
+                );
+                if !loot.here.is_empty() || !loot.boxes.is_empty() {
+                    ui.separator();
+                    ui.text("Quest items here");
+                    for item in &loot.here {
+                        let pin = crate::quest_markers::item_pin(&item.slug);
+                        ui.bullet_text(format!(
+                            "{} — {} spot{}",
+                            item.label,
+                            item.spots,
+                            if item.spots == 1 { "" } else { "s" }
+                        ));
+                        ui.same_line();
+                        let label = if self.map_pinned(&pin) {
+                            "Unpin"
+                        } else {
+                            "Pin"
+                        };
+                        if ui.small_button(format!("{label}##qpin-{pin}")) {
+                            pending_pin_toggles.push(pin);
+                        }
+                    }
+                    for b in &loot.boxes {
+                        ui.bullet_text(format!(
+                            "{} — for {} ({} spots)",
+                            b.label,
+                            b.items.join(", "),
+                            b.spots
+                        ));
+                        ui.same_line();
+                        let label = if self.map_pinned(&b.ns) {
+                            "Unpin"
+                        } else {
+                            "Pin"
+                        };
+                        if ui.small_button(format!("{label}##qpin-{ns}", ns = b.ns)) {
+                            pending_pin_toggles.push(b.ns.clone());
+                        }
                     }
                 }
             }
@@ -1945,7 +2012,7 @@ impl App {
             "Drop chance filter: {}%",
             (self.prefs.min_chance * 100.0).round()
         ));
-        for pin in pending_unpins {
+        for pin in pending_pin_toggles {
             self.toggle_map_pin(&pin);
         }
     }
