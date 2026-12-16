@@ -52,6 +52,8 @@ pub struct LiveBadgeConfig {
     pub hidden_items: Vec<String>,
     /// Global marker opacity (0..1) from Settings.
     pub marker_opacity: f32,
+    /// Completed objective keys: their spots stop drawing on the map.
+    pub obj_done: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -755,6 +757,7 @@ impl Supervisor {
             bool,
             Vec<String>,
             f32,
+            Vec<String>,
         ),
     ) -> bool {
         self.ensure_maps();
@@ -772,6 +775,7 @@ impl Supervisor {
             _show_images,
             hidden_items,
             marker_opacity,
+            obj_done,
         ) = inputs;
         let hidden: std::collections::HashSet<&str> =
             hidden_items.iter().map(String::as_str).collect();
@@ -864,7 +868,14 @@ impl Supervisor {
                 });
             }
             let numbered = crate::quest_markers::active_quests(Some(data), pinned, tracked, done);
-            for g in crate::quest_markers::markers_for(data, &slug, &numbered, *min_chance, 120.0) {
+            for g in crate::quest_markers::markers_for(
+                data,
+                &slug,
+                &numbered,
+                *min_chance,
+                120.0,
+                obj_done,
+            ) {
                 let (x, y) = to_screen(&transform, g.x, g.y);
                 let label = crate::quest_markers::quest_group_label(data, &g);
                 // Per-item disable (e.g. already collected): skip groups
@@ -1042,6 +1053,7 @@ impl Supervisor {
                 config.show_marker_images,
                 config.hidden_items.clone(),
                 config.marker_opacity,
+                config.obj_done.clone(),
             );
             if !self.process_map_frame(&frame, &map_inputs) {
                 // Maps not ready yet, or the map closed between the check
@@ -1238,6 +1250,7 @@ impl Supervisor {
                 config.show_marker_images,
                 config.hidden_items.clone(),
                 config.marker_opacity,
+                config.obj_done.clone(),
             );
             if self.process_map_frame(&frame, &map_inputs) {
                 return;

@@ -824,6 +824,7 @@ impl App {
             hover_ocr_teach: self.prefs.hover_ocr_teach,
             hidden_items: self.prefs.map_hidden.clone(),
             marker_opacity: self.prefs.marker_opacity,
+            obj_done: character.obj_done.clone(),
         });
         self.live_badges_dirty = false;
     }
@@ -2106,6 +2107,7 @@ impl App {
                                     &numbered,
                                     self.prefs.min_chance,
                                     120.0,
+                                    &character.obj_done,
                                 ) {
                                     // Per-item disable (already collected):
                                     // skip groups resolving to a hidden item.

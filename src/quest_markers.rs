@@ -903,7 +903,9 @@ pub fn markers_for(
     quests: &[NumberedQuest],
     min_chance: f64,
     radius: f64,
+    obj_done: &[String],
 ) -> Vec<QuestMarkerGroup> {
+    let done_set: std::collections::HashSet<&str> = obj_done.iter().map(String::as_str).collect();
     let mut out = Vec::new();
     for q in quests {
         let Some(by_quest) = data.markers.get(map_slug) else {
@@ -912,16 +914,68 @@ pub fn markers_for(
         let Some(spots) = by_quest.get(&q.slug) else {
             continue;
         };
-        // NOTE: no stage gating here. Staged quests can still branch
-        // (e.g. Testing the Waters: collect+inspect per spring, any
-        // order), so hiding future-stage spots on a list-order guess
-        // made live markers disappear. Staging is displayed in the
-        // quest detail view instead (see quest_is_staged helpers).
+        // Hide spots of completed objectives. NOTE: no stage gating -
+        // staged quests can still branch (e.g. Testing the Waters:
+        // collect+inspect per spring, any order), so hiding
+        // future-stage spots on a list-order guess made live markers
+        // disappear. Staging is displayed in the detail view instead.
+        // Pairing: when a quest has equal numbers of collect and
+        // non-collect objectives (collect+inspect pairs per location),
+        // completing one side completes the pair - e.g. ticking the
+        // Jacques collect hides the Jacques inspect spot too.
+        let mut hidden_okeys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        if let Some(info) = data.quests.get(&q.slug) {
+            let collects: Vec<&MapQuestObjective> = info
+                .objectives
+                .iter()
+                .filter(|o| kind_is_collect(o.kind.as_deref()))
+                .collect();
+            let others: Vec<&MapQuestObjective> = info
+                .objectives
+                .iter()
+                .filter(|o| !kind_is_collect(o.kind.as_deref()))
+                .collect();
+            for o in &info.objectives {
+                if o.okey
+                    .as_ref()
+                    .is_some_and(|k| done_set.contains(k.as_str()))
+                {
+                    if let Some(ok) = o.okey.as_deref() {
+                        hidden_okeys.insert(ok);
+                    }
+                }
+            }
+            if !collects.is_empty() && collects.len() == others.len() {
+                for (c, o) in collects.iter().zip(&others) {
+                    let c_done = c
+                        .okey
+                        .as_ref()
+                        .is_some_and(|k| done_set.contains(k.as_str()));
+                    let o_done = o
+                        .okey
+                        .as_ref()
+                        .is_some_and(|k| done_set.contains(k.as_str()));
+                    if c_done {
+                        if let Some(ok) = o.okey.as_deref() {
+                            hidden_okeys.insert(ok);
+                        }
+                    }
+                    if o_done {
+                        if let Some(ok) = c.okey.as_deref() {
+                            hidden_okeys.insert(ok);
+                        }
+                    }
+                }
+            }
+        }
         let mut groups: Vec<QuestMarkerGroup> = Vec::new();
-        for s in spots
-            .iter()
-            .filter(|m| m.chance.is_none_or(|c| c >= min_chance))
-        {
+        for s in spots.iter().filter(|m| {
+            m.chance.is_none_or(|c| c >= min_chance)
+                && !m
+                    .okey
+                    .as_ref()
+                    .is_some_and(|ok| hidden_okeys.contains(ok.as_str()))
+        }) {
             if let Some(g) = groups
                 .iter_mut()
                 .find(|c| c.how == s.how && (c.x - s.x).hypot(c.y - s.y) <= radius)
@@ -1183,6 +1237,7 @@ mod tests {
             ],
             0.1,
             120.0,
+            &[],
         );
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].spots.len(), 2);
@@ -1304,9 +1359,9 @@ mod tests {
         assert!(quest_is_staged(&data.quests["mixed"]));
 
         // Markers are NOT stage-gated (branches like Testing-the-Waters'
-        // per-spring collect+inspect pairs can be done in any order):
-        // every objective's spots draw regardless of obj_done.
-        let m = markers_for(&data, "map1", &numbered, 0.0, 60.0);
+        // per-spring collect+inspect pairs can be done in any order),
+        // but spots of DONE objectives hide.
+        let m = markers_for(&data, "map1", &numbered, 0.0, 60.0, &[]);
         assert_eq!(m.len(), 6);
         for okey in [
             "messenger|discover-a",
@@ -1318,6 +1373,34 @@ mod tests {
                 "missing spots for {okey}"
             );
         }
+        // Done objective hides only its own spots (no stage gating).
+        let m = markers_for(
+            &data,
+            "map1",
+            &numbered,
+            0.0,
+            60.0,
+            &["messenger|discover-a".to_string()],
+        );
+        assert_eq!(m.len(), 5);
+        assert!(!m
+            .iter()
+            .any(|g| g.spots[0].okey.as_deref() == Some("messenger|discover-a")));
+        assert!(m
+            .iter()
+            .any(|g| g.spots[0].okey.as_deref() == Some("messenger|inspect-b")));
+        // Collect+inspect pairing (equal counts): completing the mixed
+        // collect hides its paired discover spot too (and vice versa).
+        let m = markers_for(
+            &data,
+            "map1",
+            &numbered,
+            0.0,
+            60.0,
+            &["mixed|spring".to_string()],
+        );
+        assert_eq!(m.len(), 4);
+        assert!(!m.iter().any(|g| g.quest == "mixed"));
         // Stage helpers still identify the current story step for display.
         assert_eq!(
             current_objective_index(&data.quests["messenger"], &[]),
