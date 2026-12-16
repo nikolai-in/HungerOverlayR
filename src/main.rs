@@ -110,6 +110,7 @@ fn main() {
         }
         Err(error) => {
             eprintln!("Global hotkeys unavailable: {error}");
+            app.set_hotkey_failures(vec![format!("Global hotkeys unavailable: {error}")]);
             None
         }
     };
@@ -310,6 +311,9 @@ fn main() {
                     // hidden) and completed journal syncs.
                     app.poll_live();
                     app.poll_journal_sync();
+                    if let Some(hotkeys) = &hotkeys {
+                        app.set_hotkey_failures(hotkeys.failures());
+                    }
                     if last_game_window_check.elapsed() >= Duration::from_secs(2) {
                         let title = app.game_window_title().to_string();
                         app.set_game_window_found(platform::find_window_title(&title));
@@ -367,6 +371,7 @@ fn main() {
                                 let [mw, mh] = [marker_size.0 as f32, marker_size.1 as f32];
                                 let main_display_size = imgui.io().display_size;
                                 imgui.io_mut().display_size = [mw, mh];
+                                let prev_font_scale = boost_marker_font(&mut imgui, mh);
                                 let marker_ui = imgui.frame();
                                 draw_markers(marker_ui, &frame);
                                 let marker_draw_data = imgui.render();
@@ -375,6 +380,7 @@ fn main() {
                                     take_marker_images(),
                                 );
                                 imgui.io_mut().display_size = main_display_size;
+                                imgui.io_mut().font_global_scale = prev_font_scale;
                                 if let Some(flat_marker_frame) = flat_marker_frame {
                                     let (dest_x, dest_y) = marker_window
                                         .outer_position()
@@ -468,6 +474,7 @@ fn main() {
                                 // frame so the next main frame is unaffected.
                                 let main_display_size = imgui.io().display_size;
                                 imgui.io_mut().display_size = [mw, mh];
+                                let prev_font_scale = boost_marker_font(&mut imgui, mh);
                                 let marker_ui = imgui.frame();
                                 draw_markers(marker_ui, &frame);
                                 let marker_draw_data = imgui.render();
@@ -480,6 +487,7 @@ fn main() {
                                     take_marker_images(),
                                 );
                                 imgui.io_mut().display_size = main_display_size;
+                                imgui.io_mut().font_global_scale = prev_font_scale;
                                 if let Some(flat_marker_frame) = flat_marker_frame {
                                     let (dest_x, dest_y) = marker_window
                                         .outer_position()
@@ -1338,6 +1346,20 @@ fn draw_markers(ui: &imgui::Ui, frame: &hunger_overlay_native::markers::MarkerFr
         });
 }
 
+/// Marker text is drawn in physical display pixels (unlike the panel's
+/// logical coords), so boost the font by display height: at 4K the
+/// panel's font_global_scale (user/hidpi) would render badge text at
+/// half the relative size. Returns the previous scale to restore after
+/// `imgui.render()`.
+fn boost_marker_font(imgui: &mut imgui::Context, marker_h: f32) -> f32 {
+    let prev = imgui.io().font_global_scale;
+    let boost = (marker_h / 1080.0).clamp(1.0, 2.0);
+    if boost != 1.0 {
+        imgui.io_mut().font_global_scale = prev * boost;
+    }
+    prev
+}
+
 /// Colour for a price token by coin initial: copper/silver/gold.
 fn coin_color(coin: char) -> [f32; 4] {
     match coin {
@@ -1720,6 +1742,11 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
 
     let mut platform = WinitPlatform::new(&mut imgui);
     platform.attach_window(imgui.io_mut(), window, HiDpiMode::Rounded);
+    // Rasterise the atlas at hidpi size: font_global_scale is
+    // user_scale/hidpi (see below), which keeps logical text size right
+    // only if glyphs were rasterised at 15*hidpi — at 15px flat, 200%
+    // scaling rendered text at a fixed 15 physical px (tiny on 4K).
+    let font_px = 15.0 * platform.hidpi_factor() as f32;
     // Prefer Segoe UI when available: the embedded default font lacks the
     // ★/✓/≥/— glyphs the UI uses (they rendered as "?"), and Segoe UI itself
     // lacks some symbols (✓) that Segoe UI Symbol provides as a fallback.
@@ -1731,7 +1758,7 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
     {
         font_sources.push(FontSource::TtfData {
             data,
-            size_pixels: 15.0,
+            size_pixels: font_px,
             config: None,
         });
         if let Some(sym) =
@@ -1739,7 +1766,7 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
         {
             font_sources.push(FontSource::TtfData {
                 data: sym,
-                size_pixels: 15.0,
+                size_pixels: font_px,
                 config: Some(imgui::FontConfig {
                     glyph_ranges: imgui::FontGlyphRanges::from_slice(&[
                         0x2013, 0x2014, 0x2022, 0x2022, 0x2265, 0x2265, 0x2605, 0x2605, 0x2713,

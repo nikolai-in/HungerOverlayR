@@ -20,10 +20,16 @@ fn overlap_of(a: Rect, b: Rect) -> (i32, i32) {
 }
 
 pub fn default_bounds(work_area: Rect) -> Rect {
+    // Scale with the work area so a first run on a 4K display (100%
+    // Windows scaling) doesn't open a tiny 360px panel: ~19% of width /
+    // ~48% of height, clamped to sane ranges (1920x1080 -> 360x520,
+    // 3840x2160 -> 720x1040).
+    let width = ((work_area.width as f64 * 0.1875).round() as i32).clamp(360, 720);
+    let height = ((work_area.height as f64 * 0.4815).round() as i32).clamp(520, 1040);
     Rect {
-        width: 360,
-        height: 520,
-        x: work_area.x + work_area.width - 380,
+        width,
+        height,
+        x: work_area.x + work_area.width - width - 20,
         y: work_area.y + 80,
     }
 }
@@ -134,6 +140,27 @@ mod tests {
             pick_bounds(None, &[PRIMARY], PRIMARY),
             default_bounds(PRIMARY)
         );
+        // 3440x1400 work area: ~19% x ~48%, x anchored 20px from the right.
+        let d = default_bounds(PRIMARY);
+        assert_eq!((d.width, d.height, d.x, d.y), (645, 674, 2775, 80));
+        // 4K-sized work area scales the panel up instead of leaving it
+        // at 1080p size; a small display keeps the 360x520 minimums.
+        let uhd = Rect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let d = default_bounds(uhd);
+        assert_eq!((d.width, d.height), (720, 1040));
+        let tiny = Rect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        let d = default_bounds(tiny);
+        assert_eq!((d.width, d.height), (360, 520));
     }
 
     #[test]

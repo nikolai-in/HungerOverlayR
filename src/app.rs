@@ -317,6 +317,8 @@ pub struct App {
     /// Bind capture in progress (action, keys-down snapshot at arm time).
     bind_capture: Option<(BindAction, std::collections::HashSet<u16>)>,
     bindings_dirty: bool,
+    /// Per-bind hotkey registration failures to show in Settings.
+    hotkey_failures: Vec<String>,
     /// Teach-tab store (inbox/learned icon crops under data/icons).
     learn: crate::vision::icon_index::LearnStore,
     teach_query: String,
@@ -421,6 +423,7 @@ impl App {
             journal_sync_state: Arc::new(Mutex::new(JournalSyncUiState::Idle)),
             bind_capture: None,
             bindings_dirty: false,
+            hotkey_failures: Vec::new(),
             learn,
             teach_query: String::new(),
             teach_selected_file: None,
@@ -561,6 +564,12 @@ impl App {
 
     pub fn take_bindings_changed(&mut self) -> bool {
         std::mem::take(&mut self.bindings_dirty)
+    }
+
+    pub fn set_hotkey_failures(&mut self, failures: Vec<String>) {
+        if failures != self.hotkey_failures {
+            self.hotkey_failures = failures;
+        }
     }
 
     fn bind_for(&self, action: BindAction) -> (u32, u32) {
@@ -2142,6 +2151,9 @@ impl App {
                 }
             }
         }
+        for failure in &self.hotkey_failures {
+            ui.text_colored([1.0, 0.55, 0.45, 1.0], failure.clone());
+        }
     }
 
     /// Teach: name inbox crops of icons the matcher could not recognise
@@ -2357,6 +2369,9 @@ impl App {
             }
             let status = self.live_status();
             ui.text_disabled(status.message);
+            ui.text_wrapped(
+                "Tip: the game must be in borderless-windowed or windowed mode — exclusive fullscreen hides overlays and screen capture may deliver no frames.",
+            );
             if self.video_mode {
                 let mut show_preview = self.prefs.video_preview;
                 if ui.checkbox("Show video replay preview", &mut show_preview) {

@@ -159,7 +159,10 @@ mod native {
         ffi::OsString,
         os::windows::ffi::OsStringExt,
         ptr::null_mut,
-        sync::mpsc::{self, SyncSender},
+        sync::{
+            mpsc::{self, SyncSender},
+            Arc, Mutex,
+        },
         thread::{self, JoinHandle},
         time::Duration,
     };
@@ -209,6 +212,10 @@ mod native {
         thread_id: u32,
         thread: Option<JoinHandle<()>>,
         cmd_tx: mpsc::Sender<Vec<KeyBind>>,
+        /// Human-readable per-bind registration failures (updated by the
+        /// hotkey thread on every (re)registration; shown in Settings,
+        /// since stderr is invisible in the GUI build).
+        failures: Arc<Mutex<Vec<String>>>,
     }
 
     impl Hotkeys {
@@ -218,16 +225,19 @@ mod native {
         ) -> Result<Self, String> {
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
             let (cmd_tx, cmd_rx) = mpsc::channel::<Vec<KeyBind>>();
+            let failures = Arc::new(Mutex::new(Vec::new()));
+            let thread_failures = Arc::clone(&failures);
             let initial = binds.to_vec();
             let thread = thread::Builder::new()
                 .name("hunger-overlay-hotkeys".to_string())
-                .spawn(move || hotkey_thread(proxy, ready_tx, cmd_rx, initial))
+                .spawn(move || hotkey_thread(proxy, ready_tx, cmd_rx, initial, thread_failures))
                 .map_err(|e| format!("couldn't start global hotkey thread: {e}"))?;
             match ready_rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(Ok(thread_id)) => Ok(Self {
                     thread_id,
                     thread: Some(thread),
                     cmd_tx,
+                    failures,
                 }),
                 Ok(Err(message)) => {
                     let _ = thread.join();
@@ -238,6 +248,15 @@ mod native {
                     Err(format!("global hotkey thread didn't start: {e}"))
                 }
             }
+        }
+
+        /// Current per-bind registration failures (empty when all bound
+        /// chords registered successfully).
+        pub fn failures(&self) -> Vec<String> {
+            self.failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
 
         /// Replace the registered binds (unregisters all, registers the new
@@ -270,8 +289,9 @@ mod native {
             .collect()
     }
 
-    fn register_binds(binds: &[KeyBind]) -> Vec<i32> {
+    fn register_binds(binds: &[KeyBind], failures: &Arc<Mutex<Vec<String>>>) -> Vec<i32> {
         let mut registered = Vec::new();
+        let mut errs = Vec::new();
         for bind in binds {
             if !bind.is_bound() {
                 continue;
@@ -280,15 +300,18 @@ mod native {
             let ok =
                 unsafe { RegisterHotKey(null_mut(), id, bind.modifiers | MOD_NOREPEAT, bind.vk) };
             if ok == 0 {
-                eprintln!(
-                    "Couldn't register {} (Windows error {}); that bind is inactive.",
+                let msg = format!(
+                    "{} couldn't be registered (Windows error {}) — another app may own it; that bind is inactive",
                     chord_name(bind.modifiers, bind.vk),
                     std::io::Error::last_os_error()
                 );
+                eprintln!("{msg}");
+                errs.push(msg);
             } else {
                 registered.push(id);
             }
         }
+        *failures.lock().unwrap_or_else(|e| e.into_inner()) = errs;
         registered
     }
 
@@ -305,6 +328,7 @@ mod native {
         ready: SyncSender<Result<u32, String>>,
         cmd_rx: mpsc::Receiver<Vec<KeyBind>>,
         initial: Vec<KeyBind>,
+        failures: Arc<Mutex<Vec<String>>>,
     ) {
         let thread_id = unsafe { GetCurrentThreadId() };
         let mut msg = MSG::default();
@@ -313,7 +337,7 @@ mod native {
             let _ = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
         }
 
-        let mut registered = register_binds(&initial);
+        let mut registered = register_binds(&initial, &failures);
         let any_bound = initial.iter().any(|b| b.is_bound());
         if any_bound && registered.is_empty() {
             let _ = ready.send(Err(
@@ -340,7 +364,7 @@ mod native {
                 }
                 if let Some(binds) = latest {
                     unregister_binds(&registered);
-                    registered = register_binds(&binds);
+                    registered = register_binds(&binds, &failures);
                 }
             } else if msg.message == WM_HOTKEY {
                 let event = HOTKEY_IDS
@@ -770,6 +794,10 @@ mod native {
         }
 
         pub fn set_binds(&self, _binds: &[KeyBind]) {}
+
+        pub fn failures(&self) -> Vec<String> {
+            Vec::new()
+        }
     }
 
     pub fn pressed_vks() -> Vec<u16> {
