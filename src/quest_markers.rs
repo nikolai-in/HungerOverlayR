@@ -867,12 +867,34 @@ pub struct QuestMarkerGroup {
     pub spots: Vec<QuestSpot>,
 }
 
+/// Whether a quest's objectives are staged one after another (vs
+/// parallel collect objectives that can be gathered in any order).
+/// Heuristic from the data: multi-objective quests with any
+/// non-Collect step (Discover/Inspect/Talk/Deposit/…) are sequential
+/// chains; all-Collect quests are parallel gathering lists.
+pub fn quest_is_staged(q: &MapQuestInfo) -> bool {
+    q.objectives.len() > 1
+        && q.objectives
+            .iter()
+            .any(|o| o.kind.as_deref() != Some("Collect"))
+}
+
+/// Index of the first not-done objective (the current stage), if any.
+pub fn current_objective_index(q: &MapQuestInfo, obj_done: &[String]) -> Option<usize> {
+    q.objectives.iter().position(|o| {
+        !o.okey
+            .as_ref()
+            .is_some_and(|k| obj_done.iter().any(|d| d == k))
+    })
+}
+
 pub fn markers_for(
     data: &QuestMarkersData,
     map_slug: &str,
     quests: &[NumberedQuest],
     min_chance: f64,
     radius: f64,
+    obj_done: &[String],
 ) -> Vec<QuestMarkerGroup> {
     let mut out = Vec::new();
     for q in quests {
@@ -882,11 +904,20 @@ pub fn markers_for(
         let Some(spots) = by_quest.get(&q.slug) else {
             continue;
         };
+        // Staged quests: only the current stage's spots draw (later
+        // stages unlock once earlier objectives are done).
+        let current_okey: Option<String> = data.quests.get(&q.slug).and_then(|info| {
+            if !quest_is_staged(info) {
+                return None;
+            }
+            let idx = current_objective_index(info, obj_done)?;
+            info.objectives.get(idx).and_then(|o| o.okey.clone())
+        });
         let mut groups: Vec<QuestMarkerGroup> = Vec::new();
-        for s in spots
-            .iter()
-            .filter(|m| m.chance.is_none_or(|c| c >= min_chance))
-        {
+        for s in spots.iter().filter(|m| {
+            m.chance.is_none_or(|c| c >= min_chance)
+                && (current_okey.is_none() || m.okey.as_deref() == current_okey.as_deref())
+        }) {
             if let Some(g) = groups
                 .iter_mut()
                 .find(|c| c.how == s.how && (c.x - s.x).hypot(c.y - s.y) <= radius)
@@ -1148,12 +1179,118 @@ mod tests {
             ],
             0.1,
             120.0,
+            &[],
         );
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].spots.len(), 2);
         assert_eq!(m[0].x, 2025.0);
         assert_eq!(m[0].n, 3);
         assert_eq!(m[1].how, "place");
+    }
+
+    #[test]
+    fn staged_quest_markers_follow_current_objective() {
+        // Discover (stage 1) -> Inspect (stage 2): only the current
+        // stage's spots draw; all-Collect quests stay parallel.
+        let mut quests = BTreeMap::new();
+        quests.insert(
+            "messenger".to_string(),
+            MapQuestInfo {
+                id: "messenger".to_string(),
+                title: "Messenger".to_string(),
+                objectives: vec![
+                    MapQuestObjective {
+                        okey: Some("messenger|discover-a".to_string()),
+                        kind: Some("Discover".to_string()),
+                        ..Default::default()
+                    },
+                    MapQuestObjective {
+                        okey: Some("messenger|inspect-b".to_string()),
+                        kind: Some("Inspect".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        quests.insert(
+            "gatherer".to_string(),
+            MapQuestInfo {
+                id: "gatherer".to_string(),
+                title: "Gatherer".to_string(),
+                objectives: vec![
+                    MapQuestObjective {
+                        okey: Some("gatherer|rag".to_string()),
+                        kind: Some("Collect".to_string()),
+                        ..Default::default()
+                    },
+                    MapQuestObjective {
+                        okey: Some("gatherer|balm".to_string()),
+                        kind: Some("Collect".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let spot = |okey: &str, x: f64| QuestSpot {
+            okey: Some(okey.to_string()),
+            x,
+            y: 0.0,
+            how: "place".to_string(),
+            chance: None,
+            source: None,
+        };
+        let mut markers = BTreeMap::new();
+        markers.insert(
+            "messenger".to_string(),
+            vec![
+                spot("messenger|discover-a", 0.0),
+                spot("messenger|inspect-b", 1000.0),
+            ],
+        );
+        markers.insert(
+            "gatherer".to_string(),
+            vec![spot("gatherer|rag", 0.0), spot("gatherer|balm", 1000.0)],
+        );
+        let data = QuestMarkersData {
+            quests,
+            markers: BTreeMap::from([("map1".to_string(), markers)]),
+            ..Default::default()
+        };
+        let numbered = vec![
+            NumberedQuest {
+                slug: "messenger".to_string(),
+                n: 1,
+            },
+            NumberedQuest {
+                slug: "gatherer".to_string(),
+                n: 2,
+            },
+        ];
+        assert!(quest_is_staged(&data.quests["messenger"]));
+        assert!(!quest_is_staged(&data.quests["gatherer"]));
+
+        // Nothing done: staged quest shows stage 1 only; gatherer shows both.
+        let m = markers_for(&data, "map1", &numbered, 0.0, 60.0, &[]);
+        assert_eq!(m.len(), 3);
+        assert!(m
+            .iter()
+            .any(|g| g.spots[0].okey.as_deref() == Some("messenger|discover-a")));
+        assert!(!m
+            .iter()
+            .any(|g| g.spots[0].okey.as_deref() == Some("messenger|inspect-b")));
+
+        // Stage 1 done: staged quest advances to stage 2 spots.
+        let done1 = vec!["messenger|discover-a".to_string()];
+        let m = markers_for(&data, "map1", &numbered, 0.0, 60.0, &done1);
+        assert_eq!(m.len(), 3);
+        assert!(m
+            .iter()
+            .any(|g| g.spots[0].okey.as_deref() == Some("messenger|inspect-b")));
+        assert!(!m
+            .iter()
+            .any(|g| g.spots[0].okey.as_deref() == Some("messenger|discover-a")));
     }
 
     #[test]

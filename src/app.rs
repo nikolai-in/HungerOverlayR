@@ -824,6 +824,7 @@ impl App {
             hover_ocr_teach: self.prefs.hover_ocr_teach,
             hidden_items: self.prefs.map_hidden.clone(),
             marker_opacity: self.prefs.marker_opacity,
+            obj_done: character.obj_done.clone(),
         });
         self.live_badges_dirty = false;
     }
@@ -1127,7 +1128,7 @@ impl App {
                     .map(|q| q.id.clone())
                     .collect();
             let standalone = record.record_type.as_deref() == Some("Standalone");
-            let priority = Self::quest_priority_label(
+            let priority = Self::quest_status_label(
                 &record.id,
                 &pinned_ids,
                 &available_ids,
@@ -1160,15 +1161,42 @@ impl App {
             self.ensure_map_markers();
             ui.spacing();
             ui.text_colored([0.6, 0.8, 1.0, 1.0], "Objectives");
+            // Staged quests (any non-Collect step): objectives unlock in
+            // list order. All-Collect quests are parallel gathering.
+            let staged = record.objectives.len() > 1
+                && record
+                    .objectives
+                    .iter()
+                    .any(|o| o.kind.as_deref() != Some("Collect"));
+            let obj_done_keys: Vec<String> = self
+                .current_character()
+                .map(|c| c.obj_done.clone())
+                .unwrap_or_default();
+            let current_stage = if staged {
+                record
+                    .objectives
+                    .iter()
+                    .position(|o| !o.key.as_ref().is_some_and(|k| obj_done_keys.contains(k)))
+            } else {
+                None
+            };
+            if staged {
+                ui.text_disabled(
+                    "Staged quest: complete each step in order — map markers follow the current stage.",
+                );
+            }
             for (i, o) in record.objectives.iter().enumerate() {
                 let done = self
                     .current_character()
                     .is_some_and(|c| o.key.as_ref().is_some_and(|k| c.obj_done.contains(k)));
+                let is_current = staged && current_stage == Some(i);
+                let is_future = staged && current_stage.is_some_and(|cur| i > cur);
                 // Real checkbox instead of literal "[ ]"/"[x]" text;
                 // toggling persists locally (and unticks imported dones).
+                // Future stages are locked until earlier steps complete.
                 let mut done_now = done;
                 let changed = {
-                    let _disabled = ui.begin_disabled(o.key.is_none());
+                    let _disabled = ui.begin_disabled(o.key.is_none() || is_future);
                     ui.checkbox(format!("##objective-{i}"), &mut done_now)
                 };
                 if changed {
@@ -1181,14 +1209,29 @@ impl App {
                     }
                 }
                 ui.same_line();
-                ui.text(format!(
-                    "{}{}",
-                    o.text,
-                    o.kind
-                        .as_deref()
-                        .map(|k| format!("  ({k})"))
-                        .unwrap_or_default()
-                ));
+                let kind_suffix = o
+                    .kind
+                    .as_deref()
+                    .map(|k| format!("  ({k})"))
+                    .unwrap_or_default();
+                if is_future {
+                    ui.text_disabled(format!(
+                        "Stage {}: {}{} (locked)",
+                        i + 1,
+                        o.text,
+                        kind_suffix
+                    ));
+                } else if staged {
+                    ui.text(format!(
+                        "Stage {}: {}{}{}",
+                        i + 1,
+                        o.text,
+                        kind_suffix,
+                        if is_current { " — current stage" } else { "" }
+                    ));
+                } else {
+                    ui.text(format!("{}{}", o.text, kind_suffix));
+                }
                 if let Some(best) = &o.best {
                     let label = best.name.as_deref().unwrap_or("Best source");
                     if let Some(href) = &best.href {
@@ -1561,7 +1604,7 @@ impl App {
             ui.text_disabled("None.");
             return;
         }
-        for (pos, &idx) in rows.iter().enumerate() {
+        for &idx in rows {
             // The same quest can appear in several sections at once (e.g.
             // pinned *and* available): scope every widget in the row to
             // this section+record so their IDs can't collide (ImGui
@@ -1592,13 +1635,7 @@ impl App {
             // dead while the row still opened the quest detail).
             // Suppress the selection when a button fired, as a belt-and-
             // braces guard.
-            // Priority rank prefix in the Pinned section (pin order =
-            // marker numbering order).
-            let row_label = if section == "pinned" {
-                format!("#{} {}##quest-{}", pos + 1, q.title, q.id)
-            } else {
-                format!("{}##quest-{}", q.title, q.id)
-            };
+            let row_label = format!("{}##quest-{}", q.title, q.id);
             let mut row_clicked = ui
                 .selectable_config(row_label)
                 .flags(SelectableFlags::ALLOW_OVERLAP)
@@ -2075,6 +2112,7 @@ impl App {
                                     &numbered,
                                     self.prefs.min_chance,
                                     120.0,
+                                    &character.obj_done,
                                 ) {
                                     // Per-item disable (already collected):
                                     // skip groups resolving to a hidden item.
@@ -3027,11 +3065,10 @@ impl App {
         self.save_prefs();
     }
 
-    /// Display priority for a quest: pinned order first, then
-    /// availability (prerequisites met), then locked/repeatable state.
-    /// There is no explicit priority field in the game data, so this is
-    /// derived from pin order + prerequisite availability.
-    fn quest_priority_label(
+    /// Quest status for the detail bar (quests themselves are not
+    /// ordered by priority). Staged quests additionally show their
+    /// current stage in the Objectives list.
+    fn quest_status_label(
         id: &str,
         pinned: &[String],
         available: &[String],
@@ -3041,20 +3078,20 @@ impl App {
         if done.iter().any(|d| d == id) {
             return "Done".to_string();
         }
-        if let Some(pos) = pinned.iter().position(|p| p == id) {
-            return format!("Priority #{} — pinned", pos + 1);
+        if pinned.iter().any(|p| p == id) {
+            return "Pinned quest".to_string();
         }
         if available.iter().any(|a| a == id) {
             return if standalone {
-                "Priority: available (repeatable)".to_string()
+                "Available (repeatable)".to_string()
             } else {
-                "Priority: available now".to_string()
+                "Available now".to_string()
             };
         }
         if standalone {
-            "Priority: repeatable".to_string()
+            "Repeatable".to_string()
         } else {
-            "Priority: locked (prerequisite incomplete)".to_string()
+            "Locked (prerequisite incomplete)".to_string()
         }
     }
 
@@ -3216,27 +3253,27 @@ mod tests {
         let available = vec!["c".to_string()];
         let done = vec!["d".to_string()];
         assert_eq!(
-            App::quest_priority_label("b", &pinned, &available, &done, false),
-            "Priority #1 — pinned"
+            App::quest_status_label("b", &pinned, &available, &done, false),
+            "Pinned quest"
         );
         assert_eq!(
-            App::quest_priority_label("a", &pinned, &available, &done, false),
-            "Priority #2 — pinned"
+            App::quest_status_label("a", &pinned, &available, &done, false),
+            "Pinned quest"
         );
         assert_eq!(
-            App::quest_priority_label("c", &pinned, &available, &done, false),
-            "Priority: available now"
+            App::quest_status_label("c", &pinned, &available, &done, false),
+            "Available now"
         );
         assert_eq!(
-            App::quest_priority_label("c", &pinned, &available, &done, true),
-            "Priority: available (repeatable)"
+            App::quest_status_label("c", &pinned, &available, &done, true),
+            "Available (repeatable)"
         );
         assert_eq!(
-            App::quest_priority_label("x", &pinned, &available, &done, false),
-            "Priority: locked (prerequisite incomplete)"
+            App::quest_status_label("x", &pinned, &available, &done, false),
+            "Locked (prerequisite incomplete)"
         );
         assert_eq!(
-            App::quest_priority_label("d", &pinned, &available, &done, false),
+            App::quest_status_label("d", &pinned, &available, &done, false),
             "Done"
         );
     }
