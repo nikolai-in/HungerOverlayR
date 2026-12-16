@@ -274,11 +274,20 @@ impl LearnStore {
     /// check add_unknown performs), for attaching hover suggestions to
     /// crops that were already collected.
     pub fn known_file_for(&mut self, png: &[u8]) -> Option<String> {
+        self.known_file_for_threshold(png, SAME)
+    }
+
+    /// Like `known_file_for` with a caller threshold. Hover-OCR uses a
+    /// loose threshold: the crop it holds is the highlighted variant,
+    /// which scores below SAME against the resting crop of the same
+    /// icon, so the canonical (unhighlighted) inbox file is found
+    /// without admitting a second, highlighted duplicate.
+    pub fn known_file_for_threshold(&mut self, png: &[u8], threshold: f64) -> Option<String> {
         let fp = fingerprint_png(png)?;
         let all = self.ensure_loaded();
         for (key, known) in all.iter() {
-            if score(&fp.vec, &known.vec, &known.w) >= SAME
-                || score(&known.vec, &fp.vec, &fp.w) >= SAME
+            if score(&fp.vec, &known.vec, &known.w) >= threshold
+                || score(&known.vec, &fp.vec, &fp.w) >= threshold
             {
                 if let Some(file) = key.strip_prefix("inbox/") {
                     return Some(file.to_string());

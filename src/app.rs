@@ -2961,7 +2961,7 @@ impl App {
                 }
                 if ui.is_item_hovered() {
                     ui.tooltip_text(
-                    "Hover an unrecognised item in-game: its tooltip name is OCR-read and suggested in the Teach tab for one-click confirmation.",
+                    "While an inventory screen is open, hover an unrecognised item: its tooltip name is OCR-read (twice, for stability) and either taught directly on an exact read or suggested in the Teach tab. The resting icon is named once you move the cursor off it.",
                 );
                 }
                 let status = self.live_status();

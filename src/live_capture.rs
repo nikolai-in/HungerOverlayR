@@ -17,11 +17,13 @@ use crate::{
     keep::{badge_for, ItemBadge as KeepItemBadge, MarkerKinds},
     markers::{BadgeKind, ItemBadge, MarkerController, MarkerFrame, QuestMarker},
     vision::{
-        icon_index::{augment_learned, load_icon_index, IconIndex, LearnStore},
+        icon_index::{
+            augment_learned, fingerprint_png, load_icon_index, Fingerprint, IconIndex, LearnStore,
+        },
         image::{sample_box, Frame as VisionFrame},
         map_locate::{prepare_map, to_screen, PreparedMap},
         map_track::{MapTracker, TrackStep},
-        matching::{icon_box, looks_empty, N},
+        matching::{icon_box, looks_empty, score, N},
         recognise::{CellStatus, PartialRegion, RecognisedCell, Recogniser},
         screen::RegionRect,
     },
@@ -56,6 +58,36 @@ pub struct LiveBadgeConfig {
     pub marker_opacity: f32,
     /// Completed objective keys: their spots stop drawing on the map.
     pub obj_done: Vec<String>,
+}
+
+/// Loose fingerprint similarity for matching a hovered (highlighted)
+/// crop against resting crops / pending reads. Correlations between the
+/// same icon highlighted vs resting land below the inbox dedupe
+/// threshold (SAME = 0.93) but well above this.
+const HOVER_MATCH: f64 = 0.80;
+/// How long a hover-OCR read stays pending waiting for the cursor to
+/// leave the cell (so the resting crop can be collected and named).
+const PENDING_TTL: Duration = Duration::from_secs(600);
+
+/// A hover-OCR name read while the cursor highlighted the cell, whose
+/// canonical (resting) crop is not in the Teach inbox yet. Applied by
+/// `collect_unknowns` when the steady resting crop is collected:
+/// exact reads label it, weaker reads attach it as a suggestion.
+/// The highlighted crop itself is never taught directly — its
+/// fingerprint stops matching once the highlight goes away.
+#[derive(Clone)]
+struct PendingTeach {
+    path: String,
+    fingerprint: Fingerprint,
+    exact: bool,
+    at: Instant,
+}
+
+impl PendingTeach {
+    fn matches(&self, fp: &Fingerprint) -> bool {
+        score(&fp.vec, &self.fingerprint.vec, &self.fingerprint.w) >= HOVER_MATCH
+            || score(&self.fingerprint.vec, &fp.vec, &fp.w) >= HOVER_MATCH
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +221,8 @@ impl LiveCapture {
                     collect_seen: HashMap::new(),
                     hover_attempted: HashMap::new(),
                     last_hover_ocr: None,
+                    hover_reads: HashMap::new(),
+                    pending_teach: Vec::new(),
                     item_titles: None,
                     capture_control: None,
                     game_window: None,
@@ -385,6 +419,11 @@ struct Supervisor {
     /// Hover-OCR state: attempted cell keys, last OCR time, lazy titles.
     hover_attempted: HashMap<String, Instant>,
     last_hover_ocr: Option<Instant>,
+    /// Last OCR read per cell key (path + time); a name must be read
+    /// twice in a row before it teaches/suggests (stability check).
+    hover_reads: HashMap<String, (String, Instant)>,
+    /// Hover reads waiting for the resting (unhighlighted) crop.
+    pending_teach: Vec<PendingTeach>,
     item_titles: Option<Vec<(String, String)>>,
     capture_control: Option<CaptureHandle>,
     game_window: Option<GameWindow>,
@@ -1203,18 +1242,40 @@ impl Supervisor {
         // crop fingerprints consistently with the square sampling the
         // matcher uses, which is how weapon slots become teachable.
         if result.open && config.collect_unknowns {
-            collect_unknowns(
+            // `result.open` is the menu_open back-button-box check: it
+            // covers every inventory-like screen (inventory, stash,
+            // workbench, loot containers…), not just one of them. The
+            // cursor position lets collection skip highlighted cells.
+            let cursor = self
+                .game_window
+                .as_ref()
+                .and_then(|w| cursor_in_game_frame(w, frame.width, frame.height));
+            let taught = collect_unknowns(
                 &mut self.learn,
                 &mut self.collect_seen,
+                &mut self.pending_teach,
+                cursor,
                 &frame,
                 &result.cells,
             );
+            if !taught.is_empty() {
+                if let Some(mut idx) = load_icon_index(&self.data_dir) {
+                    augment_learned(&mut idx, &self.data_dir);
+                    self.index = Some(idx);
+                    self.recogniser = Some(Recogniser::new(600));
+                }
+                if hover_perf_enabled() {
+                    eprintln!("[hover-ocr] applied pending teaches: {taught:?}");
+                }
+            }
         }
         if result.open && config.hover_ocr_teach && self.video_path.is_none() {
             maybe_hover_ocr_teach(
                 &mut self.learn,
                 &mut self.hover_attempted,
                 &mut self.last_hover_ocr,
+                &mut self.hover_reads,
+                &mut self.pending_teach,
                 &mut self.item_titles,
                 &mut self.index,
                 &mut self.recogniser,
@@ -1676,14 +1737,25 @@ fn changed_share(a: &[u8], b: &[u8]) -> f64 {
 /// looked the same for STEADY_SCANS scans (no tooltip/animation over
 /// them), each only once. Port of upstream capture.js collectUnknown,
 /// except wide cells are collected too (see call site).
+///
+/// Cells under the cursor are skipped: their highlighted crop differs
+/// from the resting icon (duplicate inbox variants, and fingerprints
+/// that stop matching once the highlight goes away). A steady resting
+/// crop matching a pending hover read is named immediately (labelled
+/// for exact reads, suggested otherwise). Returns item paths that were
+/// auto-taught, so the caller can reload the matcher index.
 fn collect_unknowns(
     learn: &mut LearnStore,
     seen: &mut HashMap<String, u8>,
+    pending: &mut Vec<PendingTeach>,
+    cursor: Option<(f32, f32)>,
     frame: &OwnedFrame,
     cells: &[RecognisedCell],
-) {
+) -> Vec<String> {
     const STEADY_SCANS: u8 = 3;
     const SENT: u8 = u8::MAX;
+    pending.retain(|p| p.at.elapsed() < PENDING_TTL);
+    let mut taught = Vec::new();
     let mut now: HashSet<String> = HashSet::new();
     for cell in cells {
         if cell.status != CellStatus::Unknown {
@@ -1694,6 +1766,18 @@ fn collect_unknowns(
         if cell_looks_empty(frame, cell) {
             continue;
         }
+        // Cursor on the cell: highlighted variant — wait for the
+        // resting crop (hover OCR handles naming in the meantime).
+        // Not inserted into `now`, so its steady counter restarts.
+        if let Some((cx, cy)) = cursor {
+            if cx >= cell.cell.x as f32
+                && cx < (cell.cell.x + cell.cell.w) as f32
+                && cy >= cell.cell.y as f32
+                && cy < (cell.cell.y + cell.cell.h) as f32
+            {
+                continue;
+            }
+        }
         let Some(key) = &cell.key else { continue };
         now.insert(key.clone());
         if seen.get(key) == Some(&SENT) {
@@ -1701,7 +1785,30 @@ fn collect_unknowns(
         }
         let n = seen.get(key).copied().unwrap_or(0) + 1;
         if n >= STEADY_SCANS {
-            send_crop(learn, frame, cell);
+            if let Some(png) = crop_cell_png(frame, cell) {
+                let hit = fingerprint_png(&png)
+                    .and_then(|fp| pending.iter().position(|p| p.matches(&fp)));
+                match hit {
+                    Some(pos) => {
+                        let p = pending.remove(pos);
+                        let file = learn
+                            .add_unknown(&png)
+                            .or_else(|| learn.known_file_for(&png));
+                        if let Some(file) = file {
+                            if p.exact {
+                                if learn.label(&file, &p.path).is_ok() {
+                                    taught.push(p.path.clone());
+                                }
+                            } else {
+                                learn.set_suggestion(&file, &p.path);
+                            }
+                        }
+                    }
+                    None => {
+                        learn.add_unknown(&png);
+                    }
+                }
+            }
             seen.insert(key.clone(), SENT);
         } else {
             seen.insert(key.clone(), n);
@@ -1711,6 +1818,7 @@ fn collect_unknowns(
     if seen.len() > 2000 {
         seen.clear();
     }
+    taught
 }
 
 /// PNG bytes of one cell's icon box (the same centred square the matcher
@@ -1739,13 +1847,6 @@ fn crop_cell_png(frame: &OwnedFrame, cell: &RecognisedCell) -> Option<Vec<u8>> {
         .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
         .ok()?;
     Some(png)
-}
-
-/// Crop one cell into the Teach inbox via the learn store (deduped there).
-fn send_crop(learn: &mut LearnStore, frame: &OwnedFrame, cell: &RecognisedCell) {
-    if let Some(png) = crop_cell_png(frame, cell) {
-        learn.add_unknown(&png);
-    }
 }
 
 /// Cursor position in frame coordinates (screen cursor − game window
@@ -1786,6 +1887,43 @@ fn cell_looks_empty(frame: &OwnedFrame, cell: &RecognisedCell) -> bool {
 /// 2-slot cells: the cursor can sit up to ~164px right of the tooltip's
 /// left edge, outside a cursor-relative crop (measured on HungerStash:
 /// Auster's name at x=243 with its cell spanning x=219..381).
+/// Tooltip width/height in px at this frame height (1080p reference).
+fn tooltip_extents(frame_h: usize) -> (i32, i32) {
+    let scale = frame_h as f64 / 1080.0;
+    (
+        (460.0 * scale).round() as i32,
+        (340.0 * scale).round() as i32,
+    )
+}
+
+/// Keep only OCR lines whose centre lands in a real tooltip rect for
+/// this cell (normal: right/down of the cell's top-left; flipped:
+/// left/up of its bottom-right). The union crop is much larger than
+/// either rect and includes gameplay beside/behind the panel; without
+/// this filter that world text could false-match an item title.
+fn lines_in_tooltip_zone(
+    lines: &[crate::journal::OcrLine],
+    crop_origin: (u32, u32),
+    cell: &crate::vision::grid::Cell,
+    frame_h: usize,
+) -> Vec<crate::journal::OcrLine> {
+    let (tw, th) = tooltip_extents(frame_h);
+    let (cx, cy, cw, ch) = (cell.x as i32, cell.y as i32, cell.w as i32, cell.h as i32);
+    let in_zone = |x: i32, y: i32| {
+        (x >= cx && x <= cx + tw && y >= cy && y <= cy + th)
+            || (x >= cx + cw - tw && x <= cx + cw && y >= cy + ch - th && y <= cy + ch)
+    };
+    lines
+        .iter()
+        .filter(|l| {
+            let x = l.x + crop_origin.0 as i32 + l.w / 2;
+            let y = l.y + crop_origin.1 as i32 + l.h / 2;
+            in_zone(x, y)
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn tooltip_rect_for_cell(
     frame_w: usize,
     frame_h: usize,
@@ -1795,10 +1933,10 @@ pub fn tooltip_rect_for_cell(
     // cell's left edge extending right/down normally, but flips them
     // left/above near the right/bottom screen edges (e.g. toolbelt in
     // the bottom-right corner). One tooltip is on screen at a time, so
-    // the larger union crop is safe for OCR matching.
-    let scale = frame_h as f64 / 1080.0;
-    let tw = (460.0 * scale).round() as i32;
-    let th = (340.0 * scale).round() as i32;
+    // the larger union crop is safe for OCR matching — and
+    // `lines_in_tooltip_zone` discards lines outside the two real
+    // tooltip rects, so world text in the union doesn't false-match.
+    let (tw, th) = tooltip_extents(frame_h);
     let x0 = (cell.x as i32 - tw).max(0);
     let y0 = (cell.y as i32 - th).max(0);
     let x1 = (cell.x as i32 + cell.w as i32 + tw).min(frame_w as i32);
@@ -1840,8 +1978,12 @@ fn hover_perf_enabled() -> bool {
 }
 
 /// Tooltip crop anchored at the hovered cell, written to a temp PNG
-/// for OCR.
-fn tooltip_png_path(frame: &OwnedFrame, cell: &crate::vision::grid::Cell) -> Option<PathBuf> {
+/// for OCR. Returns the path and the crop's frame origin (needed to
+/// map OCR line boxes back to frame coordinates for zone filtering).
+fn tooltip_png_path(
+    frame: &OwnedFrame,
+    cell: &crate::vision::grid::Cell,
+) -> Option<(PathBuf, (u32, u32))> {
     let (x0, y0, w, h) = tooltip_rect_for_cell(frame.width, frame.height, cell)?;
     let img = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
         frame.width as u32,
@@ -1849,27 +1991,36 @@ fn tooltip_png_path(frame: &OwnedFrame, cell: &crate::vision::grid::Cell) -> Opt
         frame.data.clone(),
     )?;
     let crop = image::DynamicImage::ImageRgba8(img).crop_imm(x0, y0, w, h);
-    let path = std::env::temp_dir().join(format!(
-        "hunger-hover-{}-{}.png",
-        std::process::id(),
-        Instant::now().elapsed().as_millis()
-    ));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path =
+        std::env::temp_dir().join(format!("hunger-hover-{}-{now_ms}.png", std::process::id()));
     crop.save(&path).ok()?;
-    Some(path)
+    Some((path, (x0, y0)))
 }
 
 /// Hover naming: when the cursor sits on an unrecognised cell, OCR the
 /// tooltip near it and match the read name against known item titles.
-/// Exact reads (>= 0.99 similarity) are taught immediately (crop -->
-/// learned + index reload, so badges/prices appear); weaker matches
-/// become a suggestion on the cell's Teach crop for one-click
-/// confirmation. Throttled (OCR spawns PowerShell); failed attempts
-/// (tooltip not rendered yet) retry on the next hover beat.
+/// The caller only invokes this while an inventory-like screen is open
+/// (menu_open back-button box: inventory/stash/workbench/loot…), lines
+/// are filtered to the cell's tooltip zones, and a name must be read
+/// twice in a row before it acts. Confirmed reads attach to the
+/// resting inbox crop found by loose fingerprint match (taught
+/// immediately at >= 0.99 + index reload, suggested otherwise); when
+/// no resting crop exists yet the read is parked as pending and
+/// applied by steady collection once the cursor leaves the cell —
+/// the highlighted crop itself is never taught (its fingerprint stops
+/// matching the resting icon). Throttled (OCR spawns PowerShell);
+/// failed attempts (tooltip not rendered yet) retry next hover beat.
 #[allow(clippy::too_many_arguments)]
 fn maybe_hover_ocr_teach(
     learn: &mut LearnStore,
     attempted: &mut HashMap<String, Instant>,
     last_ocr: &mut Option<Instant>,
+    reads: &mut HashMap<String, (String, Instant)>,
+    pending: &mut Vec<PendingTeach>,
     item_titles: &mut Option<Vec<(String, String)>>,
     index: &mut Option<IconIndex>,
     recogniser: &mut Option<Recogniser>,
@@ -1906,11 +2057,26 @@ fn maybe_hover_ocr_teach(
     {
         return;
     }
-    attempted.insert(key, Instant::now());
+    attempted.insert(key.clone(), Instant::now());
     if attempted.len() > 2000 {
         attempted.clear();
     }
     *last_ocr = Some(Instant::now());
+    pending.retain(|p| p.at.elapsed() < PENDING_TTL);
+
+    // The held crop (highlighted variant) + its fingerprint. Dedup by
+    // icon, not just cell key: the same item re-hovered elsewhere
+    // (scroll/relayout changes the key) must not re-OCR once a resting
+    // crop for it already carries a suggestion.
+    let crop_png = crop_cell_png(frame, cell);
+    let crop_fp = crop_png.as_deref().and_then(fingerprint_png);
+    if let Some(png) = &crop_png {
+        if let Some(file) = learn.known_file_for_threshold(png, HOVER_MATCH) {
+            if learn.suggestion(&file).is_some() {
+                return;
+            }
+        }
+    }
 
     // Lazily load (title, path) pairs for items/gathering from db.json.
     if item_titles.is_none() {
@@ -1926,11 +2092,14 @@ fn maybe_hover_ocr_teach(
     let Some(titles) = item_titles.as_ref() else {
         return;
     };
-    let Some(png_path) = tooltip_png_path(frame, &cell.cell) else {
+    let Some((png_path, origin)) = tooltip_png_path(frame, &cell.cell) else {
         return;
     };
     let lines = crate::ocr::ocr_png(&png_path).unwrap_or_default();
     let _ = std::fs::remove_file(&png_path);
+    // Discard gameplay/world text elsewhere in the union crop: only
+    // lines inside this cell's tooltip zones may name the item.
+    let lines = lines_in_tooltip_zone(&lines, origin, &cell.cell, frame.height);
     let matched = best_title_match_scored(&lines, titles);
     if hover_perf_enabled() {
         eprintln!(
@@ -1944,16 +2113,27 @@ fn maybe_hover_ocr_teach(
         );
     }
     let Some((score, path)) = matched else {
+        reads.remove(&key);
         return;
     };
-    if let Some(crop_png) = crop_cell_png(frame, cell) {
-        let file = learn
-            .add_unknown(&crop_png)
-            .or_else(|| learn.known_file_for(&crop_png));
-        if let Some(file) = file {
+    // Stability: the same name must be read twice in a row (first
+    // attempts land while the tooltip is still rendering, and
+    // transient text must not teach). The next hover beat confirms.
+    let confirmed = reads
+        .get(&key)
+        .is_some_and(|(p, t)| *p == path && t.elapsed() < Duration::from_secs(15));
+    if !confirmed {
+        reads.insert(key.clone(), (path, Instant::now()));
+        return;
+    }
+    reads.remove(&key);
+    let Some(png) = crop_png else { return };
+    match learn.known_file_for_threshold(&png, HOVER_MATCH) {
+        Some(file) => {
             if score >= 0.99 {
-                // Exact read: teach immediately and reload the matcher
-                // so this item badges/prices from the next scan.
+                // Exact read on the resting crop: teach it and reload
+                // the matcher so this item badges/prices from the
+                // next scan.
                 if learn.label(&file, &path).is_ok() {
                     if let Some(mut idx) = load_icon_index(data_dir) {
                         augment_learned(&mut idx, data_dir);
@@ -1966,6 +2146,27 @@ fn maybe_hover_ocr_teach(
                 }
             } else {
                 learn.set_suggestion(&file, &path);
+            }
+        }
+        None => {
+            // No resting crop in the inbox yet: park the read. Steady
+            // collection applies it to the unhighlighted crop it takes
+            // after the cursor leaves this cell.
+            if let Some(fp) = crop_fp {
+                if !pending.iter().any(|p| p.path == path && p.matches(&fp)) {
+                    pending.push(PendingTeach {
+                        path: path.clone(),
+                        fingerprint: fp,
+                        exact: score >= 0.99,
+                        at: Instant::now(),
+                    });
+                    if pending.len() > 32 {
+                        pending.remove(0);
+                    }
+                }
+            }
+            if hover_perf_enabled() {
+                eprintln!("[hover-ocr] pending {path} (score {score:.2})");
             }
         }
     }
@@ -2356,6 +2557,55 @@ mod tests {
             Some("/items/leather-helmet")
         );
         assert_eq!(best_title_match(&[], &titles), None);
+    }
+
+    #[test]
+    fn tooltip_zone_filter_keeps_only_real_tooltip_lines() {
+        use crate::vision::grid::Cell;
+        // Cell at (500,400) 80x80 on 1080p; union crop origin (40,60):
+        // x0 = 500-460, y0 = 400-340.
+        let cell = Cell {
+            x: 500,
+            y: 400,
+            w: 80,
+            h: 80,
+            wide: false,
+        };
+        let origin = (40, 60);
+        let line = |text: &str, fx: i32, fy: i32| crate::journal::OcrLine {
+            text: text.to_string(),
+            // Crop coords for a box centred at frame (fx, fy).
+            x: fx - origin.0 as i32 - 10,
+            y: fy - origin.1 as i32 - 5,
+            w: 20,
+            h: 10,
+        };
+        let lines = vec![
+            // Normal tooltip zone (right/down of cell top-left).
+            line("tooltip-name", 560, 450),
+            // Flipped tooltip zone (left/up of cell bottom-right).
+            line("flipped-name", 200, 200),
+            // Gameplay text far from both zones.
+            line("world-sign", 60, 80),
+            line("hud-text", 1500, 900),
+        ];
+        let kept: Vec<String> = lines_in_tooltip_zone(&lines, origin, &cell, 1080)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(kept, ["tooltip-name", "flipped-name"]);
+        // Pending reads match their own fingerprint loosely.
+        let fp = Fingerprint {
+            vec: (0..N * N * 3).map(|i| (i % 251) as f32).collect(),
+            w: vec![1.0; N * N],
+        };
+        let pending = PendingTeach {
+            path: "/items/x".to_string(),
+            fingerprint: fp.clone(),
+            exact: true,
+            at: Instant::now(),
+        };
+        assert!(pending.matches(&fp));
     }
 
     #[test]
