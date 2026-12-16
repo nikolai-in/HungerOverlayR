@@ -10,7 +10,7 @@ The native app now loads the existing local `data/db.json` and provides:
 - Search across the game catalog with category filters, image thumbnails, and record detail views.
 - Per-character quest progress from imported site progress and read-only game save files.
 - Local quest done/pin controls and Items-to-Keep counts with editable carried stock.
-- A map-data status view with captured map-image previews.
+- An interactive Map tab (quest markers, gold Map Pins, per-item pin/hide, drop-chance filter, zoom/pan) plus live in-game map tracking that places the same markers over the game's own map screen.
 - Persistent local preferences, window bounds, font scale, and opacity.
 - Resizable `300×360` minimum native overlay window with no fixed maximum size.
 - Transparent, borderless, always-on-top native panel that can be dragged by its header and resized from its borders/corners.
@@ -24,7 +24,8 @@ The native app now loads the existing local `data/db.json` and provides:
 
 Core Rust modules also cover map-response indexing, map/quest spot data, item icon recognition,
 Journal text matching, Windows OCR integration, live Windows frame capture, marker state, and
-updater version selection. Interactive map rendering and release packaging remain.
+updater version selection. Interactive map rendering, in-game map tracking, recording-driven
+performance validation, and Windows release packaging (zip/exe + in-app self-update) are done.
 
 The intended safety model stays the same as the original: an ordinary topmost window, no process
 injection, no DLL loading into the game, and no game-memory reads.
@@ -91,8 +92,8 @@ cargo test --release --test video_pipeline -- --ignored --nocapture
 cargo run --release --example perf_replay -- stash   # or: maps
 ```
 
-The initial target is Windows. Borderless-windowed mode will be needed for an overlay to appear
-above the game once the native overlay/window integration is implemented.
+The initial target is Windows. The game must run in borderless-windowed or windowed mode for the
+overlay and screen capture to appear above it (exclusive fullscreen hides both).
 
 ## Porting plan
 
@@ -102,7 +103,7 @@ above the game once the native overlay/window integration is implemented.
 4. [x] Add exact-title window discovery, global hotkeys, and click-through behavior.
 5. [x] Port font, opacity, transparent movable/resizable panel behavior, bounds persistence, OCR matching, and marker state.
 6. [x] Connect icon recognition and the second marker window to live frame capture.
-7. [ ] Finish interactive map rendering, performance validation, and Windows packaging.
+7. [x] Finish interactive map rendering, performance validation, and Windows packaging.
 
 The source Electron project remains the behavioral reference. Large generated/game datasets are
 intentionally not copied into this initial scaffold.

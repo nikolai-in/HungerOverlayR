@@ -2900,7 +2900,9 @@ impl App {
         ui.bullet_text(
             "Journal OCR sync and live in-game item markers are available from Settings.",
         );
-        ui.bullet_text("Interactive quest-map rendering over the game is still in progress.");
+        ui.bullet_text(
+            "Interactive quest-map rendering and live in-game map tracking are active.",
+        );
     }
 
     fn character_picker(&mut self, ui: &Ui) {
