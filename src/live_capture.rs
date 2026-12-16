@@ -44,6 +44,9 @@ pub struct LiveBadgeConfig {
     pub prices: BTreeMap<String, String>,
     /// Keep crops of unrecognised cells in the Teach inbox (Settings).
     pub collect_unknowns: bool,
+    /// Item slugs whose pins/markers are disabled (Map tab Hide toggles,
+    /// e.g. for items already collected).
+    pub hidden_items: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +205,7 @@ impl LiveCapture {
                     map_was_open: false,
                     marker_image_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
                     quest_image_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                    quest_slug_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
                     tx: handler_tx,
                     status: thread_status,
                     controller: thread_controller,
@@ -353,6 +357,7 @@ type GameWindow = ();
 /// supervisor before the tracker/data borrows in `process_map_frame`).
 type MarkerImageCache = Arc<Mutex<std::collections::HashMap<String, Option<(Vec<u8>, u32, u32)>>>>;
 type QuestImageCache = Arc<Mutex<std::collections::HashMap<String, Option<String>>>>;
+type QuestSlugCache = Arc<Mutex<std::collections::HashMap<String, Option<String>>>>;
 
 struct Supervisor {
     title: String,
@@ -410,6 +415,7 @@ struct Supervisor {
     /// `quest_group_image` scans every item, so it runs once per distinct
     /// marker group, not per frame.
     quest_image_cache: QuestImageCache,
+    quest_slug_cache: QuestSlugCache,
     tx: mpsc::SyncSender<LiveMessage>,
     status: Arc<Mutex<LiveCaptureStatus>>,
     controller: Arc<Mutex<MarkerController>>,
@@ -735,13 +741,18 @@ impl Supervisor {
             f64,
             bool,
             bool,
+            Vec<String>,
         ),
     ) -> bool {
         self.ensure_maps();
         self.poll_map_load();
         let marker_image_cache = Arc::clone(&self.marker_image_cache);
         let quest_image_cache = Arc::clone(&self.quest_image_cache);
-        let (pinned, tracked, done, pins, min_chance, _show_legends, _show_images) = inputs;
+        let quest_slug_cache = Arc::clone(&self.quest_slug_cache);
+        let (pinned, tracked, done, pins, min_chance, _show_legends, _show_images, hidden_items) =
+            inputs;
+        let hidden: std::collections::HashSet<&str> =
+            hidden_items.iter().map(String::as_str).collect();
         // Cheap closed check first, at native resolution: the help-box
         // correlation only samples that corner (upstream's boxOpen), so a
         // closed map costs a few thousand samples instead of a full-frame
@@ -810,6 +821,12 @@ impl Supervisor {
             // on top — same ordering as upstream questOverlay.
             let mut out: Vec<QuestMarker> = Vec::new();
             for g in crate::quest_markers::pinned_for(data, &slug, pins, *min_chance, 60.0) {
+                // Disabled (hidden) item pins draw nothing.
+                if let Some(item_slug) = g.pin.strip_prefix("item:") {
+                    if hidden.contains(item_slug) {
+                        continue;
+                    }
+                }
                 let (x, y) = to_screen(&transform, g.x, g.y);
                 let image_rgba = g
                     .img
@@ -827,18 +844,17 @@ impl Supervisor {
             let numbered = crate::quest_markers::active_quests(Some(data), pinned, tracked, done);
             for g in crate::quest_markers::markers_for(data, &slug, &numbered, *min_chance, 120.0) {
                 let (x, y) = to_screen(&transform, g.x, g.y);
-                let quest = data.quests.get(&g.quest);
-                let label = quest
-                    .and_then(|q| {
-                        q.objectives
-                            .iter()
-                            .find(|o| {
-                                o.okey.as_deref() == g.spots.first().and_then(|s| s.okey.as_deref())
-                            })
-                            .and_then(|o| o.label.clone())
-                    })
-                    .or_else(|| quest.map(|q| q.title.clone()))
-                    .unwrap_or_default();
+                let label = crate::quest_markers::quest_group_label(data, &g);
+                // Per-item disable (e.g. already collected): skip groups
+                // whose resolved item slug is hidden.
+                if !hidden.is_empty() {
+                    if let Some(item_slug) = cached_quest_slug(&quest_slug_cache, data, &g, &label)
+                    {
+                        if hidden.contains(item_slug.as_str()) {
+                            continue;
+                        }
+                    }
+                }
                 // Image for the toggle: the objective's actual item (never
                 // the container the spot came from).
                 let image_rgba = cached_quest_marker_image(
@@ -1001,6 +1017,7 @@ impl Supervisor {
                 config.min_chance,
                 config.show_legends,
                 config.show_marker_images,
+                config.hidden_items.clone(),
             );
             if !self.process_map_frame(&frame, &map_inputs) {
                 // Maps not ready yet, or the map closed between the check
@@ -1181,6 +1198,7 @@ impl Supervisor {
                 config.min_chance,
                 config.show_legends,
                 config.show_marker_images,
+                config.hidden_items.clone(),
             );
             if self.process_map_frame(&frame, &map_inputs) {
                 return;
@@ -1692,14 +1710,8 @@ fn cached_marker_image(
 /// Cached quest-marker image: `quest_group_image` scans the whole item
 /// table, so resolve each distinct (quest, label, spot sources) group
 /// once, then serve the decoded thumbnail from the marker cache.
-fn cached_quest_marker_image(
-    quest_cache: &QuestImageCache,
-    marker_cache: &MarkerImageCache,
-    data_dir: &Path,
-    data: &crate::quest_markers::QuestMarkersData,
-    group: &crate::quest_markers::QuestMarkerGroup,
-    label: &str,
-) -> Option<(Vec<u8>, u32, u32)> {
+/// Shared cache key for per-group quest resolutions (image path or slug).
+fn quest_cache_key(group: &crate::quest_markers::QuestMarkerGroup, label: &str) -> String {
     let mut key = String::with_capacity(group.quest.len() + label.len() + 16);
     key.push_str(&group.quest);
     key.push('\0');
@@ -1710,6 +1722,36 @@ fn cached_quest_marker_image(
             key.push_str(source);
         }
     }
+    key
+}
+
+/// Cached resolved item slug for a quest marker group (for hidden-item
+/// filtering; resolution scans the item table, so it runs once per group).
+fn cached_quest_slug(
+    cache: &QuestSlugCache,
+    data: &crate::quest_markers::QuestMarkersData,
+    group: &crate::quest_markers::QuestMarkerGroup,
+    label: &str,
+) -> Option<String> {
+    let key = quest_cache_key(group, label);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.get(&key) {
+        return cached.clone();
+    }
+    let resolved = crate::quest_markers::quest_group_item_slug(data, group, label);
+    guard.insert(key, resolved.clone());
+    resolved
+}
+
+fn cached_quest_marker_image(
+    quest_cache: &QuestImageCache,
+    marker_cache: &MarkerImageCache,
+    data_dir: &Path,
+    data: &crate::quest_markers::QuestMarkersData,
+    group: &crate::quest_markers::QuestMarkerGroup,
+    label: &str,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let key = quest_cache_key(group, label);
     let path = {
         let mut guard = quest_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.get(&key) {

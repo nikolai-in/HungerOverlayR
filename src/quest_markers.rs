@@ -741,6 +741,12 @@ pub fn pinned_for(
             continue;
         };
         let mut spots = pin_spots(data, map_slug, pin, min_chance);
+        if info.kind == "item" && spots.is_empty() && min_chance > 0.0 {
+            // Explicitly pinned items show their spots even below the
+            // drop-chance filter (the filter is for quest markers;
+            // otherwise low-chance loose spots never draw at all).
+            spots = pin_spots(data, map_slug, pin, 0.0);
+        }
         if info.kind == "item" && spots.is_empty() {
             // Drop-only item (no fixed gather/loose/key spots anywhere on
             // this map, e.g. Arsenic): upstream shows nothing for such a
@@ -748,10 +754,11 @@ pub fn pinned_for(
             // drop sources on this map (top 3 by chance) so the pin still
             // marks where the item can actually be found.
             if let Some(slug) = pin.strip_prefix("item:") {
-                for drop in drop_sources(data, map_slug, slug, min_chance)
-                    .into_iter()
-                    .take(3)
-                {
+                let mut drops = drop_sources(data, map_slug, slug, min_chance);
+                if drops.is_empty() {
+                    drops = drop_sources(data, map_slug, slug, 0.0);
+                }
+                for drop in drops.into_iter().take(3) {
                     if drop.chance <= 0.0 {
                         continue;
                     }
@@ -921,38 +928,54 @@ pub fn match_map_name(lines: &[OcrLine], maps: &[MapInfo]) -> Option<String> {
     best.map(|(map, _)| map.slug.clone())
 }
 
-/// Resolve the item (not container!) image for a quest marker group.
+/// Display label for a quest marker group: the objective text matching
+/// the first spot's objective key, else the quest title.
+pub fn quest_group_label(data: &QuestMarkersData, group: &QuestMarkerGroup) -> String {
+    let quest = data.quests.get(&group.quest);
+    quest
+        .and_then(|q| {
+            q.objectives
+                .iter()
+                .find(|o| o.okey.as_deref() == group.spots.first().and_then(|s| s.okey.as_deref()))
+                .and_then(|o| o.label.clone())
+        })
+        .or_else(|| quest.map(|q| q.title.clone()))
+        .unwrap_or_default()
+}
+
+/// Resolve the item (not container!) for a quest marker group.
 /// Preference: (1) an item named in the objective text, (2) an item whose
 /// label equals a spot's source, (3) an item dropped by the spot's source
 /// container (named in the objective if several, else highest chance).
-/// Returns `None` rather than a container image when nothing resolves.
-pub fn quest_group_image(
+/// Returns `(slug, image)`; never a container image.
+fn resolve_quest_group_item(
     data: &QuestMarkersData,
     group: &QuestMarkerGroup,
     objective_label: &str,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let text = objective_label.to_lowercase();
     let named_in_text =
         |e: &ItemSpotEntry| !e.label.is_empty() && text.contains(&e.label.to_lowercase());
     // (1) Item named in the objective text (longest label wins).
-    if let Some(entry) = data
+    if let Some((slug, entry)) = data
         .items
-        .values()
-        .filter(|e| e.img.is_some() && named_in_text(e))
-        .max_by_key(|e| e.label.chars().count())
+        .iter()
+        .filter(|(_, e)| e.img.is_some() && named_in_text(e))
+        .max_by_key(|(_, e)| e.label.chars().count())
     {
-        return entry.img.clone();
+        return entry.img.as_ref().map(|img| (slug.clone(), img.clone()));
     }
     // (2) Spot source naming the item directly.
     for spot in &group.spots {
         let Some(source) = &spot.source else { continue };
-        if let Some(entry) = data
+        if let Some((slug, entry)) = data
             .items
-            .values()
-            .find(|e| e.label.eq_ignore_ascii_case(source))
-            .and_then(|e| e.img.as_deref())
+            .iter()
+            .find(|(_, e)| e.label.eq_ignore_ascii_case(source))
         {
-            return Some(entry.to_string());
+            if let Some(img) = &entry.img {
+                return Some((slug.clone(), img.clone()));
+            }
         }
     }
     // (3) Reverse drop lookup: source is a container; find items dropped by
@@ -967,30 +990,49 @@ pub fn quest_group_image(
         else {
             continue;
         };
-        let mut best: Option<(&ItemSpotEntry, f64)> = None;
-        for entry in data.items.values() {
+        let mut best: Option<(&String, &ItemSpotEntry, f64)> = None;
+        for (slug, entry) in &data.items {
             let Some(drop) = entry.drops.iter().find(|d| d.ns == ns) else {
                 continue;
             };
             let named = named_in_text(entry);
             let better = match &best {
                 None => true,
-                Some((best_entry, best_chance)) => {
+                Some((_, best_entry, best_chance)) => {
                     (named && !named_in_text(best_entry))
                         || (named == named_in_text(best_entry) && drop.chance > *best_chance)
                 }
             };
             if better {
-                best = Some((entry, drop.chance));
+                best = Some((slug, entry, drop.chance));
             }
         }
-        if let Some((entry, _)) = best {
+        if let Some((slug, entry, _)) = best {
             if let Some(img) = &entry.img {
-                return Some(img.clone());
+                return Some((slug.clone(), img.clone()));
             }
         }
     }
     None
+}
+
+/// Item image for a quest marker group (see `resolve_quest_group_item`).
+/// `None` rather than a container image when nothing resolves.
+pub fn quest_group_image(
+    data: &QuestMarkersData,
+    group: &QuestMarkerGroup,
+    objective_label: &str,
+) -> Option<String> {
+    resolve_quest_group_item(data, group, objective_label).map(|(_, img)| img)
+}
+
+/// Item slug a quest marker group refers to (for per-item hide lists).
+pub fn quest_group_item_slug(
+    data: &QuestMarkersData,
+    group: &QuestMarkerGroup,
+    objective_label: &str,
+) -> Option<String> {
+    resolve_quest_group_item(data, group, objective_label).map(|(slug, _)| slug)
 }
 
 pub fn active_quests(
@@ -1359,6 +1401,61 @@ mod tests {
             ..group.clone()
         };
         assert_eq!(quest_group_image(&data, &stray, "Search the area"), None);
+        // Slug resolution (for per-item hide lists) follows the same rules.
+        assert_eq!(
+            quest_group_item_slug(&data, &group, "Find 3 Saltpetre").as_deref(),
+            Some("saltpetre")
+        );
+        assert_eq!(
+            quest_group_item_slug(&data, &group, "Search the area").as_deref(),
+            Some("copper-twine")
+        );
+        assert_eq!(
+            quest_group_item_slug(&data, &stray, "Search the area"),
+            None
+        );
+    }
+
+    #[test]
+    fn pinned_for_shows_low_chance_spots_for_explicitly_pinned_items() {
+        // An item whose only fixed spots are loose-pool shares below the
+        // 10% filter: pinning it explicitly must still draw something.
+        let mut items = BTreeMap::new();
+        items.insert(
+            "rare-herb".to_string(),
+            ItemSpotEntry {
+                label: "Rare Herb".to_string(),
+                img: Some("/media/items/rare-herb.webp".to_string()),
+                spots: BTreeMap::from([(
+                    "sarlat-farm".to_string(),
+                    vec![ItemFixedSpot {
+                        x: 10,
+                        y: 20,
+                        how: "loose".to_string(),
+                        chance: Some(0.01),
+                        source: None,
+                    }],
+                )]),
+                ..Default::default()
+            },
+        );
+        let data = QuestMarkersData {
+            items,
+            ..Default::default()
+        };
+        assert!(
+            pin_spots(&data, "sarlat-farm", "item:rare-herb", 0.1).is_empty(),
+            "raw filtering drops the 1% spot (the reported bug)"
+        );
+        let groups = pinned_for(
+            &data,
+            "sarlat-farm",
+            &["item:rare-herb".to_string()],
+            0.1,
+            60.0,
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "Rare Herb");
     }
 
     #[test]
@@ -1418,14 +1515,19 @@ mod tests {
             60.0,
         )
         .is_empty());
-        // Below the chance filter the fallback does not apply either.
-        assert!(pinned_for(
-            &data,
-            "sarlat-farm",
-            &["item:arsenic".to_string()],
-            0.5,
-            60.0,
-        )
-        .is_empty());
+        // Explicitly pinned items bypass the chance filter: even at a
+        // 50% filter the 10.5% drop source still draws (otherwise
+        // low-chance items would never appear when pinned).
+        assert_eq!(
+            pinned_for(
+                &data,
+                "sarlat-farm",
+                &["item:arsenic".to_string()],
+                0.5,
+                60.0,
+            )
+            .len(),
+            2
+        );
     }
 }

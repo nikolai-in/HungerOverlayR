@@ -760,6 +760,7 @@ impl App {
             show_item_prices: self.prefs.show_item_prices,
             prices,
             collect_unknowns: self.prefs.collect_icons,
+            hidden_items: self.prefs.map_hidden.clone(),
         });
         self.live_badges_dirty = false;
     }
@@ -1380,12 +1381,12 @@ impl App {
                 Image::new(texture, [24.0, 24.0]).build(ui);
                 ui.same_line();
             }
-            if ui
+            // The full-width selectable underlaps the row buttons, so both
+            // can fire on one click; suppress the selection when a button
+            // was clicked (Unpin otherwise also opened the quest detail).
+            let mut row_clicked = ui
                 .selectable_config(format!("{}##quest-{}", q.title, q.id))
-                .build()
-            {
-                *selected = Some(idx);
-            }
+                .build();
             if !meta.is_empty() {
                 ui.same_line();
                 ui.text_disabled(meta);
@@ -1393,6 +1394,7 @@ impl App {
             ui.same_line();
             if ui.small_button(format!("Done##done-{}", q.id)) {
                 actions.push(QuestAction::MarkDone(idx));
+                row_clicked = false;
             }
             ui.same_line();
             let pin_label = if pinned_ids.contains(&q.id) {
@@ -1402,6 +1404,10 @@ impl App {
             };
             if ui.small_button(format!("{pin_label}##pin-{}", q.id)) {
                 actions.push(QuestAction::TogglePin(idx));
+                row_clicked = false;
+            }
+            if row_clicked {
+                *selected = Some(idx);
             }
             if ui.is_item_hovered() {
                 ui.tooltip_text("Quest actions are saved locally to this character.");
@@ -1636,6 +1642,34 @@ impl App {
         self.live_badges_dirty = true;
     }
 
+    fn map_hidden(&self, slug: &str) -> bool {
+        self.prefs.map_hidden.iter().any(|s| s == slug)
+    }
+
+    /// Disable/enable an item's pins (e.g. already collected). Persisted
+    /// in `map_hidden`; applies to both the Map tab and the in-game map.
+    fn toggle_map_hidden(&mut self, slug: &str) {
+        if let Some(position) = self.prefs.map_hidden.iter().position(|s| s == slug) {
+            self.prefs.map_hidden.remove(position);
+        } else {
+            self.prefs.map_hidden.push(slug.to_string());
+        }
+        self.save_prefs();
+        self.live_badges_dirty = true;
+    }
+
+    /// Carried-stock count for an item slug (0 if unknown/not tracked).
+    fn stock_for_slug(&self, slug: &str) -> i32 {
+        let character = self.prefs.character.as_deref().unwrap_or("");
+        let path = format!("/items/{slug}");
+        self.prefs
+            .stock
+            .get(character)
+            .and_then(|m| m.get(&path))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// "Pin on map" bar for item/container detail views (mirrors upstream):
     /// toggles this record's Map Pin and summarises where it can be found.
     fn map_pin_bar(&mut self, ui: &Ui, record: &Record) {
@@ -1691,6 +1725,20 @@ impl App {
         };
         if ui.button(label) {
             self.toggle_map_pin(&pin);
+        }
+        // Per-item disable (e.g. already collected), for item pins.
+        if let Some(slug) = pin.strip_prefix("item:") {
+            ui.same_line();
+            let hidden = self.map_hidden(slug);
+            let hide_label = if hidden { "Show pins" } else { "Hide pins" };
+            if ui.button(hide_label) {
+                self.toggle_map_hidden(slug);
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(
+                    "Disable this item's pins everywhere without unpinning (useful once collected).",
+                );
+            }
         }
         ui.same_line();
         ui.text_disabled(summary);
@@ -1754,6 +1802,7 @@ impl App {
             drop(combo);
         }
         let mut pending_pin_toggles: Vec<String> = Vec::new();
+        let mut pending_hidden_toggles: Vec<String> = Vec::new();
         if let Some(map) = markers
             .maps
             .iter()
@@ -1811,6 +1860,22 @@ impl App {
                                     self.prefs.min_chance,
                                     120.0,
                                 ) {
+                                    // Per-item disable (already collected):
+                                    // skip groups resolving to a hidden item.
+                                    if !self.prefs.map_hidden.is_empty() {
+                                        let label = crate::quest_markers::quest_group_label(
+                                            markers, &group,
+                                        );
+                                        if let Some(item_slug) =
+                                            crate::quest_markers::quest_group_item_slug(
+                                                markers, &group, &label,
+                                            )
+                                        {
+                                            if self.map_hidden(&item_slug) {
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     let p = to_screen(group.x, group.y);
                                     let color = crate::quest_markers::PALETTE[(group.n.max(1) - 1)
                                         % crate::quest_markers::PALETTE.len()];
@@ -1846,6 +1911,11 @@ impl App {
                                     self.prefs.min_chance,
                                     60.0,
                                 ) {
+                                    if let Some(item_slug) = group.pin.strip_prefix("item:") {
+                                        if self.map_hidden(item_slug) {
+                                            continue;
+                                        }
+                                    }
                                     let p = to_screen(group.x, group.y);
                                     draw_list
                                         .add_circle(p, 8.0, [0.08, 0.08, 0.08, 0.9])
@@ -1944,12 +2014,21 @@ impl App {
                     ui.text("Quest items here");
                     for item in &loot.here {
                         let pin = crate::quest_markers::item_pin(&item.slug);
-                        ui.bullet_text(format!(
+                        let have = self.stock_for_slug(&item.slug);
+                        let hidden = self.map_hidden(&item.slug);
+                        let mut text = format!(
                             "{} — {} spot{}",
                             item.label,
                             item.spots,
                             if item.spots == 1 { "" } else { "s" }
-                        ));
+                        );
+                        if have > 0 {
+                            text.push_str(&format!(" · ✓ {have} carried"));
+                        }
+                        if hidden {
+                            text.push_str(" · hidden");
+                        }
+                        ui.bullet_text(text);
                         ui.same_line();
                         let label = if self.map_pinned(&pin) {
                             "Unpin"
@@ -1958,6 +2037,16 @@ impl App {
                         };
                         if ui.small_button(format!("{label}##qpin-{pin}")) {
                             pending_pin_toggles.push(pin);
+                        }
+                        ui.same_line();
+                        let hide_label = if hidden { "Show" } else { "Hide" };
+                        if ui.small_button(format!("{hide_label}##qhide-{}", item.slug)) {
+                            pending_hidden_toggles.push(item.slug.clone());
+                        }
+                        if ui.is_item_hovered() {
+                            ui.tooltip_text(
+                                "Hide disables this item's pins (incl. already-collected ones) without unpinning.",
+                            );
                         }
                     }
                     for b in &loot.boxes {
@@ -2008,12 +2097,20 @@ impl App {
             ui.text_disabled(format!("Local catalog: {} entries", db.records.len()));
         }
         ui.text_disabled(format!("Map pins saved: {}", self.prefs.map_pins.len()));
-        ui.text_disabled(format!(
-            "Drop chance filter: {}%",
-            (self.prefs.min_chance * 100.0).round()
-        ));
+        let mut chance_pct = self.prefs.min_chance * 100.0;
+        if ui.slider("Drop chance filter (%)", 0.0, 50.0, &mut chance_pct) {
+            self.prefs.min_chance = (chance_pct / 100.0).clamp(0.0, 0.5);
+            self.save_prefs();
+            self.live_badges_dirty = true;
+        }
+        ui.text_wrapped(
+            "Quest markers below this chance are hidden; items you pin explicitly always show. Use Hide above to disable a single item (e.g. already collected).",
+        );
         for pin in pending_pin_toggles {
             self.toggle_map_pin(&pin);
+        }
+        for slug in pending_hidden_toggles {
+            self.toggle_map_hidden(&slug);
         }
     }
 
