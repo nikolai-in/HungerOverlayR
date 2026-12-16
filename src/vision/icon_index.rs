@@ -16,6 +16,11 @@ use super::{
 
 pub const INDEX_VERSION: u32 = 1;
 pub const SAME: f64 = 0.93;
+/// Loose similarity for recognising variants of the same icon
+/// (highlighted/shifted/cursor crops score below SAME against the
+/// resting crop). Only used to dedupe entries already claimed to be
+/// the same item, never to merge different items.
+const LEARNED_DEDUP: f64 = 0.80;
 const INBOX_MAX: usize = 400;
 /// Inbox crops older than this are auto-discarded if still untaught
 /// (keeps the inbox to what you just hovered/saw; discarding also frees
@@ -222,6 +227,11 @@ pub struct LearnStore {
     counter: u64,
 }
 
+/// Loose same-icon similarity (either direction's weighting).
+fn fp_similar(a: &Fingerprint, b: &Fingerprint) -> bool {
+    score(&a.vec, &b.vec, &b.w) >= LEARNED_DEDUP || score(&b.vec, &a.vec, &a.w) >= LEARNED_DEDUP
+}
+
 impl LearnStore {
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -419,12 +429,141 @@ impl LearnStore {
     }
 
     pub fn label(&mut self, file: &str, item_path: &str) -> io::Result<String> {
+        // Dedup against existing learned entries for the same item:
+        // a highlighted/shifted/cursor variant of an icon already
+        // taught scores below SAME (so it entered the inbox), but
+        // labelling it again would only accumulate another learned
+        // file. Keep the existing entry, drop this variant.
+        let duplicate_of = {
+            let all = self.ensure_loaded();
+            let want_slug = slug_of(item_path);
+            all.get(&format!("inbox/{file}")).and_then(|fp| {
+                all.iter().find_map(|(key, known)| {
+                    let name = key.strip_prefix("learned/")?;
+                    let path = learned_item_path(name)?;
+                    if slug_of(&path) == want_slug && fp_similar(fp, known) {
+                        Some(name.to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+        };
+        if let Some(existing) = duplicate_of {
+            let inbox_dir = self.dirs.inbox.clone();
+            let _ = fs::remove_file(inbox_dir.join(file));
+            self.ensure_loaded().remove(&format!("inbox/{file}"));
+            self.clear_suggestion(file);
+            return Ok(existing);
+        }
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let dst = learned_file(item_path, now_ms);
         self.move_file(file, "learned", dst)
+    }
+
+    /// Clusters (2+ files) of learned variants of the same item:
+    /// same item path, fingerprints loosely similar. Files are the
+    /// learned directory names.
+    fn learned_variant_groups(&mut self) -> Vec<Vec<String>> {
+        let all = self.ensure_loaded();
+        let mut by_path: BTreeMap<String, Vec<(&str, &Fingerprint)>> = BTreeMap::new();
+        for (key, fp) in all.iter() {
+            let Some(name) = key.strip_prefix("learned/") else {
+                continue;
+            };
+            let Some(path) = learned_item_path(name) else {
+                continue;
+            };
+            by_path.entry(path).or_default().push((name, fp));
+        }
+        let mut groups = Vec::new();
+        for (_, entries) in &by_path {
+            if entries.len() < 2 {
+                continue;
+            }
+            let n = entries.len();
+            let mut done = vec![false; n];
+            for i in 0..n {
+                if done[i] {
+                    continue;
+                }
+                done[i] = true;
+                let mut cluster = vec![i];
+                let mut queue = vec![i];
+                while let Some(c) = queue.pop() {
+                    for j in 0..n {
+                        if !done[j] && fp_similar(entries[c].1, entries[j].1) {
+                            done[j] = true;
+                            cluster.push(j);
+                            queue.push(j);
+                        }
+                    }
+                }
+                if cluster.len() > 1 {
+                    groups.push(cluster.iter().map(|&i| entries[i].0.to_string()).collect());
+                }
+            }
+        }
+        groups
+    }
+
+    /// Redundant learned files (variants beyond the first per cluster).
+    pub fn learned_duplicate_count(&mut self) -> usize {
+        self.learned_variant_groups()
+            .iter()
+            .map(|g| g.len() - 1)
+            .sum()
+    }
+
+    /// Collapse learned variants: per cluster keep the medoid (the
+    /// crop most similar to the others — typically the clean resting
+    /// one, not a highlighted/cursor/shifted outlier) and delete the
+    /// rest. Returns how many files were removed.
+    pub fn dedup_learned(&mut self) -> usize {
+        let groups = self.learned_variant_groups();
+        if groups.is_empty() {
+            return 0;
+        }
+        let learned_dir = self.dirs.learned.clone();
+        let mut removed = 0;
+        let all = self.ensure_loaded();
+        for group in &groups {
+            let fps: Vec<(&String, &Fingerprint)> = group
+                .iter()
+                .filter_map(|name| all.get(&format!("learned/{name}")).map(|fp| (name, fp)))
+                .collect();
+            if fps.len() < 2 {
+                continue;
+            }
+            let pair_score = |a: &Fingerprint, b: &Fingerprint| {
+                score(&a.vec, &b.vec, &b.w).max(score(&b.vec, &a.vec, &a.w))
+            };
+            let mut keep = fps[0].0.clone();
+            let mut best_sum = f64::MIN;
+            for (i, (name, fp)) in fps.iter().enumerate() {
+                let sum: f64 = fps
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, other)| pair_score(fp, other.1))
+                    .sum();
+                if sum > best_sum {
+                    best_sum = sum;
+                    keep = (*name).clone();
+                }
+            }
+            for name in group {
+                if *name != keep {
+                    let _ = fs::remove_file(learned_dir.join(name));
+                    all.remove(&format!("learned/{name}"));
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 
     pub fn ignore(&mut self, file: &str) -> io::Result<String> {
@@ -610,6 +749,44 @@ mod tests {
         assert_eq!(store2.inbox(), vec![fresh.clone()]);
         // Its fingerprint is freed: the same icon can be collected again.
         assert!(store2.add_unknown(&stale_png).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn label_dedupes_against_existing_learned_and_cleanup_collapses_variants() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ho-dedup-{unique}"));
+        let mut store = LearnStore::new(&dir);
+        let bar = make_icon_png("bar", 0);
+        let blob = make_icon_png("blob", 0);
+        // Pre-existing learned entries: two identical bar variants and
+        // one dissimilar blob, all taught as bronze-key.
+        fs::create_dir_all(&store.dirs.learned).unwrap();
+        fs::create_dir_all(&store.dirs.inbox).unwrap();
+        fs::write(store.dirs.learned.join("bronze-key--100.png"), &bar).unwrap();
+        fs::write(store.dirs.learned.join("bronze-key--200.png"), &bar).unwrap();
+        fs::write(store.dirs.learned.join("bronze-key--300.png"), &blob).unwrap();
+
+        assert_eq!(store.learned_duplicate_count(), 1);
+        assert_eq!(store.dedup_learned(), 1);
+        let kept = store.learned();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains(&"bronze-key--300.png".to_string()));
+
+        // Labelling another identical variant returns the existing
+        // learned file instead of accumulating a new one.
+        fs::write(store.dirs.inbox.join("1750000000000-0007.png"), &bar).unwrap();
+        let mut store2 = LearnStore::new(&dir);
+        let result = store2
+            .label("1750000000000-0007.png", "/items/bronze-key")
+            .unwrap();
+        assert!(kept.contains(&result));
+        assert_eq!(store2.learned().len(), 2);
+        assert!(store2.inbox().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

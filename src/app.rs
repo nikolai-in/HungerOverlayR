@@ -2813,6 +2813,23 @@ impl App {
                 [0.96, 0.79, 0.4, 1.0],
                 format!("Taught ({})", learned_files.len()),
             );
+            // Near-duplicate learned variants of the same item
+            // (highlight/cursor/shifted crops taught before dedupe):
+            // keep the most typical crop per cluster, delete the rest.
+            let dupes = self.learn.learned_duplicate_count();
+            if dupes > 0 {
+                ui.same_line();
+                if ui.small_button(format!("Clean up {dupes} duplicates##teach-dedup")) {
+                    if self.learn.dedup_learned() > 0 {
+                        self.live.reload_index();
+                    }
+                }
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(
+                        "Removes duplicate learned crops of the same item (highlight/cursor/shifted variants), keeping the most typical one per item.",
+                    );
+                }
+            }
             for (i, file) in learned_files.iter().enumerate() {
                 let path = self.learn.dirs.learned.join(file);
                 let key = format!("{}#96", path.display());
