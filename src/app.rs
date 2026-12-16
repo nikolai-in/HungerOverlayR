@@ -6,7 +6,9 @@ use std::{
     thread,
 };
 
-use imgui::{Condition, Image, StyleColor, StyleVar, TreeNodeFlags, Ui, WindowFlags};
+use imgui::{
+    Condition, Image, SelectableFlags, StyleColor, StyleVar, TreeNodeFlags, Ui, WindowFlags,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -1498,11 +1500,16 @@ impl App {
                 Image::new(texture, [24.0, 24.0]).build(ui);
                 ui.same_line();
             }
-            // The full-width selectable underlaps the row buttons, so both
-            // can fire on one click; suppress the selection when a button
-            // was clicked (Unpin otherwise also opened the quest detail).
+            // The full-width selectable underlaps the row buttons.
+            // ALLOW_OVERLAP lets hit-testing fall through to the buttons
+            // submitted after it (without it, the selectable captures the
+            // mouse press and the buttons never fire — Unpin appeared
+            // dead while the row still opened the quest detail).
+            // Suppress the selection when a button fired, as a belt-and-
+            // braces guard.
             let mut row_clicked = ui
                 .selectable_config(format!("{}##quest-{}", q.title, q.id))
+                .flags(SelectableFlags::ALLOW_OVERLAP)
                 .build();
             if !meta.is_empty() {
                 ui.same_line();
