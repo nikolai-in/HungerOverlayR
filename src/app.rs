@@ -81,6 +81,9 @@ fn default_click_through_vk() -> u32 {
 struct NativePrefs {
     character: Option<String>,
     pinned: BTreeMap<String, Vec<String>>,
+    /// Quests explicitly unpinned even though the game tracks them
+    /// (effective pins = (prefs.pinned ∪ tracked) − unpinned).
+    unpinned: BTreeMap<String, Vec<String>>,
     stock: BTreeMap<String, BTreeMap<String, i32>>,
     map_pins: Vec<String>,
     map_hidden: Vec<String>,
@@ -148,6 +151,7 @@ impl Default for NativePrefs {
         Self {
             character: None,
             pinned: BTreeMap::new(),
+            unpinned: BTreeMap::new(),
             stock: BTreeMap::new(),
             map_pins: Vec::new(),
             map_hidden: Vec::new(),
@@ -195,6 +199,48 @@ impl NativePrefs {
 
     fn set_keep_tab(&mut self, tab: KeepTab) {
         self.keep_tab = tab.key().to_string();
+    }
+
+    /// Effective pinned quests for a character: prefs pins ∪ game-tracked,
+    /// minus explicit unpins.
+    fn effective_pinned(&self, character: &str, tracked: &[String]) -> Vec<String> {
+        let mut out = self.pinned.get(character).cloned().unwrap_or_default();
+        for id in tracked {
+            if !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+        if let Some(unpinned) = self.unpinned.get(character) {
+            out.retain(|id| !unpinned.contains(id));
+        }
+        out
+    }
+
+    /// Toggle a quest's effective pin state. Unpinning a tracked-only
+    /// quest records an explicit unpin (previously it *added* a prefs
+    /// pin, so tracked quests could never be unpinned).
+    fn toggle_pinned(&mut self, character: &str, id: &str, tracked: &[String]) {
+        let currently_pinned = self
+            .effective_pinned(character, tracked)
+            .iter()
+            .any(|v| v == id);
+        if currently_pinned {
+            if let Some(pins) = self.pinned.get_mut(character) {
+                pins.retain(|v| v != id);
+            }
+            let unpinned = self.unpinned.entry(character.to_string()).or_default();
+            if !unpinned.iter().any(|v| v == id) {
+                unpinned.push(id.to_string());
+            }
+        } else {
+            if let Some(unpinned) = self.unpinned.get_mut(character) {
+                unpinned.retain(|v| v != id);
+            }
+            let pins = self.pinned.entry(character.to_string()).or_default();
+            if !pins.iter().any(|v| v == id) {
+                pins.push(id.to_string());
+            }
+        }
     }
 }
 
@@ -1035,6 +1081,25 @@ impl App {
         }
         self.map_pin_bar(ui, &record);
 
+        // Quest pin toggle (detail views have no pin bar otherwise).
+        if record.section == "quests" {
+            let pinned = self.pinned_ids().contains(&record.id);
+            let done = self
+                .current_character()
+                .is_some_and(|c| c.done.contains(&record.id));
+            if ui.button(if pinned { "Unpin quest" } else { "Pin quest" }) {
+                self.toggle_pin(&record.id);
+            }
+            ui.same_line();
+            ui.text_disabled(if done {
+                "done"
+            } else if pinned {
+                "pinned quests get numbered map markers first"
+            } else {
+                "pin to track with numbered map markers"
+            });
+        }
+
         if !record.facts.is_empty() {
             ui.spacing();
             ui.text_colored([0.6, 0.8, 1.0, 1.0], "Details");
@@ -1051,6 +1116,7 @@ impl App {
 
         let mut navigate_to = None;
         if !record.objectives.is_empty() {
+            self.ensure_map_markers();
             ui.spacing();
             ui.text_colored([0.6, 0.8, 1.0, 1.0], "Objectives");
             for (i, o) in record.objectives.iter().enumerate() {
@@ -1084,6 +1150,57 @@ impl App {
                     if let Some(odds) = &best.odds {
                         ui.same_line();
                         ui.text_disabled(db::value_to_display(odds));
+                    }
+                }
+                // Per-item map controls for this objective's items:
+                // pin/unpin that item alone, or hide its pins entirely
+                // (e.g. already collected) without unpinning the quest.
+                for link in &o.items {
+                    let Some(href) = &link.href else { continue };
+                    let path = db::path_of_url(href);
+                    let Some(slug) = path
+                        .strip_prefix("/items/")
+                        .or_else(|| path.strip_prefix("/gathering/"))
+                    else {
+                        continue;
+                    };
+                    let known = self
+                        .map_markers
+                        .as_ref()
+                        .is_some_and(|d| d.items.contains_key(slug));
+                    if !known {
+                        continue;
+                    }
+                    let pin = crate::quest_markers::item_pin(slug);
+                    let pin_label = if self.map_pinned(&pin) {
+                        "Unpin item"
+                    } else {
+                        "Pin item"
+                    };
+                    if ui.small_button(format!("{pin_label}##obj-pin-{i}-{slug}")) {
+                        self.toggle_map_pin(&pin);
+                    }
+                    if ui.is_item_hovered() {
+                        ui.tooltip_text("Toggle only this item's map pin.");
+                    }
+                    ui.same_line();
+                    let hidden = self.map_hidden(slug);
+                    let hide_label = if hidden { "Show pins" } else { "Hide pins" };
+                    if ui.small_button(format!("{hide_label}##obj-hide-{i}-{slug}")) {
+                        self.toggle_map_hidden(slug);
+                    }
+                    if ui.is_item_hovered() {
+                        ui.tooltip_text(
+                            "Disable this item's pins everywhere (e.g. already collected).",
+                        );
+                    }
+                    let have = self.stock_for_slug(slug);
+                    if have > 0 {
+                        ui.same_line();
+                        ui.text_disabled(format!("✓ {have} carried"));
+                    } else if hidden {
+                        ui.same_line();
+                        ui.text_disabled("hidden");
                     }
                 }
             }
@@ -2775,32 +2892,26 @@ impl App {
             .character
             .as_deref()
             .unwrap_or(progress::LOCAL_CHARACTER);
-        let mut out = self
-            .prefs
-            .pinned
+        let tracked: Vec<String> = self
+            .progress
+            .characters
             .get(character)
-            .cloned()
+            .map(|c| c.tracked.clone())
             .unwrap_or_default();
-        if let Some(c) = self.progress.characters.get(character) {
-            for id in &c.tracked {
-                if !out.contains(id) {
-                    out.push(id.clone());
-                }
-            }
-        }
-        out
+        self.prefs.effective_pinned(character, &tracked)
     }
 
     fn toggle_pin(&mut self, id: &str) {
         let Some(character) = self.prefs.character.clone() else {
             return;
         };
-        let pins = self.prefs.pinned.entry(character).or_default();
-        if let Some(i) = pins.iter().position(|v| v == id) {
-            pins.remove(i);
-        } else {
-            pins.push(id.to_string());
-        }
+        let tracked: Vec<String> = self
+            .progress
+            .characters
+            .get(&character)
+            .map(|c| c.tracked.clone())
+            .unwrap_or_default();
+        self.prefs.toggle_pinned(&character, id, &tracked);
         self.live_badges_dirty = true;
         self.save_prefs();
     }
@@ -2891,6 +3002,40 @@ mod tests {
         let prefs = NativePrefs::default();
         assert_eq!(prefs.min_chance, 0.1);
         assert_eq!(prefs.keep_tab(), KeepTab::All);
+    }
+
+    #[test]
+    fn tracked_quests_can_be_unpinned_and_repinned() {
+        let mut prefs = NativePrefs::default();
+        let tracked = vec!["bare-necessities".to_string()];
+        // Tracked by the game: effectively pinned with no prefs pin.
+        assert_eq!(
+            prefs.effective_pinned("hugo", &tracked),
+            vec!["bare-necessities".to_string()]
+        );
+        // Unpin: records an explicit unpin (the old code added a prefs
+        // pin here, so tracked quests could never be unpinned).
+        prefs.toggle_pinned("hugo", "bare-necessities", &tracked);
+        assert!(prefs.effective_pinned("hugo", &tracked).is_empty());
+        assert!(prefs
+            .unpinned
+            .get("hugo")
+            .is_some_and(|v| v.iter().any(|x| x == "bare-necessities")));
+        // Re-pin: effective again (and a prefs pin guards untracking).
+        prefs.toggle_pinned("hugo", "bare-necessities", &tracked);
+        assert_eq!(
+            prefs.effective_pinned("hugo", &tracked),
+            vec!["bare-necessities".to_string()]
+        );
+        // Plain prefs pin round-trips too.
+        prefs.toggle_pinned("hugo", "other-quest", &tracked);
+        assert!(prefs
+            .effective_pinned("hugo", &tracked)
+            .contains(&"other-quest".to_string()));
+        prefs.toggle_pinned("hugo", "other-quest", &tracked);
+        assert!(!prefs
+            .effective_pinned("hugo", &tracked)
+            .contains(&"other-quest".to_string()));
     }
 
     #[test]
