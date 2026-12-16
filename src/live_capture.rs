@@ -1196,6 +1196,8 @@ impl Supervisor {
                 &mut self.hover_attempted,
                 &mut self.last_hover_ocr,
                 &mut self.item_titles,
+                &mut self.index,
+                &mut self.recogniser,
                 &self.data_dir,
                 self.game_window.as_ref(),
                 &frame,
@@ -1766,30 +1768,28 @@ pub fn tooltip_rect_for_cell(
     frame_h: usize,
     cell: &crate::vision::grid::Cell,
 ) -> Option<(u32, u32, u32, u32)> {
+    // Cover both sides of the cell: the game anchors tooltips at the
+    // cell's left edge extending right/down normally, but flips them
+    // left/above near the right/bottom screen edges (e.g. toolbelt in
+    // the bottom-right corner). One tooltip is on screen at a time, so
+    // the larger union crop is safe for OCR matching.
     let scale = frame_h as f64 / 1080.0;
-    let tw = ((560.0 * scale).round() as i32).min(frame_w as i32);
-    let th = ((420.0 * scale).round() as i32).min(frame_h as i32);
-    let mut x0 = cell.x as i32;
-    let mut y0 = cell.y as i32;
-    if x0 + tw > frame_w as i32 {
-        x0 = cell.x as i32 + cell.w as i32 - tw;
-    }
-    if y0 + th > frame_h as i32 {
-        y0 = frame_h as i32 - th;
-    }
-    x0 = x0.max(0);
-    y0 = y0.max(0);
-    let w = tw.min(frame_w as i32 - x0) as u32;
-    let h = th.min(frame_h as i32 - y0) as u32;
+    let tw = (460.0 * scale).round() as i32;
+    let th = (340.0 * scale).round() as i32;
+    let x0 = (cell.x as i32 - tw).max(0);
+    let y0 = (cell.y as i32 - th).max(0);
+    let x1 = (cell.x as i32 + cell.w as i32 + tw).min(frame_w as i32);
+    let y1 = (cell.y as i32 + cell.h as i32 + th).min(frame_h as i32);
+    let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
     (w >= 16 && h >= 16).then_some((x0 as u32, y0 as u32, w, h))
 }
 
 /// Best item-title match for OCR lines: the title with the highest
-/// similarity to any line, at >= 0.8. Returns the item path.
-pub fn best_title_match(
+/// similarity to any line, at >= 0.8. Returns (score, item path).
+pub fn best_title_match_scored(
     lines: &[crate::journal::OcrLine],
     titles: &[(String, String)],
-) -> Option<String> {
+) -> Option<(f64, String)> {
     let mut best: Option<(f64, String)> = None;
     for line in lines {
         for (title, path) in titles {
@@ -1799,7 +1799,21 @@ pub fn best_title_match(
             }
         }
     }
-    best.map(|(_, path)| path)
+    best
+}
+
+/// Best item-title match (path only); see `best_title_match_scored`.
+pub fn best_title_match(
+    lines: &[crate::journal::OcrLine],
+    titles: &[(String, String)],
+) -> Option<String> {
+    best_title_match_scored(lines, titles).map(|(_, path)| path)
+}
+
+/// `HUNGER_PERF=1` diagnostics (hover OCR attempts/outcomes).
+fn hover_perf_enabled() -> bool {
+    static PERF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PERF.get_or_init(|| std::env::var("HUNGER_PERF").is_ok_and(|v| v == "1"))
 }
 
 /// Tooltip crop anchored at the hovered cell, written to a temp PNG
@@ -1822,22 +1836,26 @@ fn tooltip_png_path(frame: &OwnedFrame, cell: &crate::vision::grid::Cell) -> Opt
 }
 
 /// Hover naming: when the cursor sits on an unrecognised cell, OCR the
-/// tooltip near it, match the read name against known item titles, and
-/// attach the suggestion to that cell's Teach crop for one-click
-/// confirmation in the Teach tab. Throttled (OCR spawns PowerShell) and
-/// once per cell content key.
+/// tooltip near it and match the read name against known item titles.
+/// Exact reads (>= 0.99 similarity) are taught immediately (crop -->
+/// learned + index reload, so badges/prices appear); weaker matches
+/// become a suggestion on the cell's Teach crop for one-click
+/// confirmation. Throttled (OCR spawns PowerShell); failed attempts
+/// (tooltip not rendered yet) retry on the next hover beat.
 #[allow(clippy::too_many_arguments)]
 fn maybe_hover_ocr_teach(
     learn: &mut LearnStore,
     attempted: &mut HashMap<String, Instant>,
     last_ocr: &mut Option<Instant>,
     item_titles: &mut Option<Vec<(String, String)>>,
+    index: &mut Option<IconIndex>,
+    recogniser: &mut Option<Recogniser>,
     data_dir: &Path,
     game_window: Option<&GameWindow>,
     frame: &Arc<OwnedFrame>,
     cells: &[RecognisedCell],
 ) {
-    if last_ocr.is_some_and(|t| t.elapsed() < Duration::from_millis(2500)) {
+    if last_ocr.is_some_and(|t| t.elapsed() < Duration::from_millis(800)) {
         return;
     }
     let Some(window) = game_window else { return };
@@ -1855,12 +1873,13 @@ fn maybe_hover_ocr_teach(
         return;
     };
     let Some(key) = cell.key.clone() else { return };
-    // Retry after a few seconds: the first attempt often lands before
-    // the tooltip has rendered (hover delay), and must not consume the
-    // cell for the whole hover.
+    // Retry quickly: the first attempt often lands before the tooltip
+    // has rendered (hover delay), and must not consume the cell for
+    // the whole hover. (2.5s retries sailed past typical hover times
+    // when scanning a stash.)
     if attempted
         .get(&key)
-        .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(800))
     {
         return;
     }
@@ -1889,7 +1908,19 @@ fn maybe_hover_ocr_teach(
     };
     let lines = crate::ocr::ocr_png(&png_path).unwrap_or_default();
     let _ = std::fs::remove_file(&png_path);
-    let Some(path) = best_title_match(&lines, titles) else {
+    let matched = best_title_match_scored(&lines, titles);
+    if hover_perf_enabled() {
+        eprintln!(
+            "[hover-ocr] cell=({},{}) {}x{} wide={} cursor=({cx:.0},{cy:.0}) lines={} matched={matched:?}",
+            cell.cell.x,
+            cell.cell.y,
+            cell.cell.w,
+            cell.cell.h,
+            cell.cell.wide,
+            lines.len()
+        );
+    }
+    let Some((score, path)) = matched else {
         return;
     };
     if let Some(crop_png) = crop_cell_png(frame, cell) {
@@ -1897,7 +1928,22 @@ fn maybe_hover_ocr_teach(
             .add_unknown(&crop_png)
             .or_else(|| learn.known_file_for(&crop_png));
         if let Some(file) = file {
-            learn.set_suggestion(&file, &path);
+            if score >= 0.99 {
+                // Exact read: teach immediately and reload the matcher
+                // so this item badges/prices from the next scan.
+                if learn.label(&file, &path).is_ok() {
+                    if let Some(mut idx) = load_icon_index(data_dir) {
+                        augment_learned(&mut idx, data_dir);
+                        *index = Some(idx);
+                        *recogniser = Some(Recogniser::new(600));
+                    }
+                    if hover_perf_enabled() {
+                        eprintln!("[hover-ocr] auto-taught {path} (score {score:.2})");
+                    }
+                }
+            } else {
+                learn.set_suggestion(&file, &path);
+            }
         }
     }
 }
@@ -2251,9 +2297,9 @@ mod tests {
         };
         assert_eq!(
             tooltip_rect_for_cell(1920, 1080, &cell),
-            Some((219, 206, 560, 420))
+            Some((0, 0, 841, 623))
         );
-        // Bottom-right cell: flips left/above so the crop stays in frame.
+        // Bottom-right cell: crop still covers both sides, clamped.
         let corner = Cell {
             x: 1700,
             y: 950,
@@ -2263,7 +2309,7 @@ mod tests {
         };
         assert_eq!(
             tooltip_rect_for_cell(1920, 1080, &corner),
-            Some((1300, 660, 560, 420))
+            Some((1240, 610, 680, 470))
         );
         let titles = vec![
             (
