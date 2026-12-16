@@ -39,7 +39,7 @@ commit_parsers = [
     { message = "^Bump version", skip = true },
     { message = "^Merge ", skip = true },
     { message = '(?i)^feat(\(|:|$)', group = "Features" },
-    { message = "^(Add|Show|Editable|Custom pins|Keep|Launch|Interactive|Smaller|Improve|Flatten|Give|Load|Move|Present|Port|Wire|Update ImGui|Upstream-style|Journal sync|Quest ID|Stop marker|Bind|Field|Capture|Make|Enable|Set up)", group = "Features" },
+    { message = "^(Add|Show|Editable|Custom pins|Keep|Launch|Interactive|Smaller|Slimmer|Improve|Flatten|Give|Load|Move|Present|Port|Wire|Update ImGui|Upstream-style|Journal sync|Quest ID|Quest list row|Stop marker|Bind|Field|Capture|Make|Enable|Set up|Collapsible|Pin/unpin|Price digits|Teach pipeline)", group = "Features" },
     { message = '(?i)^fix(\(|:|\s|$)', group = "Bug Fixes" },
     { message = "^Speed up|^Faster", group = "Performance" },
     { message = '(?i)^docs(\(|:|$)', group = "Documentation" },

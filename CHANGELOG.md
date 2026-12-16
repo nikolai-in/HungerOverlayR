@@ -5,11 +5,43 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.4.0] - 2026-12-16
+
+### Features
+
+- Collapsible quest sections, objective checkboxes, marker opacity slider, resize grip/cursors ([`db30dac`](https://github.com/nikolai-in/HungerOverlayR/commit/db30dac134da2ce6502c61a27581401bf8fa434e))
+
+- Quest list row buttons dead: selectable needs ALLOW_OVERLAP ([`55d86da`](https://github.com/nikolai-in/HungerOverlayR/commit/55d86daaeff1f2de82024a16514d54a3de84a068))
+
+- Pin/unpin quest items from the Map tab (Quest items here) ([`7860066`](https://github.com/nikolai-in/HungerOverlayR/commit/7860066636503363b2fd02ff64092f5ccb7c92c9))
+
+- Price digits at top-centre of item box on a translucent backdrop pill ([`84bfebf`](https://github.com/nikolai-in/HungerOverlayR/commit/84bfebfd23d7cf33671c55c28335297f49f929c5))
+
+- Slimmer item badges; prices as coin-coloured digits instead of chips ([`6392e7d`](https://github.com/nikolai-in/HungerOverlayR/commit/6392e7d47efeba82c2bf3a29b88f83fcff9f8a20))
+
+- Teach pipeline: collect unknown icons (incl. wide weapon slots) and learn them live ([`f0158f5`](https://github.com/nikolai-in/HungerOverlayR/commit/f0158f5aa8a8e35b6bfc75178552bbaa8c76648f))
+
+
+### Bug Fixes
+
+- Fix quest unpinning for game-tracked quests; add per-quest and per-item controls to quest detail ([`dd6c2ab`](https://github.com/nikolai-in/HungerOverlayR/commit/dd6c2abca422228d1898c0af5c0272f1fad2127a))
+
+- Fix quest-row Unpin click-through; per-item pin disabling; explicit pins bypass chance filter ([`52b5fa7`](https://github.com/nikolai-in/HungerOverlayR/commit/52b5fa7f6598ff8408bce84f4a1d611f565dfe1c))
+
+- Fix 4K scaling (font raster hidpi, panel/marker scaling) and surface hotkey failures ([`b20a899`](https://github.com/nikolai-in/HungerOverlayR/commit/b20a899243612c5dbd9ea158293bc095940d6285))
+
+
+### Other
+
+- Finish porting plan item 7 claims: update stale status texts ([`5a206c9`](https://github.com/nikolai-in/HungerOverlayR/commit/5a206c9b3bb676adfb50fd47d448962dcd680ffd))
+
+- Recording-driven tracking tests and perf probe; fix cold map identify false positives ([`2f284eb`](https://github.com/nikolai-in/HungerOverlayR/commit/2f284eb706006fd7b7a925cda1b89ef935bced0e))
+
 ## [v0.3.0] - 2026-12-15
 
 ### Features
 
-- Set up git-cliff changelogs for repo and releases ([`1853732`](https://github.com/nikolai-in/HungerOverlayR/commit/1853732e9d914b64557fe167d8a034618f7c2490))
+- Set up git-cliff changelogs for repo and releases ([`38a1cd9`](https://github.com/nikolai-in/HungerOverlayR/commit/38a1cd97bab6ae2e1bebad522e4ea3d4db932bcd))
 
 - Add optional Toggle item prices hotkey bind ([`d0c9b09`](https://github.com/nikolai-in/HungerOverlayR/commit/d0c9b09a827d33cfa456f1ca52458249ce416328))
 
