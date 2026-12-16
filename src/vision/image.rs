@@ -26,6 +26,57 @@ impl<'a> Frame<'a> {
     }
 }
 
+/// Area-average (box) downscale of an RGBA buffer to `target_h` rows.
+/// Box averaging rather than nearest-neighbour matters for the map
+/// tracker: NN sampling at non-integer ratios moirés fine texture and
+/// depresses NCC scores. Source blocks partition the frame, so each
+/// source pixel is touched about once.
+pub fn downscale_box(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    target_h: usize,
+) -> (Vec<u8>, usize, usize) {
+    let dw = ((width as f64 * target_h as f64) / height as f64)
+        .round()
+        .max(1.0) as usize;
+    let dh = target_h.min(height);
+    let mut out = vec![0u8; dw * dh * 4];
+    if width == 0 || height == 0 || data.is_empty() {
+        return (out, dw, dh);
+    }
+    for y in 0..dh {
+        let y0 = (y * height) / dh;
+        let y1 = (((y + 1) * height) / dh).max(y0 + 1).min(height);
+        for x in 0..dw {
+            let x0 = (x * width) / dw;
+            let x1 = (((x + 1) * width) / dw).max(x0 + 1).min(width);
+            let (mut sr, mut sg, mut sb, mut sa, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for sy in y0..y1 {
+                let row = sy * width * 4;
+                for sx in x0..x1 {
+                    let s = row + sx * 4;
+                    if s + 3 < data.len() {
+                        sr += data[s] as u32;
+                        sg += data[s + 1] as u32;
+                        sb += data[s + 2] as u32;
+                        sa += data[s + 3] as u32;
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                let d = (y * dw + x) * 4;
+                out[d] = (sr / n) as u8;
+                out[d + 1] = (sg / n) as u8;
+                out[d + 2] = (sb / n) as u8;
+                out[d + 3] = (sa / n) as u8;
+            }
+        }
+    }
+    (out, dw, dh)
+}
+
 pub fn to_gray(frame: &Frame<'_>) -> Vec<u8> {
     let mut g = vec![0u8; frame.width * frame.height];
     for (j, out) in g.iter_mut().enumerate() {

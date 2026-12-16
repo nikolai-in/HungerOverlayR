@@ -79,8 +79,16 @@ cargo run
 Optional knobs: `HUNGER_VIDEO_FPS` (frames fed to the recogniser per second, default 10),
 `HUNGER_VIDEO_SPEED` (replay speed multiplier, default 1), `HUNGER_VIDEO_WIDTH` (downscale
 the video to this width, default native), `HUNGER_VIDEO_LOOP=0` (play once instead of
-looping). `tests/video_pipeline.rs` exercises the same path automatically when an mp4 and
-ffmpeg are available.
+looping). `tests/video_pipeline.rs` exercises the same path automatically when recordings
+(`../HungerStash.mp4`, `../HungerMaps.mp4`; override with `HUNGER_STASH_VIDEO` /
+`HUNGER_MAPS_VIDEO`) and ffmpeg are available. The heavier sequential tracking and
+performance tests are `#[ignore]`d; run them with:
+
+```powershell
+cargo test --release --test video_pipeline -- --ignored --nocapture
+# or probe interactively:
+cargo run --release --example perf_replay -- stash   # or: maps
+```
 
 The initial target is Windows. Borderless-windowed mode will be needed for an overlay to appear
 above the game once the native overlay/window integration is implemented.

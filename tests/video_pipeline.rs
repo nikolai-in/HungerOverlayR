@@ -1,18 +1,30 @@
-// End-to-end pipeline tests driven by a gameplay recording instead of the
+// End-to-end pipeline tests driven by gameplay recordings instead of the
 // live game window: extract frames with ffmpeg, then run the same code the
-// app runs live (menu detection, grid finding, recogniser, journal OCR).
+// app runs live (menu detection, grid finding, item recogniser, map
+// tracker, journal OCR).
 //
-// The fixture is a recording of the Item Stash screen (2560x1440), expected
-// at ../hunger.mp4 relative to this crate (override with HUNGER_VIDEO).
-// ffmpeg is taken from $FFMPEG or PATH. When either fixture is unavailable
-// the tests print why and pass, so plain `cargo test` stays green on
-// machines without the recording; run with --nocapture to see the skip
-// reason and the per-frame diagnostics.
+// Fixtures (expected next to this crate's directory):
+// - ../HungerStash.mp4  (1920x1080, stash screen; overrides: HUNGER_STASH_VIDEO, HUNGER_VIDEO)
+// - ../HungerMaps.mp4   (1920x1080, in-game maps; override: HUNGER_MAPS_VIDEO)
+// - Game data (icon index + map pictures): $HUNGER_OVERLAY_DATA, else
+//   ../HungerOverlay/data (the Electron repo checkout), else ./data.
+// ffmpeg is taken from $FFMPEG, PATH, or the WinGet Gyan.FFmpeg install.
+// When a fixture is unavailable the tests print why and pass, so plain
+// `cargo test` stays green on machines without the recordings; run with
+// --nocapture to see skip reasons and per-frame diagnostics.
+//
+// The heavy tracking/performance tests are #[ignore]d (they stream
+// hundreds of frames through the pipelines):
+//   cargo test --release --test video_pipeline -- --ignored --nocapture
+// `examples/perf_replay.rs` runs the same analyses standalone.
 
 use std::{
+    collections::{BTreeMap, HashSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use hunger_overlay_native::{
@@ -21,45 +33,94 @@ use hunger_overlay_native::{
     live_capture::{LiveBadgeConfig, LiveCapture},
     vision::{
         grid::find_cells,
-        icon_index::IconIndex,
-        image::{to_gray, Frame},
-        recognise::Recogniser,
+        icon_index::{load_icon_index, IconIndex},
+        image::{downscale_box, to_gray, Frame},
+        map_locate::{identify_map, prepare_frame, prepare_map, PreparedMap},
+        map_screen::map_screen_open,
+        map_track::{MapTracker, TrackStep},
+        recognise::{CellStatus, Recogniser},
         screen::menu_open,
     },
 };
 
-const FRAME_TIMES: [u32; 5] = [1, 5, 10, 15, 20];
+const FRAME_TIMES: [u32; 6] = [5, 30, 60, 120, 180, 240];
 
-fn video_path() -> PathBuf {
-    if let Ok(path) = std::env::var("HUNGER_VIDEO") {
-        return PathBuf::from(path);
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn stash_video() -> PathBuf {
+    if let Ok(p) = std::env::var("HUNGER_STASH_VIDEO").or_else(|_| std::env::var("HUNGER_VIDEO")) {
+        return PathBuf::from(p);
     }
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("hunger.mp4")
+    manifest_dir().join("..").join("HungerStash.mp4")
+}
+
+fn maps_video() -> PathBuf {
+    if let Ok(p) = std::env::var("HUNGER_MAPS_VIDEO") {
+        return PathBuf::from(p);
+    }
+    manifest_dir().join("..").join("HungerMaps.mp4")
 }
 
 fn ffmpeg_path() -> PathBuf {
-    std::env::var_os("FFMPEG").map_or_else(|| PathBuf::from("ffmpeg"), PathBuf::from)
+    if let Some(p) = std::env::var_os("FFMPEG") {
+        return PathBuf::from(p);
+    }
+    if Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return PathBuf::from("ffmpeg");
+    }
+    // WinGet (Gyan.FFmpeg) often isn't on PATH for existing shells.
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = Path::new(&local).join("Microsoft\\WinGet\\Packages");
+        if let Ok(entries) = fs::read_dir(&base) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with("Gyan.FFmpeg") {
+                    if let Ok(inner) = fs::read_dir(e.path()) {
+                        for v in inner.flatten() {
+                            let exe = v.path().join("bin\\ffmpeg.exe");
+                            if exe.exists() {
+                                return exe;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from("ffmpeg")
 }
 
-/// (video, ffmpeg) if both are usable; otherwise explains the skip.
+/// (video, ffmpeg) for the stash recording if both are usable.
 fn fixtures() -> Option<(PathBuf, PathBuf)> {
-    let video = video_path();
+    usable(&stash_video(), "stash")
+}
+
+/// (video, ffmpeg) for the maps recording if both are usable.
+fn maps_fixtures() -> Option<(PathBuf, PathBuf)> {
+    usable(&maps_video(), "maps")
+}
+
+fn usable(video: &Path, label: &str) -> Option<(PathBuf, PathBuf)> {
     if !video.exists() {
         eprintln!(
-            "skipping video tests: {} not found (set HUNGER_VIDEO)",
-            video.display()
+            "skipping {label} video tests: {} not found (set HUNGER_{}_VIDEO)",
+            video.display(),
+            label.to_uppercase()
         );
         return None;
     }
     let ffmpeg = ffmpeg_path();
     let probe = Command::new(&ffmpeg).arg("-version").output();
     match probe {
-        Ok(output) if output.status.success() => Some((video, ffmpeg)),
+        Ok(output) if output.status.success() => Some((video.to_path_buf(), ffmpeg)),
         _ => {
             eprintln!(
-                "skipping video tests: ffmpeg at {} not runnable (set FFMPEG)",
+                "skipping {label} video tests: ffmpeg at {} not runnable (set FFMPEG)",
                 ffmpeg.display()
             );
             None
@@ -67,17 +128,37 @@ fn fixtures() -> Option<(PathBuf, PathBuf)> {
     }
 }
 
+/// Game-data dir with db.json + icon index + map pictures, if available.
+fn data_dir() -> Option<PathBuf> {
+    if let Ok(d) = std::env::var("HUNGER_OVERLAY_DATA") {
+        let p = PathBuf::from(d);
+        if p.join("db.json").exists() {
+            return Some(p);
+        }
+    }
+    let sibling = manifest_dir().join("..").join("HungerOverlay").join("data");
+    if sibling.join("db.json").exists() {
+        return Some(sibling);
+    }
+    let local = manifest_dir().join("data");
+    local.join("db.json").exists().then_some(local)
+}
+
 fn frame_png(video: &Path, ffmpeg: &Path, secs: u32) -> Option<PathBuf> {
+    let stem = video
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".to_string());
     let dir = std::env::temp_dir().join("hunger-overlay-video-frames");
     fs::create_dir_all(&dir).ok()?;
-    let out = dir.join(format!("frame-{secs}.png"));
+    let out = dir.join(format!("{stem}-{secs}.png"));
     if out.exists() {
         return Some(out);
     }
     // Tests run in parallel and extract the same frames: write to a
     // per-process temp file and rename into place, so readers never see a
     // partially written PNG.
-    let tmp = dir.join(format!("frame-{secs}.{}.tmp.png", std::process::id()));
+    let tmp = dir.join(format!("{stem}-{secs}.{}.tmp.png", std::process::id()));
     let status = Command::new(ffmpeg)
         .args(["-y", "-v", "error", "-ss", &secs.to_string(), "-i"])
         .arg(video)
@@ -92,8 +173,6 @@ fn frame_png(video: &Path, ffmpeg: &Path, secs: u32) -> Option<PathBuf> {
     match fs::rename(&tmp, &out) {
         Ok(()) => Some(out),
         Err(_) => {
-            // Another thread published it first (rename cannot replace on
-            // Windows); use theirs if complete.
             let _ = fs::remove_file(&tmp);
             out.exists().then_some(out)
         }
@@ -124,6 +203,120 @@ fn stash_frames() -> Vec<(u32, PathBuf, Vec<u8>, u32, u32)> {
     frames
 }
 
+/// One frame of `video` at `secs`, or None when fixtures are unavailable.
+fn one_frame(video: &Path, ffmpeg: &Path, secs: u32) -> Option<(Vec<u8>, u32, u32)> {
+    frame_png(video, ffmpeg, secs).map(|p| load_rgba(&p))
+}
+
+/// Prepared grey map pictures (2048px), replicating live_capture::load_maps.
+fn load_prepared_maps(dir: &Path) -> BTreeMap<String, PreparedMap> {
+    let raw = dir.join("maps").join("raw");
+    let db = dir.join("db.json");
+    let data = hunger_overlay_native::quest_markers::load_quest_markers(&raw, &db)
+        .expect("quest marker data should load");
+    let images = dir.join("images");
+    // Decode/resize/integrate in parallel like production load_maps
+    // (serial 4096px WebP work is ~25s in a debug test run).
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for m in &data.maps {
+            let Some(path) = &m.image else { continue };
+            let file = hunger_overlay_native::image_path::image_file(&images, path);
+            let slug = m.slug.clone();
+            let site_side = m.w.max(1.0);
+            handles.push(scope.spawn(move || {
+                let img = image::open(&file).ok()?;
+                let grey = img
+                    .resize_exact(2048, 2048, image::imageops::FilterType::Triangle)
+                    .to_luma8();
+                Some((slug, prepare_map(grey.as_raw(), 2048, site_side)))
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    })
+}
+
+fn pct(mut v: Vec<f64>, p: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let i = ((v.len() as f64 - 1.0) * p / 100.0).round() as usize;
+    v[i.min(v.len() - 1)]
+}
+
+fn median(v: &[f64]) -> f64 {
+    pct(v.to_vec(), 50.0)
+}
+
+/// Streams raw RGBA frames from `video` (ffmpeg pipe) for the heavy tests.
+struct FrameStream {
+    child: Child,
+    width: usize,
+    height: usize,
+}
+
+impl FrameStream {
+    fn spawn(
+        video: &Path,
+        ffmpeg: &Path,
+        fps: f64,
+        start: f64,
+        dur: f64,
+        w: usize,
+        h: usize,
+    ) -> Self {
+        let mut args: Vec<String> = vec!["-v".into(), "error".into()];
+        if start > 0.0 {
+            args.push("-ss".into());
+            args.push(format!("{start:.3}"));
+        }
+        args.push("-i".into());
+        args.push(video.display().to_string());
+        if dur > 0.0 {
+            args.push("-t".into());
+            args.push(format!("{dur:.3}"));
+        }
+        args.push("-vf".into());
+        args.push(format!("fps={fps}"));
+        args.push("-f".into());
+        args.push("rawvideo".into());
+        args.push("-pix_fmt".into());
+        args.push("rgba".into());
+        args.push("pipe:1".into());
+        let child = Command::new(ffmpeg)
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ffmpeg");
+        Self {
+            child,
+            width: w,
+            height: h,
+        }
+    }
+
+    fn next_frame(&mut self) -> Option<Vec<u8>> {
+        let size = self.width * self.height * 4;
+        let mut buf = vec![0u8; size];
+        let mut stdout = self.child.stdout.take()?;
+        let ok = stdout.read_exact(&mut buf).is_ok();
+        self.child.stdout = Some(stdout);
+        ok.then_some(buf)
+    }
+}
+
+impl Drop for FrameStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[test]
 fn stash_frames_report_menu_open() {
     for (secs, _, data, width, height) in stash_frames() {
@@ -140,8 +333,8 @@ fn stash_frames_report_menu_open() {
     }
 
     // Negative control: a blank frame must not look like an open menu.
-    let blank = vec![0u8; 2560 * 1440 * 4];
-    let frame = Frame::new(&blank, 2560, 1440);
+    let blank = vec![0u8; 1920 * 1080 * 4];
+    let frame = Frame::new(&blank, 1920, 1080);
     assert!(
         !menu_open(&frame).open,
         "blank frame must not be detected as open"
@@ -155,10 +348,12 @@ fn stash_frames_yield_grid_cells() {
         let gray = to_gray(&frame);
         let cells = find_cells(&frame, Some(&gray));
         eprintln!("t={secs}s cells={}", cells.len());
-        // Observed on this recording: 117-128 cells per frame.
+        // Observed on the 1080p recording: 116-129 cells on the full
+        // General Storage grid; t=240s is the Weapon Storage tab
+        // (26/30 slots), which legitimately yields 67.
         assert!(
-            cells.len() >= 80,
-            "expected a full stash grid at {secs}s, found {}",
+            cells.len() >= 60,
+            "expected a stash grid at {secs}s, found {}",
             cells.len()
         );
         for cell in &cells {
@@ -173,8 +368,8 @@ fn stash_frames_yield_grid_cells() {
 
 #[test]
 fn recogniser_runs_on_video_frame_with_empty_icon_index() {
-    // This repo ships no data/icon-index.json, so classification must degrade
-    // gracefully (no recognised items, no panic) rather than crash.
+    // With an empty icon index, classification must degrade gracefully
+    // (no recognized items, no panic) rather than crash.
     let Some((secs, _, data, width, height)) = stash_frames().into_iter().next() else {
         return;
     };
@@ -196,29 +391,200 @@ fn recogniser_runs_on_video_frame_with_empty_icon_index() {
     );
 }
 
+/// With the real icon index, a settled stash frame recognises most items.
+/// Calibrated on HungerStash.mp4 (t=20s is settled browsing): ~75 of ~125
+/// cells recognized, dozens of distinct items.
+#[test]
+fn stash_frame_recognises_items_with_real_index() {
+    let Some(dir) = data_dir() else {
+        eprintln!("skipping: no game data dir (set HUNGER_OVERLAY_DATA)");
+        return;
+    };
+    let Some((video, ffmpeg)) = fixtures() else {
+        return;
+    };
+    let Some(index) = load_icon_index(&dir) else {
+        eprintln!("skipping: no icon index in {}", dir.display());
+        return;
+    };
+    let Some((data, width, height)) = one_frame(&video, &ffmpeg, 20) else {
+        return;
+    };
+    let frame = Frame::new(&data, width as usize, height as usize);
+    let mut recogniser = Recogniser::new(600);
+    let t0 = Instant::now();
+    let result = recogniser.recognise(&frame, &index, false, true, None);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let recognized: Vec<_> = result
+        .cells
+        .iter()
+        .filter(|c| matches!(c.status, CellStatus::Item | CellStatus::Shared))
+        .collect();
+    let unique: HashSet<&str> = recognized
+        .iter()
+        .filter_map(|c| c.items.first())
+        .map(|i| i.path.as_str())
+        .collect();
+    eprintln!(
+        "t=20s cells={} recognized={} unique_items={} recognise_ms={ms:.1} stats={:?}",
+        result.cells.len(),
+        recognized.len(),
+        unique.len(),
+        recogniser.take_stats()
+    );
+    assert!(result.open);
+    assert!(
+        recognized.len() >= 50,
+        "settled stash frame should recognise most items, got {}",
+        recognized.len()
+    );
+    assert!(
+        unique.len() >= 25,
+        "expected dozens of distinct items, got {}",
+        unique.len()
+    );
+}
+
 #[test]
 fn journal_list_image_preparation_from_video_frame() {
     let Some((secs, _, data, width, height)) = stash_frames().into_iter().next() else {
         return;
     };
     let prepared = journal::prepare_list_image(&data, width, height)
-        .expect("2560x1440 frame should yield a journal list image");
-    // list_box at 1440p is 640x1180, scaled to OCR_HEIGHT=2880 (x2).
-    assert_eq!(prepared.width(), 1280, "t={secs}s");
-    assert_eq!(prepared.height(), 2360, "t={secs}s");
+        .expect("1080p frame should yield a journal list image");
+    // list_box scaled so the frame height maps to OCR_HEIGHT=2880.
+    let b = journal::list_box(width, height);
+    let scale = 2880.0 / height.max(1) as f64;
+    assert_eq!(
+        prepared.width(),
+        ((b.width as f64 * scale).round() as u32).max(1),
+        "t={secs}s"
+    );
+    assert_eq!(
+        prepared.height(),
+        ((b.height as f64 * scale).round() as u32).max(1),
+        "t={secs}s"
+    );
+}
+
+/// The recording's three in-game maps identify at their default/zoomed
+/// views; the world "Select Location" screen must not look like an
+/// in-game map (help box absent).
+#[test]
+fn maps_frames_identify_default_views() {
+    let Some(dir) = data_dir() else {
+        eprintln!("skipping: no game data dir (set HUNGER_OVERLAY_DATA)");
+        return;
+    };
+    let Some((video, ffmpeg)) = maps_fixtures() else {
+        return;
+    };
+    let maps = load_prepared_maps(&dir);
+    assert!(
+        maps.len() >= 3,
+        "expected the location maps prepared, got {}",
+        maps.len()
+    );
+    // (timestamp, expected slug): Sarlat default view, Sombre deeply
+    // zoomed, Jacques default view — from HungerMaps.mp4.
+    for (secs, expected) in [
+        (5u32, "sarlat-farm"),
+        (45, "sombre-forest"),
+        (65, "jacques-bridge"),
+    ] {
+        let Some((data, width, height)) = one_frame(&video, &ffmpeg, secs) else {
+            return;
+        };
+        let (small, sw, sh) = downscale_box(&data, width as usize, height as usize, 540);
+        let frame = Frame::new(&small, sw, sh);
+        assert!(
+            map_screen_open(&frame).open,
+            "in-game map should be detected open at {secs}s"
+        );
+        let prepared = prepare_frame(&frame);
+        let t0 = Instant::now();
+        let found = identify_map(&prepared, &maps, 0.75);
+        eprintln!(
+            "t={secs}s identify={:?} ms={:.1}",
+            found.as_ref().map(|(s, t)| (s.clone(), t.score)),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        let (slug, transform) = found.unwrap_or_else(|| panic!("no map identified at {secs}s"));
+        assert_eq!(slug, expected, "at {secs}s");
+        assert!(
+            transform.score >= 0.8,
+            "identify score at {secs}s too low: {}",
+            transform.score
+        );
+    }
+    // Negative control: t=30s is the world map ("Select Location").
+    let Some((data, width, height)) = one_frame(&video, &ffmpeg, 30) else {
+        return;
+    };
+    let (small, sw, sh) = downscale_box(&data, width as usize, height as usize, 540);
+    let frame = Frame::new(&small, sw, sh);
+    assert!(
+        !map_screen_open(&frame).open,
+        "world map at 30s must not pass the in-game help-box check"
+    );
+}
+
+/// The tracker keeps Jacques' Bridge placed across a pan: two frames a
+/// few seconds apart both place, on the same map, at different offsets.
+#[test]
+fn map_tracker_follows_jacques_pan() {
+    let Some(dir) = data_dir() else {
+        eprintln!("skipping: no game data dir (set HUNGER_OVERLAY_DATA)");
+        return;
+    };
+    let Some((video, ffmpeg)) = maps_fixtures() else {
+        return;
+    };
+    let maps = load_prepared_maps(&dir);
+    let mut tracker = MapTracker::default();
+    let mut transforms = Vec::new();
+    for secs in [61u32, 69] {
+        let Some((data, width, height)) = one_frame(&video, &ffmpeg, secs) else {
+            return;
+        };
+        let (small, sw, sh) = downscale_box(&data, width as usize, height as usize, 540);
+        let frame = Frame::new(&small, sw, sh);
+        match tracker.step(&frame, &maps) {
+            TrackStep::Open { slug, transform } => {
+                assert_eq!(slug, "jacques-bridge", "at {secs}s");
+                assert!(
+                    transform.score >= 0.75,
+                    "at {secs}s score={}",
+                    transform.score
+                );
+                transforms.push(transform);
+            }
+            other => panic!("expected Open at {secs}s, got {other:?}"),
+        }
+    }
+    // Pan between the frames must show up in the offset (540p px, x2 for
+    // full-res equivalents in the message only).
+    let d = (transforms[1].ox - transforms[0].ox).hypot(transforms[1].oy - transforms[0].oy);
+    eprintln!("pan offset delta (540p px) = {d:.1}");
+    assert!(
+        d > 5.0,
+        "expected the pan to move the transform, delta={d:.1}"
+    );
 }
 
 /// Live replay: `LiveCapture::start_video` spawns ffmpeg, the supervisor
 /// recognises frames, and a marker frame gets published — the same path the
 /// app hits with `HUNGER_VIDEO_REPLAY` set. Uses a minimal empty icon index
-/// (this repo ships no data files), so badges stay empty but publishing at
-/// native frame size is asserted.
+/// (so badges stay empty), asserting publishing at the recording's size.
 #[test]
 fn video_replay_publishes_marker_frames() {
     let Some((video, ffmpeg)) = fixtures() else {
         return;
     };
     std::env::set_var("FFMPEG", &ffmpeg);
+    let Some((_, _, _, width, height)) = stash_frames().into_iter().next() else {
+        return;
+    };
 
     let dir =
         std::env::temp_dir().join(format!("hunger-overlay-video-live-{}", std::process::id()));
@@ -238,17 +604,14 @@ fn video_replay_publishes_marker_frames() {
     });
     live.enable();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let deadline = Instant::now() + Duration::from_secs(90);
     let mut seen = None;
-    while std::time::Instant::now() < deadline {
-        if let Some(status) = Some(live.status()) {
-            eprintln!("live status: {:?}", status.message);
-        }
+    while Instant::now() < deadline {
         if let Some(frame) = live.visible_frame() {
             seen = Some(frame);
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500));
     }
     let status = live.status();
     let preview = live.latest_preview();
@@ -256,16 +619,16 @@ fn video_replay_publishes_marker_frames() {
     // Playback controls: pause freezes the position, seek jumps to the target.
     live.set_video_paused(true);
     assert!(live.video_playback().paused);
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(600));
     let paused_position = live.video_playback().position_secs;
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(600));
     let later_position = live.video_playback().position_secs;
     assert!(
         later_position <= paused_position + 0.05,
         "paused replay must not advance ({paused_position} -> {later_position})"
     );
     live.seek_video(5.0);
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    std::thread::sleep(Duration::from_millis(800));
     let sought = live.video_playback().position_secs;
     assert!(
         sought >= 5.0,
@@ -280,19 +643,23 @@ fn video_replay_publishes_marker_frames() {
         "published frame {}x{} status={:?}",
         frame.width, frame.height, status.message
     );
-    assert_eq!((frame.width, frame.height), (2560, 1440));
+    assert_eq!(
+        (frame.width as u32, frame.height as u32),
+        (width, height),
+        "published at the recording's native size"
+    );
     assert!(frame.badges.is_empty(), "empty icon index yields no badges");
 
     // The in-app video preview is fed from the same processed frame.
     let preview = preview.expect("video replay should expose a preview snapshot");
     assert_eq!(
-        (preview.frame.width, preview.frame.height),
-        (2560, 1440),
+        (preview.frame.width as u32, preview.frame.height as u32),
+        (width, height),
         "preview frame at native replay size"
     );
     assert!(
         preview.cells.len() >= 80,
-        "preview should carry the recognised grid ({} cells)",
+        "preview should carry the recognized grid ({} cells)",
         preview.cells.len()
     );
 }
@@ -318,8 +685,8 @@ fn ocr_reads_stash_labels_and_rejects_journal_heading() {
             line.text, line.x, line.y, line.w, line.h
         );
     }
-    // On this recording OCR reads both headings exactly; 0.8 leaves room for
-    // minor OCR noise while still catching a broken OCR/prep pipeline.
+    // OCR reads both headings; 0.8 leaves room for minor OCR noise while
+    // still catching a broken OCR/prep pipeline.
     for expected in ["ITEM STASH", "INVENTORY", "BACK"] {
         let found = lines
             .iter()
@@ -329,4 +696,264 @@ fn ocr_reads_stash_labels_and_rejects_journal_heading() {
     // The stash screen is not the Journal: heading detection must say so,
     // which is what stops a journal sync from misreading this screen.
     assert_eq!(journal::journal_heading(&lines), None);
+}
+
+/// Heavy: sequential item tracking over the settled-browsing (10-30s) and
+/// continuous-scroll (195-220s) segments of HungerStash.mp4 at 5 fps.
+/// Recogniser policy mirrors the live driver's cadence: full relayout
+/// every 3rd frame while scrolling would be production's job, so here we
+/// relayout every 10th frame settled / every 3rd in the scroll segment
+/// via the same Recogniser entry points. Asserts recognition stability,
+/// recovery after scroll bursts, and prints classify timings.
+#[test]
+#[ignore = "heavy video tracking/performance test; run: cargo test --release --test video_pipeline -- --ignored --nocapture"]
+fn stash_tracking_continuity_and_performance() {
+    let Some(dir) = data_dir() else {
+        eprintln!("skipping: no game data dir (set HUNGER_OVERLAY_DATA)");
+        return;
+    };
+    let Some((video, ffmpeg)) = fixtures() else {
+        return;
+    };
+    let Some(index) = load_icon_index(&dir) else {
+        eprintln!("skipping: no icon index in {}", dir.display());
+        return;
+    };
+    // Native dims from one extracted frame (stream assumes them).
+    let Some((_, w, h)) = one_frame(&video, &ffmpeg, 10) else {
+        return;
+    };
+    let (mut recogniser, mut durations, mut recognized_counts, mut continuity) =
+        (Recogniser::new(600), Vec::new(), Vec::new(), Vec::new());
+    let mut prev: Vec<(String, i32, i32)> = Vec::new();
+    let mut pending = 0usize;
+    let mut cells_total = 0usize;
+
+    // (start, duration, relayout_every_frames, min_median_recognized, label)
+    for (start, dur, every, min_median, label) in [
+        (10.0f64, 20.0f64, 10usize, 65.0f64, "settled"),
+        (195.0f64, 25.0f64, 3usize, 40.0f64, "scroll"),
+    ] {
+        let mut src = FrameStream::spawn(&video, &ffmpeg, 5.0, start, dur, w as usize, h as usize);
+        let mut seg_recog: Vec<f64> = Vec::new();
+        let mut seg_cont: Vec<f64> = Vec::new();
+        let mut seg_durations: Vec<f64> = Vec::new();
+        let mut n = 0usize;
+        while let Some(data) = src.next_frame() {
+            let frame = Frame::new(&data, w as usize, h as usize);
+            let relayout = n == 0 || n % every == 0;
+            let t0 = Instant::now();
+            let result = recogniser.recognise(&frame, &index, false, relayout, None);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            seg_durations.push(ms);
+            durations.push(ms);
+            recogniser.take_stats();
+            assert!(result.open, "{label} segment frame {n} should be open");
+            pending += result
+                .cells
+                .iter()
+                .filter(|c| c.status == CellStatus::Pending)
+                .count();
+            cells_total += result.cells.len();
+            let recognized: Vec<(String, i32, i32)> = result
+                .cells
+                .iter()
+                .filter(|c| matches!(c.status, CellStatus::Item | CellStatus::Shared))
+                .filter_map(|c| {
+                    c.items
+                        .first()
+                        .map(|i| (i.path.clone(), c.cell.x as i32, c.cell.y as i32))
+                })
+                .collect();
+            seg_recog.push(recognized.len() as f64);
+            recognized_counts.push(recognized.len() as f64);
+            if !prev.is_empty() && !recognized_is_empty(&recognized) {
+                let kept = prev
+                    .iter()
+                    .filter(|(p, x, y)| {
+                        recognized.iter().any(|(q, qx, qy)| {
+                            p == q && (x - qx).abs() <= 32 && (y - qy).abs() <= 32
+                        })
+                    })
+                    .count();
+                let c = kept as f64 / prev.len() as f64;
+                seg_cont.push(c);
+                continuity.push(c);
+            }
+            prev = recognized;
+            n += 1;
+        }
+        let med = median(&seg_recog);
+        eprintln!(
+            "{label}: frames={n} recog median={med:.0} min={:.0} continuity median={:.2} min={:.2} ms median={:.1} p95={:.1} max={:.1}",
+            seg_recog.iter().copied().fold(f64::INFINITY, f64::min),
+            median(&seg_cont),
+            seg_cont.iter().copied().fold(f64::INFINITY, f64::min),
+            median(&seg_durations),
+            pct(seg_durations.clone(), 95.0),
+            seg_durations.iter().copied().fold(0.0f64, f64::max),
+        );
+        assert!(
+            med >= min_median,
+            "{label} segment median recognized {med:.0} < {min_median}"
+        );
+        if label == "scroll" {
+            // Recovery: every window of 3 consecutive frames (one relayout
+            // cadence) must contain a well-recognized frame.
+            for win in seg_recog.windows(3) {
+                assert!(
+                    win.iter().copied().fold(f64::MIN, f64::max) >= 60.0,
+                    "scroll segment: no frame with >=60 recognized in window {win:?}"
+                );
+            }
+        } else {
+            let min_cont = seg_cont.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(
+                min_cont >= 0.8,
+                "settled segment continuity dipped to {min_cont:.2}"
+            );
+        }
+    }
+    eprintln!(
+        "overall: ms median={:.1} p95={:.1} pending_share={:.2}%",
+        median(&durations),
+        pct(durations.clone(), 95.0),
+        if cells_total > 0 {
+            pending as f64 * 100.0 / cells_total as f64
+        } else {
+            0.0
+        }
+    );
+    // Generous release-calibrated bounds (probe: median ~2ms, p95 ~85ms).
+    assert!(median(&durations) < 100.0, "median recognise too slow");
+    assert!(pct(durations, 95.0) < 1000.0, "p95 recognise too slow");
+    let _ = continuity;
+}
+
+fn recognized_is_empty(v: &[(String, i32, i32)]) -> bool {
+    v.is_empty()
+}
+
+/// Heavy: full HungerMaps.mp4 through the production tracker path
+/// (540p box downscale + MapTracker). Asserts identify latency, placed
+/// fraction while the help box says open, slug sequence, and stationary
+/// transform stability; prints step timings.
+#[test]
+#[ignore = "heavy video tracking/performance test; run: cargo test --release --test video_pipeline -- --ignored --nocapture"]
+fn maps_tracking_continuity_and_performance() {
+    let Some(dir) = data_dir() else {
+        eprintln!("skipping: no game data dir (set HUNGER_OVERLAY_DATA)");
+        return;
+    };
+    let Some((video, ffmpeg)) = maps_fixtures() else {
+        return;
+    };
+    let maps = load_prepared_maps(&dir);
+    let Some((_, w, h)) = one_frame(&video, &ffmpeg, 5) else {
+        return;
+    };
+    let fps = 5.0f64;
+    let mut src = FrameStream::spawn(&video, &ffmpeg, fps, 0.0, 0.0, w as usize, h as usize);
+    let mut tracker = MapTracker::default();
+    let mut durations: Vec<f64> = Vec::new();
+    let mut n = 0usize;
+    let mut help_open = 0usize;
+    let mut placed = 0usize;
+    let mut first_help: Option<usize> = None;
+    let mut first_open: Option<usize> = None;
+    let mut slug_order: Vec<String> = Vec::new();
+    let mut prev_open: Option<(String, f64, f64, f64, f64)> = None; // slug, s, ox, oy, ms
+    let mut stationary_max_jump = 0.0f64;
+    while let Some(data) = src.next_frame() {
+        let (small, sw, sh) = downscale_box(&data, w as usize, h as usize, 540);
+        let frame = Frame::new(&small, sw, sh);
+        let truth = map_screen_open(&frame).open;
+        if truth {
+            help_open += 1;
+            if first_help.is_none() {
+                first_help = Some(n);
+            }
+        }
+        let t0 = Instant::now();
+        let step = tracker.step(&frame, &maps);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        durations.push(ms);
+        match &step {
+            TrackStep::Open { slug, transform } => {
+                if truth {
+                    placed += 1;
+                }
+                if first_open.is_none() {
+                    first_open = Some(n);
+                }
+                if slug_order.last() != Some(slug) {
+                    slug_order.push(slug.clone());
+                }
+                let scale_x = w as f64 / sw.max(1) as f64;
+                let scale_y = h as f64 / sh.max(1) as f64;
+                let cur = (
+                    slug.clone(),
+                    transform.s * scale_y,
+                    transform.ox * scale_x,
+                    transform.oy * scale_y,
+                    ms,
+                );
+                if let Some(prev) = &prev_open {
+                    // Kept-track frames (both steps cheap) must not jump.
+                    if prev.0 == cur.0 && prev.4 < 20.0 && ms < 20.0 {
+                        let jump = (cur.2 - prev.2).hypot(cur.3 - prev.3);
+                        stationary_max_jump = stationary_max_jump.max(jump);
+                    }
+                }
+                prev_open = Some(cur);
+            }
+            _ => prev_open = None,
+        }
+        n += 1;
+    }
+    let frac = if help_open > 0 {
+        placed as f64 / help_open as f64
+    } else {
+        0.0
+    };
+    let latency_frames = match (first_help, first_open) {
+        (Some(a), Some(b)) => b as i32 - a as i32,
+        _ => i32::MAX,
+    };
+    eprintln!(
+        "maps: frames={n} help_open={help_open} placed={placed} ({:.1}%) latency_frames={latency_frames} slug_order={slug_order:?} stationary_jump={stationary_max_jump:.1}px ms median={:.1} p95={:.1} max={:.1}",
+        frac * 100.0,
+        median(&durations),
+        pct(durations.clone(), 95.0),
+        durations.iter().copied().fold(0.0f64, f64::max),
+    );
+    assert!(
+        n > 300,
+        "expected the full recording streamed, got {n} frames"
+    );
+    assert!(
+        latency_frames <= 5,
+        "first placement took {latency_frames} frames after the map opened"
+    );
+    assert!(
+        frac >= 0.95,
+        "only {:.1}% of help-open frames placed (probe: 99.3%)",
+        frac * 100.0
+    );
+    assert_eq!(
+        slug_order,
+        vec![
+            "sarlat-farm".to_string(),
+            "sombre-forest".to_string(),
+            "jacques-bridge".to_string()
+        ],
+        "slug sequence across the recording"
+    );
+    assert!(
+        stationary_max_jump < 10.0,
+        "kept-track transform jumped {stationary_max_jump:.1}px while stationary"
+    );
+    // Generous release-calibrated bounds (probe: median 2ms, p95 143ms).
+    assert!(median(&durations) < 100.0, "median map step too slow");
+    assert!(pct(durations, 95.0) < 1000.0, "p95 map step too slow");
 }

@@ -594,20 +594,20 @@ pub fn identify_map(
             return best;
         }
     }
-    // Full searches are the expensive part: try maps in default-score order
-    // and stop at the first confident locate (the correct map nearly always
-    // has the best default score, even when the view is panned/zoomed).
+    // Full searches are the expensive part, but every map must be searched:
+    // wrong maps false-positive confidently (0.92-0.99) because the shared
+    // parchment-border-vs-black-background shape dominates NCC at the
+    // default view, so an early exit at >=0.9 settles on the wrong map
+    // (measured on HungerMaps.mp4 frames). The correct map still wins the
+    // argmax (0.996+ vs <=0.99 wrong), so search them all, in
+    // default-score order, and keep the best.
     order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     best = None;
     for (slug, _) in order {
         let m = maps.get(slug).expect("key from same map");
         if let Some(t) = locate_map(f, m, None) {
-            let is_best = best.as_ref().is_none_or(|(_, b)| t.score > b.score);
-            if is_best {
+            if best.as_ref().is_none_or(|(_, b)| t.score > b.score) {
                 best = Some((slug.clone(), t));
-            }
-            if best.as_ref().is_some_and(|(_, b)| b.score >= 0.9) {
-                break;
             }
         }
     }

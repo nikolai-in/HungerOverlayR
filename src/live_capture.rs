@@ -1551,53 +1551,15 @@ fn changed_share(a: &[u8], b: &[u8]) -> f64 {
 }
 
 /// Area-average (box) downscale of an RGBA frame to `target_h` rows (for
-/// map tracking; the transform is scaled back by the caller). Box
-/// averaging rather than nearest-neighbour matters: NN sampling at
-/// non-integer ratios moirés the fine map texture and depresses NCC
-/// scores, which pushed identifications off the cheap default-view fast
-/// path into full searches. The source blocks partition the frame, so
-/// this still touches each source pixel about once.
+/// map tracking; the transform is scaled back by the caller). See
+/// `vision::image::downscale_box`.
 fn downscale_rgba(
     data: &[u8],
     width: usize,
     height: usize,
     target_h: usize,
 ) -> (Vec<u8>, usize, usize) {
-    let dw = ((width as f64 * target_h as f64) / height as f64)
-        .round()
-        .max(1.0) as usize;
-    let dh = target_h.min(height);
-    let mut out = vec![0u8; dw * dh * 4];
-    for y in 0..dh {
-        let y0 = (y * height) / dh;
-        let y1 = (((y + 1) * height) / dh).max(y0 + 1).min(height);
-        for x in 0..dw {
-            let x0 = (x * width) / dw;
-            let x1 = (((x + 1) * width) / dw).max(x0 + 1).min(width);
-            let (mut sr, mut sg, mut sb, mut sa, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
-            for sy in y0..y1 {
-                let row = sy * width * 4;
-                for sx in x0..x1 {
-                    let s = row + sx * 4;
-                    if s + 3 < data.len() {
-                        sr += data[s] as u32;
-                        sg += data[s + 1] as u32;
-                        sb += data[s + 2] as u32;
-                        sa += data[s + 3] as u32;
-                        n += 1;
-                    }
-                }
-            }
-            if n > 0 {
-                let d = (y * dw + x) * 4;
-                out[d] = (sr / n) as u8;
-                out[d + 1] = (sg / n) as u8;
-                out[d + 2] = (sb / n) as u8;
-                out[d + 3] = (sa / n) as u8;
-            }
-        }
-    }
-    (out, dw, dh)
+    crate::vision::image::downscale_box(data, width, height, target_h)
 }
 
 /// Cached marker thumbnail by site path (failures cached too). The pixels
