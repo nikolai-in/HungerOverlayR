@@ -867,24 +867,33 @@ pub struct QuestMarkerGroup {
     pub spots: Vec<QuestSpot>,
 }
 
-/// Whether a quest's objectives are staged one after another (vs
-/// parallel collect objectives that can be gathered in any order).
-/// Heuristic from the data: multi-objective quests with any
-/// non-Collect step (Discover/Inspect/Talk/Deposit/…) are sequential
-/// chains; all-Collect quests are parallel gathering lists.
+fn kind_is_collect(kind: Option<&str>) -> bool {
+    kind.is_some_and(|k| k.eq_ignore_ascii_case("collect"))
+}
+
+/// Whether a quest has staged story steps (vs purely parallel collect
+/// objectives). Heuristic from the data: multi-objective quests with
+/// any non-Collect step (Discover/Inspect/Talk/Deposit/…) have a
+/// sequential story chain; all-Collect quests are parallel gathering.
+/// Collect objectives themselves always stay active (you can gather
+/// any of them at any time); only the non-Collect chain is gated.
+/// (Kinds in raw marker data are lowercase; db.json capitalises them.)
 pub fn quest_is_staged(q: &MapQuestInfo) -> bool {
     q.objectives.len() > 1
         && q.objectives
             .iter()
-            .any(|o| o.kind.as_deref() != Some("Collect"))
+            .any(|o| !kind_is_collect(o.kind.as_deref()))
 }
 
-/// Index of the first not-done objective (the current stage), if any.
+/// Index of the first not-done non-Collect objective (the current
+/// story stage), if any. Collect objectives never gate.
 pub fn current_objective_index(q: &MapQuestInfo, obj_done: &[String]) -> Option<usize> {
     q.objectives.iter().position(|o| {
-        !o.okey
-            .as_ref()
-            .is_some_and(|k| obj_done.iter().any(|d| d == k))
+        !kind_is_collect(o.kind.as_deref())
+            && !o
+                .okey
+                .as_ref()
+                .is_some_and(|k| obj_done.iter().any(|d| d == k))
     })
 }
 
@@ -904,20 +913,35 @@ pub fn markers_for(
         let Some(spots) = by_quest.get(&q.slug) else {
             continue;
         };
-        // Staged quests: only the current stage's spots draw (later
-        // stages unlock once earlier objectives are done).
-        let current_okey: Option<String> = data.quests.get(&q.slug).and_then(|info| {
-            if !quest_is_staged(info) {
-                return None;
+        // Staged quests: non-Collect story steps unlock in order — only
+        // the current stage's spots draw; Collect spots always show.
+        let info = data.quests.get(&q.slug);
+        let staged = info.is_some_and(quest_is_staged);
+        let current_idx = if staged {
+            info.and_then(|info| current_objective_index(info, obj_done))
+        } else {
+            None
+        };
+        let spot_visible = |s: &QuestSpot| {
+            if !staged {
+                return true;
             }
-            let idx = current_objective_index(info, obj_done)?;
-            info.objectives.get(idx).and_then(|o| o.okey.clone())
-        });
+            let Some(info) = info else { return true };
+            let Some(pos) = s.okey.as_ref().and_then(|ok| {
+                info.objectives
+                    .iter()
+                    .position(|o| o.okey.as_ref() == Some(ok))
+            }) else {
+                return true; // unknown objective: don't hide on a guess
+            };
+            let objective = &info.objectives[pos];
+            kind_is_collect(objective.kind.as_deref()) || current_idx == Some(pos)
+        };
         let mut groups: Vec<QuestMarkerGroup> = Vec::new();
-        for s in spots.iter().filter(|m| {
-            m.chance.is_none_or(|c| c >= min_chance)
-                && (current_okey.is_none() || m.okey.as_deref() == current_okey.as_deref())
-        }) {
+        for s in spots
+            .iter()
+            .filter(|m| m.chance.is_none_or(|c| c >= min_chance) && spot_visible(m))
+        {
             if let Some(g) = groups
                 .iter_mut()
                 .find(|c| c.how == s.how && (c.x - s.x).hypot(c.y - s.y) <= radius)
@@ -1201,12 +1225,12 @@ mod tests {
                 objectives: vec![
                     MapQuestObjective {
                         okey: Some("messenger|discover-a".to_string()),
-                        kind: Some("Discover".to_string()),
+                        kind: Some("discover".to_string()),
                         ..Default::default()
                     },
                     MapQuestObjective {
                         okey: Some("messenger|inspect-b".to_string()),
-                        kind: Some("Inspect".to_string()),
+                        kind: Some("inspect".to_string()),
                         ..Default::default()
                     },
                 ],
@@ -1221,12 +1245,12 @@ mod tests {
                 objectives: vec![
                     MapQuestObjective {
                         okey: Some("gatherer|rag".to_string()),
-                        kind: Some("Collect".to_string()),
+                        kind: Some("collect".to_string()),
                         ..Default::default()
                     },
                     MapQuestObjective {
                         okey: Some("gatherer|balm".to_string()),
-                        kind: Some("Collect".to_string()),
+                        kind: Some("collect".to_string()),
                         ..Default::default()
                     },
                 ],
@@ -1241,6 +1265,26 @@ mod tests {
             chance: None,
             source: None,
         };
+        quests.insert(
+            "mixed".to_string(),
+            MapQuestInfo {
+                id: "mixed".to_string(),
+                title: "Mixed".to_string(),
+                objectives: vec![
+                    MapQuestObjective {
+                        okey: Some("mixed|discover".to_string()),
+                        kind: Some("discover".to_string()),
+                        ..Default::default()
+                    },
+                    MapQuestObjective {
+                        okey: Some("mixed|spring".to_string()),
+                        kind: Some("collect".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
         let mut markers = BTreeMap::new();
         markers.insert(
             "messenger".to_string(),
@@ -1252,6 +1296,10 @@ mod tests {
         markers.insert(
             "gatherer".to_string(),
             vec![spot("gatherer|rag", 0.0), spot("gatherer|balm", 1000.0)],
+        );
+        markers.insert(
+            "mixed".to_string(),
+            vec![spot("mixed|discover", 2000.0), spot("mixed|spring", 3000.0)],
         );
         let data = QuestMarkersData {
             quests,
@@ -1267,13 +1315,22 @@ mod tests {
                 slug: "gatherer".to_string(),
                 n: 2,
             },
+            NumberedQuest {
+                slug: "mixed".to_string(),
+                n: 3,
+            },
         ];
         assert!(quest_is_staged(&data.quests["messenger"]));
         assert!(!quest_is_staged(&data.quests["gatherer"]));
+        assert!(quest_is_staged(&data.quests["mixed"]));
 
-        // Nothing done: staged quest shows stage 1 only; gatherer shows both.
+        // Nothing done: staged quest shows stage 1 only; gatherer shows
+        // both; mixed shows its discover (current) AND its collect spot.
         let m = markers_for(&data, "map1", &numbered, 0.0, 60.0, &[]);
-        assert_eq!(m.len(), 3);
+        assert_eq!(m.len(), 5);
+        assert!(m
+            .iter()
+            .any(|g| g.spots[0].okey.as_deref() == Some("mixed|spring")));
         assert!(m
             .iter()
             .any(|g| g.spots[0].okey.as_deref() == Some("messenger|discover-a")));
@@ -1281,10 +1338,14 @@ mod tests {
             .iter()
             .any(|g| g.spots[0].okey.as_deref() == Some("messenger|inspect-b")));
 
-        // Stage 1 done: staged quest advances to stage 2 spots.
+        // Stage 1 done: staged quest advances to stage 2 spots; the
+        // mixed quest's collect spot stays visible throughout.
         let done1 = vec!["messenger|discover-a".to_string()];
         let m = markers_for(&data, "map1", &numbered, 0.0, 60.0, &done1);
-        assert_eq!(m.len(), 3);
+        assert_eq!(m.len(), 5);
+        assert!(m
+            .iter()
+            .any(|g| g.spots[0].okey.as_deref() == Some("mixed|spring")));
         assert!(m
             .iter()
             .any(|g| g.spots[0].okey.as_deref() == Some("messenger|inspect-b")));

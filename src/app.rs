@@ -1161,28 +1161,29 @@ impl App {
             self.ensure_map_markers();
             ui.spacing();
             ui.text_colored([0.6, 0.8, 1.0, 1.0], "Objectives");
-            // Staged quests (any non-Collect step): objectives unlock in
-            // list order. All-Collect quests are parallel gathering.
-            let staged = record.objectives.len() > 1
-                && record
-                    .objectives
-                    .iter()
-                    .any(|o| o.kind.as_deref() != Some("Collect"));
+            // Staged quests (any non-Collect step): story steps unlock
+            // in list order; Collect objectives stay available always.
+            let is_collect = |o: &crate::db::QuestObjective| {
+                o.kind
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("collect"))
+            };
+            let staged =
+                record.objectives.len() > 1 && record.objectives.iter().any(|o| !is_collect(o));
             let obj_done_keys: Vec<String> = self
                 .current_character()
                 .map(|c| c.obj_done.clone())
                 .unwrap_or_default();
             let current_stage = if staged {
-                record
-                    .objectives
-                    .iter()
-                    .position(|o| !o.key.as_ref().is_some_and(|k| obj_done_keys.contains(k)))
+                record.objectives.iter().position(|o| {
+                    !is_collect(o) && !o.key.as_ref().is_some_and(|k| obj_done_keys.contains(k))
+                })
             } else {
                 None
             };
             if staged {
                 ui.text_disabled(
-                    "Staged quest: complete each step in order — map markers follow the current stage.",
+                    "Staged quest: story steps unlock in order (map markers follow the current stage); collect objectives stay available.",
                 );
             }
             for (i, o) in record.objectives.iter().enumerate() {
@@ -1190,7 +1191,8 @@ impl App {
                     .current_character()
                     .is_some_and(|c| o.key.as_ref().is_some_and(|k| c.obj_done.contains(k)));
                 let is_current = staged && current_stage == Some(i);
-                let is_future = staged && current_stage.is_some_and(|cur| i > cur);
+                let is_future =
+                    staged && !is_collect(o) && current_stage.is_some_and(|cur| i > cur);
                 // Real checkbox instead of literal "[ ]"/"[x]" text;
                 // toggling persists locally (and unticks imported dones).
                 // Future stages are locked until earlier steps complete.
@@ -1221,7 +1223,7 @@ impl App {
                         o.text,
                         kind_suffix
                     ));
-                } else if staged {
+                } else if staged && !is_collect(o) {
                     ui.text(format!(
                         "Stage {}: {}{}{}",
                         i + 1,
