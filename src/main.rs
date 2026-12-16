@@ -1391,8 +1391,9 @@ fn draw_markers_inner(
     MARKER_FRAME_IMAGES.with(|images| images.borrow_mut().clear());
 
     // Slim badge strip along the cell's bottom edge: a chip only as wide
-    // as the quest text (bottom-left), and the price as coloured digits
-    // (bottom-right, no background). Price-only cells get digits alone.
+    // as the quest text (bottom-left). The price is drawn as coloured
+    // digits at the top-centre of the item on a translucent dark backdrop
+    // pill (bare digits were hard to read over bright item art).
     let text_h = ui.calc_text_size("Ag")[1];
     for badge in &frame.badges {
         let x = badge.frame_x as f32 * sx;
@@ -1423,8 +1424,21 @@ fn draw_markers_inner(
         }
         if let Some(price) = &badge.price {
             let w = price_digits_width(ui, price);
-            let start_x = (x + cell_w - w - 2.0).max(x);
-            draw_price_digits(ui, draw_list, start_x, top + 2.0, price);
+            if w > 0.0 {
+                // Top-centre of the item box, on a translucent backdrop.
+                let start_x = x + (cell_w - w) / 2.0;
+                let text_y = y + 3.0;
+                draw_list
+                    .add_rect(
+                        [start_x - 5.0, text_y - 2.0],
+                        [start_x + w + 5.0, text_y + text_h + 2.0],
+                        [0.02, 0.02, 0.03, 0.55],
+                    )
+                    .rounding(5.0)
+                    .filled(true)
+                    .build();
+                draw_price_digits(ui, draw_list, start_x, text_y, price);
+            }
         }
     }
 
