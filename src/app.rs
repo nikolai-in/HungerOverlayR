@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use imgui::{
@@ -1334,7 +1335,7 @@ impl App {
             }
         }
 
-        for block in &record.essentials {
+        for (bi, block) in record.essentials.iter().enumerate() {
             ui.spacing();
             ui.text_colored([0.6, 0.8, 1.0, 1.0], &block.heading);
             if let Some(text) = &block.text {
@@ -1349,6 +1350,25 @@ impl App {
                 if let Some(value) = &row.value {
                     label.push_str(" · ");
                     label.push_str(&db::value_to_display(value));
+                }
+                ui.bullet_text(label);
+            }
+            // Block links (vendors/containers/recipes) as nav buttons,
+            // like Rewards/tab rows (previously never rendered).
+            for (li, link) in block.links.iter().enumerate() {
+                let mut label = link.name.clone();
+                if let Some(sub) = &link.sub {
+                    label.push_str(" · ");
+                    label.push_str(sub);
+                }
+                if let Some(href) = &link.href {
+                    if let Some((target, _)) = self.db.as_ref().and_then(|d| d.record_by_path(href))
+                    {
+                        if ui.small_button(format!("{label}##ess-link-{bi}-{li}")) {
+                            navigate_to = Some(target);
+                        }
+                        continue;
+                    }
                 }
                 ui.bullet_text(label);
             }
@@ -2056,6 +2076,7 @@ impl App {
             drop(combo);
         }
         let mut pending_pin_toggles: Vec<String> = Vec::new();
+        let mut chance_changed: Option<f64> = None;
         let mut pending_hidden_toggles: Vec<String> = Vec::new();
         if let Some(map) = markers
             .maps
@@ -2240,6 +2261,10 @@ impl App {
                     ui.text_disabled("Map image isn't in data/images yet.");
                 }
             }
+            // Scrollable details below the map image (pins, quest items,
+            // stats): the panel itself does not scroll, so without a
+            // child these overflowed past the bottom edge unreachable.
+            ui.child_window("map-details").size([0.0, 0.0]).build(|| {
             if !self.prefs.map_pins.is_empty() {
                 ui.separator();
                 ui.text("Map pins");
@@ -2323,7 +2348,6 @@ impl App {
                     }
                 }
             }
-        }
         ui.text(format!(
             "{} maps · {} quests with marker metadata",
             markers.maps.len(),
@@ -2354,13 +2378,18 @@ impl App {
         ui.text_disabled(format!("Map pins saved: {}", self.prefs.map_pins.len()));
         let mut chance_pct = self.prefs.min_chance * 100.0;
         if ui.slider("Drop chance filter (%)", 0.0, 50.0, &mut chance_pct) {
-            self.prefs.min_chance = (chance_pct / 100.0).clamp(0.0, 0.5);
-            self.save_prefs();
-            self.live_badges_dirty = true;
+            chance_changed = Some(chance_pct);
         }
         ui.text_wrapped(
             "Quest markers below this chance are hidden; items you pin explicitly always show. Use Hide above to disable a single item (e.g. already collected).",
         );
+            });
+        }
+        if let Some(chance_pct) = chance_changed {
+            self.prefs.min_chance = (chance_pct / 100.0).clamp(0.0, 0.5);
+            self.save_prefs();
+            self.live_badges_dirty = true;
+        }
         for pin in pending_pin_toggles {
             self.toggle_map_pin(&pin);
         }
@@ -2575,6 +2604,30 @@ impl App {
         }
     }
 
+    /// Age label for an inbox crop from its filename timestamp
+    /// (`<now_ms>-<seq>.png`); falls back to the file name.
+    fn inbox_age_label(file: &str) -> String {
+        let Some(ts) = file
+            .split('-')
+            .next()
+            .and_then(|head| head.parse::<u128>().ok())
+        else {
+            return file.to_string();
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let age_s = now_ms.saturating_sub(ts) / 1000;
+        if age_s < 60 {
+            format!("{age_s}s ago")
+        } else if age_s < 3600 {
+            format!("{}m ago", age_s / 60)
+        } else {
+            format!("{}h ago", age_s / 3600)
+        }
+    }
+
     /// Teach: name inbox crops of icons the matcher could not recognise
     /// (collected live by the supervisor). Taught icons join the matcher
     /// immediately via a reload — this is how weapons and other
@@ -2645,7 +2698,10 @@ impl App {
                     }
                 }
                 ui.same_line();
-                ui.text(file);
+                ui.text(Self::inbox_age_label(file));
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(file.clone());
+                }
                 ui.same_line();
                 // Hover-OCR suggestion: one-click confirmation.
                 if let Some(suggested) = self.learn.suggestion(file) {

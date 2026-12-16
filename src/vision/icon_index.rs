@@ -146,7 +146,10 @@ pub fn augment_learned(index: &mut IconIndex, data_dir: &Path) {
 }
 
 pub fn slug_of(item_path: &str) -> &str {
-    item_path.strip_prefix("/items/").unwrap_or(item_path)
+    item_path
+        .strip_prefix("/items/")
+        .or_else(|| item_path.strip_prefix("/gathering/"))
+        .unwrap_or(item_path)
 }
 
 pub fn learned_file(item_path: &str, now_ms: u128) -> String {
@@ -483,6 +486,17 @@ mod tests {
             Some("/items/rusty-bucket")
         );
         assert_eq!(learned_item_path("../evil--1.png"), None);
+        // Gathering paths strip to the bare slug (all gathering slugs
+        // also exist as /items/ records) and round-trip via /items/.
+        assert_eq!(slug_of("/gathering/copper-twine"), "copper-twine");
+        assert_eq!(
+            learned_file("/gathering/copper-twine", 123),
+            "copper-twine--123.png"
+        );
+        assert_eq!(
+            learned_item_path("copper-twine--123.png").as_deref(),
+            Some("/items/copper-twine")
+        );
     }
 
     #[test]
