@@ -250,15 +250,27 @@ pub fn set_marked(local: &mut LocalProgress, name: &str, id: &str, done: bool) {
     }
 }
 
+/// Whether an objective key is in an obj_done list. Db objective keys
+/// can be combined ("quest|#2 quest|BP03" — collect+inspect pair for
+/// one location), so match on any whitespace-separated token.
+pub fn obj_done_contains(list: &[String], key: &str) -> bool {
+    key.split_whitespace()
+        .any(|token| list.iter().any(|d| d == token))
+}
+
 /// Tick/untick a single quest objective locally (mirrors set_marked).
+/// Combined db keys are stored as their individual tokens, matching
+/// the per-objective okeys used by game saves and map spots.
 pub fn set_obj_done(local: &mut LocalProgress, name: &str, key: &str, done: bool) {
     let c = local.characters.entry(name.to_string()).or_default();
-    c.obj_done.retain(|x| x != key);
-    c.obj_undone.retain(|x| x != key);
-    if done {
-        c.obj_done.push(key.to_string());
-    } else {
-        c.obj_undone.push(key.to_string());
+    for token in key.split_whitespace() {
+        c.obj_done.retain(|x| x != token);
+        c.obj_undone.retain(|x| x != token);
+        if done {
+            c.obj_done.push(token.to_string());
+        } else {
+            c.obj_undone.push(token.to_string());
+        }
     }
 }
 
@@ -293,10 +305,19 @@ pub fn merge_progress(
             c.marked = l.marked.clone();
             c.unmarked = l.unmarked.clone();
             // Objective dones: imported/game ∪ local ticks − local unticks.
-            let obj_off: HashSet<&str> = l.obj_undone.iter().map(String::as_str).collect();
+            // Entries are normalised to individual okeys (older local
+            // writes stored combined db keys verbatim).
+            let obj_off: HashSet<String> = l
+                .obj_undone
+                .iter()
+                .flat_map(|e| e.split_whitespace().map(|t| t.to_string()))
+                .collect();
             let mut merged_obj = Vec::new();
-            dedup_push(&mut merged_obj, c.obj_done.iter().cloned());
-            dedup_push(&mut merged_obj, l.obj_done.iter().cloned());
+            for entry in c.obj_done.iter().chain(&l.obj_done) {
+                for token in entry.split_whitespace() {
+                    dedup_push(&mut merged_obj, [token.to_string()]);
+                }
+            }
             merged_obj.retain(|id| !obj_off.contains(id.as_str()));
             c.obj_done = merged_obj;
             if let Some(ts) = &l.synced_at {
@@ -411,6 +432,30 @@ mod tests {
         let eva = &merged.characters["eva"];
         assert!(eva.obj_done.contains(&"still-alive|#1".to_string()));
         assert!(!eva.obj_done.contains(&"still-alive|#0".to_string()));
+
+        // Combined db keys ("q|#2 q|BP03") are stored/matched per token,
+        // and legacy combined entries normalise on merge.
+        let mut local2 = LocalProgress::default();
+        set_obj_done(&mut local2, "eva", "testing|#2 testing|BP03", true);
+        let eva_local = &local2.characters["eva"];
+        assert!(eva_local.obj_done.contains(&"testing|#2".to_string()));
+        assert!(eva_local.obj_done.contains(&"testing|BP03".to_string()));
+        assert!(obj_done_contains(
+            &eva_local.obj_done,
+            "testing|#2 testing|BP03"
+        ));
+        assert!(obj_done_contains(&eva_local.obj_done, "testing|BP03"));
+        let mut legacy = LocalProgress::default();
+        legacy
+            .characters
+            .entry("eva".to_string())
+            .or_default()
+            .obj_done
+            .push("testing|#2 testing|BP03".to_string());
+        let merged2 = merge_progress(None, Some(&legacy), None);
+        let eva2 = &merged2.characters["eva"];
+        assert!(eva2.obj_done.contains(&"testing|#2".to_string()));
+        assert!(eva2.obj_done.contains(&"testing|BP03".to_string()));
     }
 
     #[test]

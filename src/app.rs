@@ -1176,7 +1176,11 @@ impl App {
                 .unwrap_or_default();
             let current_stage = if staged {
                 record.objectives.iter().position(|o| {
-                    !is_collect(o) && !o.key.as_ref().is_some_and(|k| obj_done_keys.contains(k))
+                    !is_collect(o)
+                        && !o
+                            .key
+                            .as_ref()
+                            .is_some_and(|k| crate::progress::obj_done_contains(&obj_done_keys, k))
                 })
             } else {
                 None
@@ -1187,9 +1191,11 @@ impl App {
                 );
             }
             for (i, o) in record.objectives.iter().enumerate() {
-                let done = self
-                    .current_character()
-                    .is_some_and(|c| o.key.as_ref().is_some_and(|k| c.obj_done.contains(k)));
+                let done = self.current_character().is_some_and(|c| {
+                    o.key
+                        .as_ref()
+                        .is_some_and(|k| crate::progress::obj_done_contains(&c.obj_done, k))
+                });
                 let is_current = staged && current_stage == Some(i);
                 // Real checkbox instead of literal "[ ]"/"[x]" text;
                 // toggling persists locally (and unticks imported dones).

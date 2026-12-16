@@ -194,7 +194,9 @@ pub fn items_to_keep(
         };
         for o in &q.objectives {
             if let Some(key) = &o.key {
-                if obj_set.contains(key.as_str()) {
+                // Db keys can be combined pairs ("quest|#2 quest|BP03");
+                // done if any token is recorded done.
+                if key.split_whitespace().any(|t| obj_set.contains(t)) {
                     continue;
                 }
             }

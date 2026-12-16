@@ -905,7 +905,10 @@ pub fn markers_for(
     radius: f64,
     obj_done: &[String],
 ) -> Vec<QuestMarkerGroup> {
-    let done_set: std::collections::HashSet<&str> = obj_done.iter().map(String::as_str).collect();
+    // Normalise: older local writes stored combined db keys
+    // ("quest|#2 quest|BP03") as single entries.
+    let done_set: std::collections::HashSet<&str> =
+        obj_done.iter().flat_map(|e| e.split_whitespace()).collect();
     let mut out = Vec::new();
     for q in quests {
         let Some(by_quest) = data.markers.get(map_slug) else {
@@ -1400,6 +1403,16 @@ mod tests {
             &["mixed|spring".to_string()],
         );
         assert_eq!(m.len(), 4);
+        assert!(!m.iter().any(|g| g.quest == "mixed"));
+        // Legacy combined db keys ("q|#2 q|BP03") normalise per token.
+        let m = markers_for(
+            &data,
+            "map1",
+            &numbered,
+            0.0,
+            60.0,
+            &["mixed|spring mixed|discover".to_string()],
+        );
         assert!(!m.iter().any(|g| g.quest == "mixed"));
         // Stage helpers still identify the current story step for display.
         assert_eq!(
