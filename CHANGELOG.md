@@ -5,7 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.7.0] - 2026-12-16
+
+### Features
+
+- Deduplicate taught icons: label-time merge + Teach cleanup button ([`b3ec262`](https://github.com/nikolai-in/HungerOverlayR/commit/b3ec262a9b771f592e237f3f3cbf558c6dd53083))
+
+- UI review follow-ups: version in header, grouped Settings, scaled metrics, legend position, dimmed next stages ([`e59ed04`](https://github.com/nikolai-in/HungerOverlayR/commit/e59ed045ed8c754f701ae807ee1e9ea7246df066))
+
+- UI review fixes: Map tab scroll area, essentials links, Teach ages, gathering slugs ([`64c0a7e`](https://github.com/nikolai-in/HungerOverlayR/commit/64c0a7e019f0bb1ef01486e2877fff17c33e8f69))
+
+
+### Bug Fixes
+
+- Fix hover-teach temporal issues: never teach the highlighted crop, confirm reads, zone-filter OCR ([`95f7318`](https://github.com/nikolai-in/HungerOverlayR/commit/95f7318376bf5df7cf9775deb96bd1ee74557145))
+
 ## [v0.6.0] - 2026-12-16
+
+### Features
+
+- Normalize combined objective keys so done objectives hide their map spots ([`56be20d`](https://github.com/nikolai-in/HungerOverlayR/commit/56be20d6b74e1f47e6438e535e55a70e85745393))
+
+- Hide done objectives' map spots (with collect/inspect pairing) ([`44e6106`](https://github.com/nikolai-in/HungerOverlayR/commit/44e6106bd6cdf844c3491dc82bfcb5b89ead075e))
+
 
 ### Bug Fixes
 
@@ -13,10 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ### Other
-
-- Normalize combined objective keys so done objectives hide their map spots ([`56be20d`](https://github.com/nikolai-in/HungerOverlayR/commit/56be20d6b74e1f47e6438e535e55a70e85745393))
-
-- Hide done objectives' map spots (with collect/inspect pairing) ([`44e6106`](https://github.com/nikolai-in/HungerOverlayR/commit/44e6106bd6cdf844c3491dc82bfcb5b89ead075e))
 
 - Remove stage gating from map markers (display-only staging) ([`63f46bc`](https://github.com/nikolai-in/HungerOverlayR/commit/63f46bccc037691fb68c9f0418e41b28c1eb5f26))
 
