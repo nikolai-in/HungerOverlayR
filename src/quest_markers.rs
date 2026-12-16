@@ -903,7 +903,6 @@ pub fn markers_for(
     quests: &[NumberedQuest],
     min_chance: f64,
     radius: f64,
-    obj_done: &[String],
 ) -> Vec<QuestMarkerGroup> {
     let mut out = Vec::new();
     for q in quests {
@@ -913,34 +912,15 @@ pub fn markers_for(
         let Some(spots) = by_quest.get(&q.slug) else {
             continue;
         };
-        // Staged quests: non-Collect story steps unlock in order — only
-        // the current stage's spots draw; Collect spots always show.
-        let info = data.quests.get(&q.slug);
-        let staged = info.is_some_and(quest_is_staged);
-        let current_idx = if staged {
-            info.and_then(|info| current_objective_index(info, obj_done))
-        } else {
-            None
-        };
-        let spot_visible = |s: &QuestSpot| {
-            if !staged {
-                return true;
-            }
-            let Some(info) = info else { return true };
-            let Some(pos) = s.okey.as_ref().and_then(|ok| {
-                info.objectives
-                    .iter()
-                    .position(|o| o.okey.as_ref() == Some(ok))
-            }) else {
-                return true; // unknown objective: don't hide on a guess
-            };
-            let objective = &info.objectives[pos];
-            kind_is_collect(objective.kind.as_deref()) || current_idx == Some(pos)
-        };
+        // NOTE: no stage gating here. Staged quests can still branch
+        // (e.g. Testing the Waters: collect+inspect per spring, any
+        // order), so hiding future-stage spots on a list-order guess
+        // made live markers disappear. Staging is displayed in the
+        // quest detail view instead (see quest_is_staged helpers).
         let mut groups: Vec<QuestMarkerGroup> = Vec::new();
         for s in spots
             .iter()
-            .filter(|m| m.chance.is_none_or(|c| c >= min_chance) && spot_visible(m))
+            .filter(|m| m.chance.is_none_or(|c| c >= min_chance))
         {
             if let Some(g) = groups
                 .iter_mut()
@@ -1203,7 +1183,6 @@ mod tests {
             ],
             0.1,
             120.0,
-            &[],
         );
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].spots.len(), 2);
@@ -1213,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_quest_markers_follow_current_objective() {
+    fn staged_quest_helpers_identify_current_step_markers_ungated() {
         // Discover (stage 1) -> Inspect (stage 2): only the current
         // stage's spots draw; all-Collect quests stay parallel.
         let mut quests = BTreeMap::new();
@@ -1324,34 +1303,43 @@ mod tests {
         assert!(!quest_is_staged(&data.quests["gatherer"]));
         assert!(quest_is_staged(&data.quests["mixed"]));
 
-        // Nothing done: staged quest shows stage 1 only; gatherer shows
-        // both; mixed shows its discover (current) AND its collect spot.
-        let m = markers_for(&data, "map1", &numbered, 0.0, 60.0, &[]);
-        assert_eq!(m.len(), 5);
-        assert!(m
-            .iter()
-            .any(|g| g.spots[0].okey.as_deref() == Some("mixed|spring")));
-        assert!(m
-            .iter()
-            .any(|g| g.spots[0].okey.as_deref() == Some("messenger|discover-a")));
-        assert!(!m
-            .iter()
-            .any(|g| g.spots[0].okey.as_deref() == Some("messenger|inspect-b")));
-
-        // Stage 1 done: staged quest advances to stage 2 spots; the
-        // mixed quest's collect spot stays visible throughout.
-        let done1 = vec!["messenger|discover-a".to_string()];
-        let m = markers_for(&data, "map1", &numbered, 0.0, 60.0, &done1);
-        assert_eq!(m.len(), 5);
-        assert!(m
-            .iter()
-            .any(|g| g.spots[0].okey.as_deref() == Some("mixed|spring")));
-        assert!(m
-            .iter()
-            .any(|g| g.spots[0].okey.as_deref() == Some("messenger|inspect-b")));
-        assert!(!m
-            .iter()
-            .any(|g| g.spots[0].okey.as_deref() == Some("messenger|discover-a")));
+        // Markers are NOT stage-gated (branches like Testing-the-Waters'
+        // per-spring collect+inspect pairs can be done in any order):
+        // every objective's spots draw regardless of obj_done.
+        let m = markers_for(&data, "map1", &numbered, 0.0, 60.0);
+        assert_eq!(m.len(), 6);
+        for okey in [
+            "messenger|discover-a",
+            "messenger|inspect-b",
+            "mixed|spring",
+        ] {
+            assert!(
+                m.iter().any(|g| g.spots[0].okey.as_deref() == Some(okey)),
+                "missing spots for {okey}"
+            );
+        }
+        // Stage helpers still identify the current story step for display.
+        assert_eq!(
+            current_objective_index(&data.quests["messenger"], &[]),
+            Some(0)
+        );
+        assert_eq!(
+            current_objective_index(
+                &data.quests["messenger"],
+                &["messenger|discover-a".to_string()]
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            current_objective_index(
+                &data.quests["messenger"],
+                &[
+                    "messenger|discover-a".to_string(),
+                    "messenger|inspect-b".to_string()
+                ]
+            ),
+            None
+        );
     }
 
     #[test]

@@ -824,7 +824,6 @@ impl App {
             hover_ocr_teach: self.prefs.hover_ocr_teach,
             hidden_items: self.prefs.map_hidden.clone(),
             marker_opacity: self.prefs.marker_opacity,
-            obj_done: character.obj_done.clone(),
         });
         self.live_badges_dirty = false;
     }
@@ -1183,7 +1182,7 @@ impl App {
             };
             if staged {
                 ui.text_disabled(
-                    "Staged quest: story steps unlock in order (map markers follow the current stage); collect objectives stay available.",
+                    "Staged quest: story steps advance in order; collect objectives can be gathered anytime.",
                 );
             }
             for (i, o) in record.objectives.iter().enumerate() {
@@ -1191,14 +1190,14 @@ impl App {
                     .current_character()
                     .is_some_and(|c| o.key.as_ref().is_some_and(|k| c.obj_done.contains(k)));
                 let is_current = staged && current_stage == Some(i);
-                let is_future =
-                    staged && !is_collect(o) && current_stage.is_some_and(|cur| i > cur);
                 // Real checkbox instead of literal "[ ]"/"[x]" text;
                 // toggling persists locally (and unticks imported dones).
-                // Future stages are locked until earlier steps complete.
+                // Stage order is display-only: steps can be ticked in any
+                // order (branches like per-spring collect+inspect pairs
+                // are parallel in the game).
                 let mut done_now = done;
                 let changed = {
-                    let _disabled = ui.begin_disabled(o.key.is_none() || is_future);
+                    let _disabled = ui.begin_disabled(o.key.is_none());
                     ui.checkbox(format!("##objective-{i}"), &mut done_now)
                 };
                 if changed {
@@ -1216,14 +1215,7 @@ impl App {
                     .as_deref()
                     .map(|k| format!("  ({k})"))
                     .unwrap_or_default();
-                if is_future {
-                    ui.text_disabled(format!(
-                        "Stage {}: {}{} (locked)",
-                        i + 1,
-                        o.text,
-                        kind_suffix
-                    ));
-                } else if staged && !is_collect(o) {
+                if staged && !is_collect(o) {
                     ui.text(format!(
                         "Stage {}: {}{}{}",
                         i + 1,
@@ -2114,7 +2106,6 @@ impl App {
                                     &numbered,
                                     self.prefs.min_chance,
                                     120.0,
-                                    &character.obj_done,
                                 ) {
                                     // Per-item disable (already collected):
                                     // skip groups resolving to a hidden item.
