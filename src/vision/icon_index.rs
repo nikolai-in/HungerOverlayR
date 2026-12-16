@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -17,6 +17,10 @@ use super::{
 pub const INDEX_VERSION: u32 = 1;
 pub const SAME: f64 = 0.93;
 const INBOX_MAX: usize = 400;
+/// Inbox crops older than this are auto-discarded if still untaught
+/// (keeps the inbox to what you just hovered/saw; discarding also frees
+/// their dedupe fingerprints so the item can be collected again later).
+pub const INBOX_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncodedIcon {
@@ -208,6 +212,10 @@ fn list_pngs(dir: &Path) -> Vec<String> {
 pub struct LearnStore {
     pub dirs: IconDirs,
     prints: Option<BTreeMap<String, Fingerprint>>,
+    /// Hover-OCR suggestions: inbox file name -> item path, persisted in
+    /// data/icons/suggestions.json so the Teach tab can offer one-click
+    /// confirmation.
+    suggestions: Option<BTreeMap<String, String>>,
     counter: u64,
 }
 
@@ -216,8 +224,65 @@ impl LearnStore {
         Self {
             dirs: icon_dirs(data_dir),
             prints: None,
+            suggestions: None,
             counter: 0,
         }
+    }
+
+    fn ensure_suggestions(&mut self) -> &mut BTreeMap<String, String> {
+        if self.suggestions.is_none() {
+            let path = self.dirs.root.join("suggestions.json");
+            let loaded = fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            self.suggestions = Some(loaded);
+        }
+        self.suggestions.as_mut().unwrap()
+    }
+
+    fn persist_suggestions(&self) {
+        if let Some(suggestions) = &self.suggestions {
+            let _ = fs::create_dir_all(&self.dirs.root);
+            if let Ok(raw) = serde_json::to_string_pretty(suggestions) {
+                let _ = fs::write(self.dirs.root.join("suggestions.json"), raw);
+            }
+        }
+    }
+
+    /// Suggested item path for an inbox file (from hover OCR), if any.
+    pub fn suggestion(&mut self, file: &str) -> Option<String> {
+        self.ensure_suggestions().get(file).cloned()
+    }
+
+    pub fn set_suggestion(&mut self, file: &str, item_path: &str) {
+        self.ensure_suggestions()
+            .insert(file.to_string(), item_path.to_string());
+        self.persist_suggestions();
+    }
+
+    fn clear_suggestion(&mut self, file: &str) {
+        if self.ensure_suggestions().remove(file).is_some() {
+            self.persist_suggestions();
+        }
+    }
+
+    /// Existing inbox file whose fingerprint matches `png` (the dedupe
+    /// check add_unknown performs), for attaching hover suggestions to
+    /// crops that were already collected.
+    pub fn known_file_for(&mut self, png: &[u8]) -> Option<String> {
+        let fp = fingerprint_png(png)?;
+        let all = self.ensure_loaded();
+        for (key, known) in all.iter() {
+            if score(&fp.vec, &known.vec, &known.w) >= SAME
+                || score(&known.vec, &fp.vec, &fp.w) >= SAME
+            {
+                if let Some(file) = key.strip_prefix("inbox/") {
+                    return Some(file.to_string());
+                }
+            }
+        }
+        None
     }
 
     fn ensure_loaded(&mut self) -> &mut BTreeMap<String, Fingerprint> {
@@ -245,11 +310,56 @@ impl LearnStore {
         list_pngs(&self.dirs.inbox)
     }
 
+    /// Discard inbox crops older than `max_age` (by the timestamp prefix
+    /// of their file name: `<now_ms>-<seq>.png`). Files whose names don't
+    /// parse are left alone. Returns how many were discarded. Also drops
+    /// their fingerprints/suggestions so discarded icons can be
+    /// collected afresh.
+    pub fn prune_inbox(&mut self, max_age: Duration) -> usize {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let cutoff = now_ms.saturating_sub(max_age.as_millis());
+        let mut discarded = 0usize;
+        let mut stale: Vec<String> = Vec::new();
+        for file in list_pngs(&self.dirs.inbox) {
+            let Some(ts) = file
+                .split('-')
+                .next()
+                .and_then(|head| head.parse::<u128>().ok())
+            else {
+                continue;
+            };
+            if ts < cutoff {
+                stale.push(file);
+            }
+        }
+        if stale.is_empty() {
+            return 0;
+        }
+        let inbox_dir = self.dirs.inbox.clone();
+        let prints = self.ensure_loaded();
+        for file in &stale {
+            let _ = fs::remove_file(inbox_dir.join(file));
+            prints.remove(&format!("inbox/{file}"));
+            discarded += 1;
+        }
+        let suggestions = self.ensure_suggestions();
+        for file in &stale {
+            suggestions.remove(file);
+        }
+        self.persist_suggestions();
+        discarded
+    }
+
     pub fn learned(&self) -> Vec<String> {
         list_pngs(&self.dirs.learned)
     }
 
     pub fn add_unknown(&mut self, png: &[u8]) -> Option<String> {
+        // Aging out stale crops also frees their fingerprints (below).
+        self.prune_inbox(INBOX_MAX_AGE);
         let fp = fingerprint_png(png)?;
         self.counter += 1;
         let seq = self.counter;
@@ -292,6 +402,7 @@ impl LearnStore {
         if let Some(fp) = all.remove(&format!("inbox/{file}")) {
             all.insert(format!("{folder}/{dst_name}"), fp);
         }
+        self.clear_suggestion(file);
         Ok(dst_name)
     }
 
@@ -327,6 +438,7 @@ impl LearnStore {
         if let Some(fp) = all.remove(&format!("learned/{file}")) {
             all.insert(format!("inbox/{back}"), fp);
         }
+        self.clear_suggestion(file);
         Ok(back)
     }
 }
@@ -428,6 +540,53 @@ mod tests {
         let mut index2 = IconIndex::default();
         augment_learned(&mut index2, &dir);
         assert_eq!(index2.icons.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggestions_persist_and_clear_on_label() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ho-suggest-{unique}"));
+        let mut store = LearnStore::new(&dir);
+        let file = store.add_unknown(&make_icon_png("bar", 0)).unwrap();
+        store.set_suggestion(&file, "/items/auster");
+        // Fresh instance (restart) reloads it; dedupe finds the same file.
+        let mut store2 = LearnStore::new(&dir);
+        assert_eq!(store2.suggestion(&file).as_deref(), Some("/items/auster"));
+        assert_eq!(
+            store2.known_file_for(&make_icon_png("bar", 0)).as_deref(),
+            Some(file.as_str())
+        );
+        store2.label(&file, "/items/auster").unwrap();
+        assert_eq!(store2.suggestion(&file), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_inbox_discards_stale_crops_and_frees_fingerprints() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ho-prune-{unique}"));
+        let mut store = LearnStore::new(&dir);
+        let fresh = store.add_unknown(&make_icon_png("bar", 0)).unwrap();
+        // A stale crop (timestamp prefix near epoch) with a different icon.
+        let stale_png = make_icon_png("blob", 0);
+        fs::create_dir_all(&store.dirs.inbox).unwrap();
+        fs::write(store.dirs.inbox.join("1000-00ff.png"), &stale_png).unwrap();
+
+        // Fresh store instance (as at app start) prunes the stale file.
+        let mut store2 = LearnStore::new(&dir);
+        assert_eq!(store2.prune_inbox(INBOX_MAX_AGE), 1);
+        assert_eq!(store2.inbox(), vec![fresh.clone()]);
+        // Its fingerprint is freed: the same icon can be collected again.
+        assert!(store2.add_unknown(&stale_png).is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

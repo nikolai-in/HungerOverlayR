@@ -18,10 +18,10 @@ use crate::{
     markers::{BadgeKind, ItemBadge, MarkerController, MarkerFrame, QuestMarker},
     vision::{
         icon_index::{augment_learned, load_icon_index, IconIndex, LearnStore},
-        image::Frame as VisionFrame,
+        image::{sample_box, Frame as VisionFrame},
         map_locate::{prepare_map, to_screen, PreparedMap},
         map_track::{MapTracker, TrackStep},
-        matching::icon_box,
+        matching::{icon_box, looks_empty, N},
         recognise::{CellStatus, PartialRegion, RecognisedCell, Recogniser},
         screen::RegionRect,
     },
@@ -44,6 +44,9 @@ pub struct LiveBadgeConfig {
     pub prices: BTreeMap<String, String>,
     /// Keep crops of unrecognised cells in the Teach inbox (Settings).
     pub collect_unknowns: bool,
+    /// Hover-OCR naming for Teach (Settings): read the tooltip name of
+    /// the hovered unrecognised cell and suggest it in the Teach tab.
+    pub hover_ocr_teach: bool,
     /// Item slugs whose pins/markers are disabled (Map tab Hide toggles,
     /// e.g. for items already collected).
     pub hidden_items: Vec<String>,
@@ -180,6 +183,9 @@ impl LiveCapture {
                     index: None,
                     recogniser: None,
                     collect_seen: HashMap::new(),
+                    hover_attempted: HashMap::new(),
+                    last_hover_ocr: None,
+                    item_titles: None,
                     capture_control: None,
                     game_window: None,
                     game_in_front: true,
@@ -372,6 +378,10 @@ struct Supervisor {
     learn: LearnStore,
     /// Unknown cell key -> consecutive scans seen (u8::MAX = collected).
     collect_seen: HashMap<String, u8>,
+    /// Hover-OCR state: attempted cell keys, last OCR time, lazy titles.
+    hover_attempted: HashMap<String, Instant>,
+    last_hover_ocr: Option<Instant>,
+    item_titles: Option<Vec<(String, String)>>,
     capture_control: Option<CaptureHandle>,
     game_window: Option<GameWindow>,
     game_in_front: bool,
@@ -1180,6 +1190,18 @@ impl Supervisor {
                 &result.cells,
             );
         }
+        if result.open && config.hover_ocr_teach && self.video_path.is_none() {
+            maybe_hover_ocr_teach(
+                &mut self.learn,
+                &mut self.hover_attempted,
+                &mut self.last_hover_ocr,
+                &mut self.item_titles,
+                &self.data_dir,
+                self.game_window.as_ref(),
+                &frame,
+                &result.cells,
+            );
+        }
         if self.video_path.is_some() {
             // Build the preview snapshot from disjoint field accesses so it
             // can happen while `index`/`recogniser`/`config` borrows are live.
@@ -1642,6 +1664,11 @@ fn collect_unknowns(
         if cell.status != CellStatus::Unknown {
             continue;
         }
+        // Ignore empty slots that slipped past looks_empty in the
+        // matcher (dim/flat cells): they must not pollute the inbox.
+        if cell_looks_empty(frame, cell) {
+            continue;
+        }
         let Some(key) = &cell.key else { continue };
         now.insert(key.clone());
         if seen.get(key) == Some(&SENT) {
@@ -1661,15 +1688,15 @@ fn collect_unknowns(
     }
 }
 
-/// PNG-crop one cell's icon box (the same centred square the matcher
-/// samples) into the Teach inbox via the learn store (deduped there).
-fn send_crop(learn: &mut LearnStore, frame: &OwnedFrame, cell: &RecognisedCell) {
+/// PNG bytes of one cell's icon box (the same centred square the matcher
+/// samples), for Teach collection / hover naming.
+fn crop_cell_png(frame: &OwnedFrame, cell: &RecognisedCell) -> Option<Vec<u8>> {
     let b = icon_box(cell.cell, 0.0, 0.0, 1.0);
     let s = b.s.round() as i32;
     let x0 = (b.x.round() as i32).max(0);
     let y0 = (b.y.round() as i32).max(0);
     if s < 8 || x0 + s > frame.width as i32 || y0 + s > frame.height as i32 {
-        return;
+        return None;
     }
     let (w, h) = (s as u32, s as u32);
     let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -1681,16 +1708,197 @@ fn send_crop(learn: &mut LearnStore, frame: &OwnedFrame, cell: &RecognisedCell) 
             rgba[dst..dst + row].copy_from_slice(&frame.data[src..src + row]);
         }
     }
-    let Some(img) = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba) else {
+    let img = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba)?;
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
+}
+
+/// Crop one cell into the Teach inbox via the learn store (deduped there).
+fn send_crop(learn: &mut LearnStore, frame: &OwnedFrame, cell: &RecognisedCell) {
+    if let Some(png) = crop_cell_png(frame, cell) {
+        learn.add_unknown(&png);
+    }
+}
+
+/// Cursor position in frame coordinates (screen cursor − game window
+/// origin), when inside the captured window.
+#[cfg(windows)]
+fn cursor_in_game_frame(window: &GameWindow, frame_w: usize, frame_h: usize) -> Option<(f32, f32)> {
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let rect = window.rect().ok()?;
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return None;
+    }
+    let (x, y) = ((pt.x - rect.left) as f32, (pt.y - rect.top) as f32);
+    (x >= 0.0 && y >= 0.0 && x < frame_w as f32 && y < frame_h as f32).then_some((x, y))
+}
+
+#[cfg(not(windows))]
+fn cursor_in_game_frame(
+    _window: &GameWindow,
+    _frame_w: usize,
+    _frame_h: usize,
+) -> Option<(f32, f32)> {
+    None
+}
+
+/// Whether a cell's icon box looks like an empty slot (dark and flat) —
+/// such slots must not pollute the Teach inbox or trigger hover OCR.
+fn cell_looks_empty(frame: &OwnedFrame, cell: &RecognisedCell) -> bool {
+    let b = icon_box(cell.cell, 0.0, 0.0, 1.0);
+    let view = VisionFrame::new(&frame.data, frame.width, frame.height);
+    let vec = sample_box(&view, b.x, b.y, b.s, b.s, N);
+    looks_empty(&vec)
+}
+
+/// Tooltip crop rect (x, y, w, h) anchored at the hovered CELL (the
+/// game draws the tooltip at the cell's left edge, extending right and
+/// down). Anchoring to the cursor instead missed the name on wide
+/// 2-slot cells: the cursor can sit up to ~164px right of the tooltip's
+/// left edge, outside a cursor-relative crop (measured on HungerStash:
+/// Auster's name at x=243 with its cell spanning x=219..381).
+pub fn tooltip_rect_for_cell(
+    frame_w: usize,
+    frame_h: usize,
+    cell: &crate::vision::grid::Cell,
+) -> Option<(u32, u32, u32, u32)> {
+    let scale = frame_h as f64 / 1080.0;
+    let tw = ((560.0 * scale).round() as i32).min(frame_w as i32);
+    let th = ((420.0 * scale).round() as i32).min(frame_h as i32);
+    let mut x0 = cell.x as i32;
+    let mut y0 = cell.y as i32;
+    if x0 + tw > frame_w as i32 {
+        x0 = cell.x as i32 + cell.w as i32 - tw;
+    }
+    if y0 + th > frame_h as i32 {
+        y0 = frame_h as i32 - th;
+    }
+    x0 = x0.max(0);
+    y0 = y0.max(0);
+    let w = tw.min(frame_w as i32 - x0) as u32;
+    let h = th.min(frame_h as i32 - y0) as u32;
+    (w >= 16 && h >= 16).then_some((x0 as u32, y0 as u32, w, h))
+}
+
+/// Best item-title match for OCR lines: the title with the highest
+/// similarity to any line, at >= 0.8. Returns the item path.
+pub fn best_title_match(
+    lines: &[crate::journal::OcrLine],
+    titles: &[(String, String)],
+) -> Option<String> {
+    let mut best: Option<(f64, String)> = None;
+    for line in lines {
+        for (title, path) in titles {
+            let score = crate::journal::similarity(&line.text, title);
+            if score >= 0.8 && best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, path.clone()));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// Tooltip crop anchored at the hovered cell, written to a temp PNG
+/// for OCR.
+fn tooltip_png_path(frame: &OwnedFrame, cell: &crate::vision::grid::Cell) -> Option<PathBuf> {
+    let (x0, y0, w, h) = tooltip_rect_for_cell(frame.width, frame.height, cell)?;
+    let img = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
+        frame.width as u32,
+        frame.height as u32,
+        frame.data.clone(),
+    )?;
+    let crop = image::DynamicImage::ImageRgba8(img).crop_imm(x0, y0, w, h);
+    let path = std::env::temp_dir().join(format!(
+        "hunger-hover-{}-{}.png",
+        std::process::id(),
+        Instant::now().elapsed().as_millis()
+    ));
+    crop.save(&path).ok()?;
+    Some(path)
+}
+
+/// Hover naming: when the cursor sits on an unrecognised cell, OCR the
+/// tooltip near it, match the read name against known item titles, and
+/// attach the suggestion to that cell's Teach crop for one-click
+/// confirmation in the Teach tab. Throttled (OCR spawns PowerShell) and
+/// once per cell content key.
+#[allow(clippy::too_many_arguments)]
+fn maybe_hover_ocr_teach(
+    learn: &mut LearnStore,
+    attempted: &mut HashMap<String, Instant>,
+    last_ocr: &mut Option<Instant>,
+    item_titles: &mut Option<Vec<(String, String)>>,
+    data_dir: &Path,
+    game_window: Option<&GameWindow>,
+    frame: &Arc<OwnedFrame>,
+    cells: &[RecognisedCell],
+) {
+    if last_ocr.is_some_and(|t| t.elapsed() < Duration::from_millis(2500)) {
+        return;
+    }
+    let Some(window) = game_window else { return };
+    let Some((cx, cy)) = cursor_in_game_frame(window, frame.width, frame.height) else {
         return;
     };
-    let mut png = Vec::new();
-    let dyn_img = image::DynamicImage::ImageRgba8(img);
-    if dyn_img
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .is_ok()
+    let Some(cell) = cells.iter().find(|c| {
+        matches!(c.status, CellStatus::Unknown | CellStatus::Pending)
+            && cx >= c.cell.x as f32
+            && cx < (c.cell.x + c.cell.w) as f32
+            && cy >= c.cell.y as f32
+            && cy < (c.cell.y + c.cell.h) as f32
+            && !cell_looks_empty(frame, c)
+    }) else {
+        return;
+    };
+    let Some(key) = cell.key.clone() else { return };
+    // Retry after a few seconds: the first attempt often lands before
+    // the tooltip has rendered (hover delay), and must not consume the
+    // cell for the whole hover.
+    if attempted
+        .get(&key)
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
     {
-        learn.add_unknown(&png);
+        return;
+    }
+    attempted.insert(key, Instant::now());
+    if attempted.len() > 2000 {
+        attempted.clear();
+    }
+    *last_ocr = Some(Instant::now());
+
+    // Lazily load (title, path) pairs for items/gathering from db.json.
+    if item_titles.is_none() {
+        let titles = crate::db::Database::load_from_file(&data_dir.join("db.json")).map(|db| {
+            db.records
+                .iter()
+                .filter(|r| r.section == "items" || r.section == "gathering")
+                .map(|r| (r.title.clone(), r.path()))
+                .collect::<Vec<_>>()
+        });
+        *item_titles = titles;
+    }
+    let Some(titles) = item_titles.as_ref() else {
+        return;
+    };
+    let Some(png_path) = tooltip_png_path(frame, &cell.cell) else {
+        return;
+    };
+    let lines = crate::ocr::ocr_png(&png_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&png_path);
+    let Some(path) = best_title_match(&lines, titles) else {
+        return;
+    };
+    if let Some(crop_png) = crop_cell_png(frame, cell) {
+        let file = learn
+            .add_unknown(&crop_png)
+            .or_else(|| learn.known_file_for(&crop_png));
+        if let Some(file) = file {
+            learn.set_suggestion(&file, &path);
+        }
     }
 }
 
@@ -2029,6 +2237,57 @@ fn start_window_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tooltip_rect_flips_near_edges_and_title_match_tolerates_noise() {
+        use crate::vision::grid::Cell;
+        // Cell-anchored at 1080p: crop starts at the cell's top-left.
+        let cell = Cell {
+            x: 219,
+            y: 206,
+            w: 162,
+            h: 77,
+            wide: true,
+        };
+        assert_eq!(
+            tooltip_rect_for_cell(1920, 1080, &cell),
+            Some((219, 206, 560, 420))
+        );
+        // Bottom-right cell: flips left/above so the crop stays in frame.
+        let corner = Cell {
+            x: 1700,
+            y: 950,
+            w: 160,
+            h: 80,
+            wide: true,
+        };
+        assert_eq!(
+            tooltip_rect_for_cell(1920, 1080, &corner),
+            Some((1300, 660, 560, 420))
+        );
+        let titles = vec![
+            (
+                "Leather Helmet".to_string(),
+                "/items/leather-helmet".to_string(),
+            ),
+            (
+                "Leather Armour Plate".to_string(),
+                "/items/leather-armour-plate".to_string(),
+            ),
+        ];
+        let lines = vec![crate::journal::OcrLine {
+            text: "Leathe Helmet".to_string(),
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        }];
+        assert_eq!(
+            best_title_match(&lines, &titles).as_deref(),
+            Some("/items/leather-helmet")
+        );
+        assert_eq!(best_title_match(&[], &titles), None);
+    }
 
     #[test]
     fn live_capture_enable_disable_and_suppress() {

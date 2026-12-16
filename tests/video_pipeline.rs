@@ -795,6 +795,135 @@ fn ocr_reads_stash_labels_and_rejects_journal_heading() {
     assert_eq!(journal::journal_heading(&lines), None);
 }
 
+/// The hover-OCR Teach path depends on tooltip text being OCR-legible
+/// from a crop: at t=60s the recording shows the "Leather Helmet"
+/// tooltip; cropping that box (as the supervisor's tooltip crop would)
+/// must OCR-read the item name.
+#[cfg(windows)]
+#[test]
+fn tooltip_crop_ocr_reads_item_name() {
+    let Some((video, ffmpeg)) = fixtures() else {
+        return;
+    };
+    let Some((data, width, height)) = one_frame(&video, &ffmpeg, 60) else {
+        return;
+    };
+    let img = image::DynamicImage::ImageRgba8(
+        image::ImageBuffer::from_raw(width, height, data).expect("frame buffer"),
+    );
+    // Tooltip box in the 1920x1080 frame (left of the grid, below the
+    // hovered Leather Helmet cell).
+    let crop = img.crop_imm(160, 670, 540, 300);
+    let path = std::env::temp_dir().join(format!("hunger-tooltip-test-{}.png", std::process::id()));
+    if crop.save(&path).is_err() {
+        return;
+    }
+    let lines = match hunger_overlay_native::ocr::ocr_png(&path) {
+        Ok(lines) => lines,
+        Err(error) => {
+            eprintln!("skipping tooltip OCR assertions: {error}");
+            let _ = fs::remove_file(&path);
+            return;
+        }
+    };
+    let _ = fs::remove_file(&path);
+    eprintln!(
+        "tooltip OCR lines: {:?}",
+        lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+    );
+    let found = lines
+        .iter()
+        .any(|l| journal::similarity(&l.text, "Leather Helmet") >= 0.8);
+    assert!(found, "tooltip crop should OCR-read the item name");
+
+    // The hover pipeline's title matcher resolves the read name to the
+    // item path (when game data is available).
+    if let Some(dir) = data_dir() {
+        if let Some(db) = hunger_overlay_native::db::Database::load_from_file(&dir.join("db.json"))
+        {
+            let titles: Vec<(String, String)> = db
+                .records
+                .iter()
+                .filter(|r| r.section == "items" || r.section == "gathering")
+                .map(|r| (r.title.clone(), r.path()))
+                .collect();
+            assert_eq!(
+                hunger_overlay_native::live_capture::best_title_match(&lines, &titles).as_deref(),
+                Some("/items/leather-helmet")
+            );
+        }
+    }
+}
+
+/// Wide (2-slot) weapon hover: at t=250s the recording shows the
+/// "Short Sword" tooltip beside its wide cell (723,373). The production
+/// cell-anchored tooltip crop must OCR-read and resolve the path —
+/// cursor-anchored crops missed the name on wide cells.
+#[cfg(windows)]
+#[test]
+fn weapon_tooltip_cell_anchored_crop_resolves_short_sword() {
+    let Some(dir) = data_dir() else {
+        eprintln!("skipping: no game data dir (set HUNGER_OVERLAY_DATA)");
+        return;
+    };
+    let Some((video, ffmpeg)) = fixtures() else {
+        return;
+    };
+    let Some((data, width, height)) = one_frame(&video, &ffmpeg, 250) else {
+        return;
+    };
+    let cell = hunger_overlay_native::vision::grid::Cell {
+        x: 723,
+        y: 373,
+        w: 162,
+        h: 77,
+        wide: true,
+    };
+    let Some((x0, y0, w, h)) = hunger_overlay_native::live_capture::tooltip_rect_for_cell(
+        width as usize,
+        height as usize,
+        &cell,
+    ) else {
+        panic!("no tooltip rect for weapon cell");
+    };
+    let img = image::DynamicImage::ImageRgba8(
+        image::ImageBuffer::from_raw(width, height, data).expect("frame buffer"),
+    );
+    let crop = img.crop_imm(x0, y0, w, h);
+    let path =
+        std::env::temp_dir().join(format!("hunger-weapon-tooltip-{}.png", std::process::id()));
+    if crop.save(&path).is_err() {
+        return;
+    }
+    let lines = match hunger_overlay_native::ocr::ocr_png(&path) {
+        Ok(lines) => lines,
+        Err(error) => {
+            eprintln!("skipping weapon tooltip OCR assertions: {error}");
+            let _ = fs::remove_file(&path);
+            return;
+        }
+    };
+    let _ = fs::remove_file(&path);
+    let Some(db) = hunger_overlay_native::db::Database::load_from_file(&dir.join("db.json")) else {
+        return;
+    };
+    let titles: Vec<(String, String)> = db
+        .records
+        .iter()
+        .filter(|r| r.section == "items" || r.section == "gathering")
+        .map(|r| (r.title.clone(), r.path()))
+        .collect();
+    eprintln!(
+        "weapon tooltip OCR lines: {:?}",
+        lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        hunger_overlay_native::live_capture::best_title_match(&lines, &titles).as_deref(),
+        Some("/items/short-sword"),
+        "cell-anchored tooltip crop must resolve the hovered weapon"
+    );
+}
+
 /// Heavy: sequential item tracking over the settled-browsing (10-30s) and
 /// continuous-scroll (195-220s) segments of HungerStash.mp4 at 5 fps.
 /// Recogniser policy mirrors the live driver's cadence: full relayout

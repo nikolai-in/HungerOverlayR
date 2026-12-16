@@ -153,6 +153,10 @@ struct NativePrefs {
     /// Keep crops of unrecognised icons in the Teach inbox.
     #[serde(default = "default_true")]
     collect_icons: bool,
+    /// Hover an unrecognised item to OCR its tooltip name and suggest it
+    /// in the Teach tab for one-click confirmation.
+    #[serde(default)]
+    hover_ocr_teach: bool,
 }
 
 impl Default for NativePrefs {
@@ -193,6 +197,7 @@ impl Default for NativePrefs {
             toggle_item_prices_mods: 0,
             toggle_item_prices_vk: 0,
             collect_icons: true,
+            hover_ocr_teach: false,
         }
     }
 }
@@ -816,6 +821,7 @@ impl App {
             show_item_prices: self.prefs.show_item_prices,
             prices,
             collect_unknowns: self.prefs.collect_icons,
+            hover_ocr_teach: self.prefs.hover_ocr_teach,
             hidden_items: self.prefs.map_hidden.clone(),
             marker_opacity: self.prefs.marker_opacity,
         });
@@ -1108,23 +1114,31 @@ impl App {
         }
         self.map_pin_bar(ui, &record);
 
-        // Quest pin toggle (detail views have no pin bar otherwise).
+        // Quest pin toggle + derived priority (detail views have no pin
+        // bar otherwise).
         if record.section == "quests" {
-            let pinned = self.pinned_ids().contains(&record.id);
-            let done = self
-                .current_character()
-                .is_some_and(|c| c.done.contains(&record.id));
+            let pinned_ids = self.pinned_ids();
+            let pinned = pinned_ids.contains(&record.id);
+            let character = self.current_character().cloned().unwrap_or_default();
+            let all_quests: Vec<Record> = db.quests().cloned().collect();
+            let available_ids: Vec<String> =
+                progress::available_quests(&all_quests, &character.done)
+                    .iter()
+                    .map(|q| q.id.clone())
+                    .collect();
+            let standalone = record.record_type.as_deref() == Some("Standalone");
+            let priority = Self::quest_priority_label(
+                &record.id,
+                &pinned_ids,
+                &available_ids,
+                &character.done,
+                standalone,
+            );
             if ui.button(if pinned { "Unpin quest" } else { "Pin quest" }) {
                 self.toggle_pin(&record.id);
             }
             ui.same_line();
-            ui.text_disabled(if done {
-                "done"
-            } else if pinned {
-                "pinned quests get numbered map markers first"
-            } else {
-                "pin to track with numbered map markers"
-            });
+            ui.text_disabled(priority);
         }
 
         if !record.facts.is_empty() {
@@ -1547,7 +1561,7 @@ impl App {
             ui.text_disabled("None.");
             return;
         }
-        for &idx in rows {
+        for (pos, &idx) in rows.iter().enumerate() {
             // The same quest can appear in several sections at once (e.g.
             // pinned *and* available): scope every widget in the row to
             // this section+record so their IDs can't collide (ImGui
@@ -1578,8 +1592,15 @@ impl App {
             // dead while the row still opened the quest detail).
             // Suppress the selection when a button fired, as a belt-and-
             // braces guard.
+            // Priority rank prefix in the Pinned section (pin order =
+            // marker numbering order).
+            let row_label = if section == "pinned" {
+                format!("#{} {}##quest-{}", pos + 1, q.title, q.id)
+            } else {
+                format!("{}##quest-{}", q.title, q.id)
+            };
             let mut row_clicked = ui
-                .selectable_config(format!("{}##quest-{}", q.title, q.id))
+                .selectable_config(row_label)
                 .flags(SelectableFlags::ALLOW_OVERLAP)
                 .build();
             if !meta.is_empty() {
@@ -2520,9 +2541,12 @@ impl App {
     /// immediately via a reload — this is how weapons and other
     /// render-only items (excluded from the built-in index) are learned.
     fn teach(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+        // Age out stale inbox crops (also frees their fingerprints).
+        self.learn
+            .prune_inbox(crate::vision::icon_index::INBOX_MAX_AGE);
         ui.text_colored([0.96, 0.79, 0.4, 1.0], "Teach icons");
         ui.text_wrapped(
-            "Unrecognised icons are collected here automatically while in-game markers run (Settings: keep unrecognised icons). Pick a crop, name the item, and it will be recognised from now on.",
+            "Unrecognised icons are collected here automatically while in-game markers run (Settings: keep unrecognised icons). Pick a crop, name the item, and it will be recognised from now on. Crops not named within 5 minutes are discarded automatically.",
         );
         ui.input_text("Item name##teach-query", &mut self.teach_query)
             .hint("Search items to learn an icon as...")
@@ -2584,6 +2608,28 @@ impl App {
                 ui.same_line();
                 ui.text(file);
                 ui.same_line();
+                // Hover-OCR suggestion: one-click confirmation.
+                if let Some(suggested) = self.learn.suggestion(file) {
+                    let title = match &self.db {
+                        Some(db) => db
+                            .by_path
+                            .get(&suggested)
+                            .map(|&idx| db.records[idx].title.clone())
+                            .unwrap_or_else(|| suggested.clone()),
+                        None => suggested.clone(),
+                    };
+                    ui.text_disabled(format!("Suggested: {title}"));
+                    ui.same_line();
+                    if ui.button(format!("Confirm##teach-confirm-{i}")) {
+                        if self.learn.label(file, &suggested).is_ok() {
+                            self.live.reload_index();
+                        }
+                        if self.teach_selected_file.as_deref() == Some(file.as_str()) {
+                            self.teach_selected_file = None;
+                        }
+                    }
+                    ui.same_line();
+                }
                 let selected = self.teach_selected_file.as_deref() == Some(file.as_str());
                 if ui.button(format!("{}##teach-sel-{i}", if selected { "Selected" } else { "Select" })) {
                     self.teach_selected_file = if selected {
@@ -2731,6 +2777,17 @@ impl App {
                 self.prefs.collect_icons = collect_icons;
                 self.live_badges_dirty = true;
                 self.save_prefs();
+            }
+            let mut hover_ocr = self.prefs.hover_ocr_teach;
+            if ui.checkbox("Read hovered item names for Teach (OCR)", &mut hover_ocr) {
+                self.prefs.hover_ocr_teach = hover_ocr;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(
+                    "Hover an unrecognised item in-game: its tooltip name is OCR-read and suggested in the Teach tab for one-click confirmation.",
+                );
             }
             let status = self.live_status();
             ui.text_disabled(status.message);
@@ -2900,9 +2957,7 @@ impl App {
         ui.bullet_text(
             "Journal OCR sync and live in-game item markers are available from Settings.",
         );
-        ui.bullet_text(
-            "Interactive quest-map rendering and live in-game map tracking are active.",
-        );
+        ui.bullet_text("Interactive quest-map rendering and live in-game map tracking are active.");
     }
 
     fn character_picker(&mut self, ui: &Ui) {
@@ -2970,6 +3025,37 @@ impl App {
         self.prefs.character = Some(selected);
         self.live_badges_dirty = true;
         self.save_prefs();
+    }
+
+    /// Display priority for a quest: pinned order first, then
+    /// availability (prerequisites met), then locked/repeatable state.
+    /// There is no explicit priority field in the game data, so this is
+    /// derived from pin order + prerequisite availability.
+    fn quest_priority_label(
+        id: &str,
+        pinned: &[String],
+        available: &[String],
+        done: &[String],
+        standalone: bool,
+    ) -> String {
+        if done.iter().any(|d| d == id) {
+            return "Done".to_string();
+        }
+        if let Some(pos) = pinned.iter().position(|p| p == id) {
+            return format!("Priority #{} — pinned", pos + 1);
+        }
+        if available.iter().any(|a| a == id) {
+            return if standalone {
+                "Priority: available (repeatable)".to_string()
+            } else {
+                "Priority: available now".to_string()
+            };
+        }
+        if standalone {
+            "Priority: repeatable".to_string()
+        } else {
+            "Priority: locked (prerequisite incomplete)".to_string()
+        }
     }
 
     fn pinned_ids(&self) -> Vec<String> {
@@ -3122,6 +3208,37 @@ mod tests {
         assert!(!prefs
             .effective_pinned("hugo", &tracked)
             .contains(&"other-quest".to_string()));
+    }
+
+    #[test]
+    fn quest_priority_label_orders_pinned_available_locked_done() {
+        let pinned = vec!["b".to_string(), "a".to_string()];
+        let available = vec!["c".to_string()];
+        let done = vec!["d".to_string()];
+        assert_eq!(
+            App::quest_priority_label("b", &pinned, &available, &done, false),
+            "Priority #1 — pinned"
+        );
+        assert_eq!(
+            App::quest_priority_label("a", &pinned, &available, &done, false),
+            "Priority #2 — pinned"
+        );
+        assert_eq!(
+            App::quest_priority_label("c", &pinned, &available, &done, false),
+            "Priority: available now"
+        );
+        assert_eq!(
+            App::quest_priority_label("c", &pinned, &available, &done, true),
+            "Priority: available (repeatable)"
+        );
+        assert_eq!(
+            App::quest_priority_label("x", &pinned, &available, &done, false),
+            "Priority: locked (prerequisite incomplete)"
+        );
+        assert_eq!(
+            App::quest_priority_label("d", &pinned, &available, &done, false),
+            "Done"
+        );
     }
 
     #[test]
