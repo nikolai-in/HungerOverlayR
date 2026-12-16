@@ -17,6 +17,7 @@ The native app now loads the existing local `data/db.json` and provides:
 - Windows global shortcuts (editable in Settings → Key binds; defaults `Ctrl+Shift+H` show/hide and `Ctrl+Shift+L` mouse click-through).
 - Exact-title game-window discovery for the Settings status view.
 - Journal capture/OCR sync (Windows.Media.Ocr) from the Quests tab.
+- Teach tab: unrecognised icons (including wide weapon slots, whose site pictures are 3D renders excluded from the built-in index) are collected from live play; naming a crop there teaches the matcher that item permanently.
 - Live in-game markers: `windows-capture` frames run through the icon recogniser, and Keep
   badges are drawn on a second transparent, click-through, always-on-top window over the
   primary display. Markers are suppressed while the game window is not in front.

@@ -2,7 +2,8 @@
 // No game memory reads, DLL injection, or process hooks.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
+    io::Cursor,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -16,11 +17,12 @@ use crate::{
     keep::{badge_for, ItemBadge as KeepItemBadge, MarkerKinds},
     markers::{BadgeKind, ItemBadge, MarkerController, MarkerFrame, QuestMarker},
     vision::{
-        icon_index::{load_icon_index, IconIndex},
+        icon_index::{augment_learned, load_icon_index, IconIndex, LearnStore},
         image::Frame as VisionFrame,
         map_locate::{prepare_map, to_screen, PreparedMap},
         map_track::{MapTracker, TrackStep},
-        recognise::{CellStatus, PartialRegion, Recogniser},
+        matching::icon_box,
+        recognise::{CellStatus, PartialRegion, RecognisedCell, Recogniser},
         screen::RegionRect,
     },
 };
@@ -40,6 +42,8 @@ pub struct LiveBadgeConfig {
     /// recognised item); `prices` maps item path → compact price text.
     pub show_item_prices: bool,
     pub prices: BTreeMap<String, String>,
+    /// Keep crops of unrecognised cells in the Teach inbox (Settings).
+    pub collect_unknowns: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +99,9 @@ pub enum LiveCaptureCommand {
     Disable,
     SetWindowTitle(String),
     SetConfig(Box<LiveBadgeConfig>),
+    /// Re-read the icon index (incl. newly taught icons) and reset the
+    /// recogniser cache, after a Teach-tab change.
+    ReloadIndex,
 }
 
 /// Frame-channel messages (commands travel on their own unbounded channel
@@ -161,11 +168,13 @@ impl LiveCapture {
             .spawn(move || {
                 let mut supervisor = Supervisor {
                     title: window_title,
+                    learn: LearnStore::new(&data_dir),
                     data_dir,
                     enabled: false,
                     config: None,
                     index: None,
                     recogniser: None,
+                    collect_seen: HashMap::new(),
                     capture_control: None,
                     game_window: None,
                     game_in_front: true,
@@ -242,6 +251,10 @@ impl LiveCapture {
         let _ = self
             .cmd_tx
             .send(LiveCaptureCommand::SetConfig(Box::new(config)));
+    }
+
+    pub fn reload_index(&mut self) {
+        let _ = self.cmd_tx.send(LiveCaptureCommand::ReloadIndex);
     }
 
     pub fn suppress(&mut self, suppressed: bool) {
@@ -348,6 +361,10 @@ struct Supervisor {
     config: Option<LiveBadgeConfig>,
     index: Option<IconIndex>,
     recogniser: Option<Recogniser>,
+    /// Teach inbox store for unrecognised-icon collection.
+    learn: LearnStore,
+    /// Unknown cell key -> consecutive scans seen (u8::MAX = collected).
+    collect_seen: HashMap<String, u8>,
     capture_control: Option<CaptureHandle>,
     game_window: Option<GameWindow>,
     game_in_front: bool,
@@ -489,13 +506,24 @@ impl Supervisor {
                     }
                 }
             }
+            LiveCaptureCommand::ReloadIndex => {
+                self.index = None;
+                self.ensure_index();
+                // Fresh recogniser: its cache would otherwise keep
+                // returning pre-teach Unknown results for taught cells.
+                self.recogniser = None;
+                if self.index.is_some() {
+                    self.recogniser = Some(Recogniser::new(600));
+                }
+            }
         }
     }
 
     fn ensure_index(&mut self) {
         if self.index.is_none() {
             match load_icon_index(&self.data_dir) {
-                Some(index) => {
+                Some(mut index) => {
+                    augment_learned(&mut index, &self.data_dir);
                     self.index = Some(index);
                 }
                 None => {
@@ -1108,6 +1136,19 @@ impl Supervisor {
             self.luma_previous = None;
             self.last_luma_check = None;
         }
+        // Teach collection: crops of cells nobody could name, once they
+        // have held still for a few scans (upstream capture.js). Wide
+        // cells are included (upstream skips them): the square icon-box
+        // crop fingerprints consistently with the square sampling the
+        // matcher uses, which is how weapon slots become teachable.
+        if result.open && config.collect_unknowns {
+            collect_unknowns(
+                &mut self.learn,
+                &mut self.collect_seen,
+                &frame,
+                &result.cells,
+            );
+        }
         if self.video_path.is_some() {
             // Build the preview snapshot from disjoint field accesses so it
             // can happen while `index`/`recogniser`/`config` borrows are live.
@@ -1548,6 +1589,75 @@ fn changed_share(a: &[u8], b: &[u8]) -> f64 {
         .filter(|(&va, &vb)| (va as i32 - vb as i32).abs() > 20)
         .count();
     n as f64 / a.len() as f64
+}
+
+/// Crops of unrecognised cells go to the Teach inbox once they have
+/// looked the same for STEADY_SCANS scans (no tooltip/animation over
+/// them), each only once. Port of upstream capture.js collectUnknown,
+/// except wide cells are collected too (see call site).
+fn collect_unknowns(
+    learn: &mut LearnStore,
+    seen: &mut HashMap<String, u8>,
+    frame: &OwnedFrame,
+    cells: &[RecognisedCell],
+) {
+    const STEADY_SCANS: u8 = 3;
+    const SENT: u8 = u8::MAX;
+    let mut now: HashSet<String> = HashSet::new();
+    for cell in cells {
+        if cell.status != CellStatus::Unknown {
+            continue;
+        }
+        let Some(key) = &cell.key else { continue };
+        now.insert(key.clone());
+        if seen.get(key) == Some(&SENT) {
+            continue;
+        }
+        let n = seen.get(key).copied().unwrap_or(0) + 1;
+        if n >= STEADY_SCANS {
+            send_crop(learn, frame, cell);
+            seen.insert(key.clone(), SENT);
+        } else {
+            seen.insert(key.clone(), n);
+        }
+    }
+    seen.retain(|key, value| now.contains(key) || *value == SENT);
+    if seen.len() > 2000 {
+        seen.clear();
+    }
+}
+
+/// PNG-crop one cell's icon box (the same centred square the matcher
+/// samples) into the Teach inbox via the learn store (deduped there).
+fn send_crop(learn: &mut LearnStore, frame: &OwnedFrame, cell: &RecognisedCell) {
+    let b = icon_box(cell.cell, 0.0, 0.0, 1.0);
+    let s = b.s.round() as i32;
+    let x0 = (b.x.round() as i32).max(0);
+    let y0 = (b.y.round() as i32).max(0);
+    if s < 8 || x0 + s > frame.width as i32 || y0 + s > frame.height as i32 {
+        return;
+    }
+    let (w, h) = (s as u32, s as u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let src = (((y0 as usize + y as usize) * frame.width) + x0 as usize) * 4;
+        let dst = (y * w * 4) as usize;
+        let row = (w * 4) as usize;
+        if src + row <= frame.data.len() && dst + row <= rgba.len() {
+            rgba[dst..dst + row].copy_from_slice(&frame.data[src..src + row]);
+        }
+    }
+    let Some(img) = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba) else {
+        return;
+    };
+    let mut png = Vec::new();
+    let dyn_img = image::DynamicImage::ImageRgba8(img);
+    if dyn_img
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .is_ok()
+    {
+        learn.add_unknown(&png);
+    }
 }
 
 /// Area-average (box) downscale of an RGBA frame to `target_h` rows (for

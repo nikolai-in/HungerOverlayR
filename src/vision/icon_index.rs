@@ -109,6 +109,38 @@ pub fn load_icon_index(data_dir: &Path) -> Option<IconIndex> {
     decode_index(&encoded)
 }
 
+/// Append icons taught by the user (data/icons/learned/*.png, fingerprinted
+/// from in-game crops) to a loaded index. This is how items whose site
+/// picture is a 3D render (most weapons and armour, excluded from
+/// icon-index.json upstream) become recognisable: the crop comes from the
+/// game itself, so it matches the recogniser's sampling by construction.
+pub fn augment_learned(index: &mut IconIndex, data_dir: &Path) {
+    let dirs = icon_dirs(data_dir);
+    for file in list_pngs(&dirs.learned) {
+        let Some(path) = learned_item_path(&file) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(dirs.learned.join(&file)) else {
+            continue;
+        };
+        let Some(fp) = fingerprint_png(&bytes) else {
+            continue;
+        };
+        // Title is only for display; slug-derived is fine (the UI looks
+        // the real title up by path when listing taught icons).
+        let mut title = slug_of(&path).replace('-', " ");
+        if let Some(first) = title.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        index.icons.push(PreparedIcon::new(
+            format!("learned/{file}"),
+            vec![IconItemRef { path, title }],
+            fp.vec,
+            fp.w,
+        ));
+    }
+}
+
 pub fn slug_of(item_path: &str) -> &str {
     item_path.strip_prefix("/items/").unwrap_or(item_path)
 }
@@ -370,6 +402,32 @@ mod tests {
         assert!(store.learned().is_empty());
         assert_eq!(store.inbox().len(), 1);
         assert!(store.label("../x.png", "/items/a").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn augment_learned_adds_taught_icons_to_the_index() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ho-augment-{unique}"));
+        let mut store = LearnStore::new(&dir);
+        let file = store.add_unknown(&make_icon_png("bar", 0)).unwrap();
+        let learned = store.label(&file, "/items/auster").unwrap();
+        assert!(learned.starts_with("auster--"));
+
+        let mut index = IconIndex::default();
+        augment_learned(&mut index, &dir);
+        assert_eq!(index.icons.len(), 1);
+        let icon = &index.icons[0];
+        assert_eq!(icon.image, format!("learned/{learned}"));
+        assert_eq!(icon.items[0].path, "/items/auster");
+        // A fresh store instance (as after an app restart) sees it too.
+        let mut index2 = IconIndex::default();
+        augment_learned(&mut index2, &dir);
+        assert_eq!(index2.icons.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

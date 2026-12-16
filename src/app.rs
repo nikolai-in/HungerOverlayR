@@ -26,6 +26,7 @@ enum Section {
     Quests,
     Keep,
     Map,
+    Teach,
     Settings,
 }
 
@@ -137,6 +138,9 @@ struct NativePrefs {
     toggle_item_prices_mods: u32,
     #[serde(default)]
     toggle_item_prices_vk: u32,
+    /// Keep crops of unrecognised icons in the Teach inbox.
+    #[serde(default = "default_true")]
+    collect_icons: bool,
 }
 
 impl Default for NativePrefs {
@@ -174,6 +178,7 @@ impl Default for NativePrefs {
             sync_journal_vk: 0,
             toggle_item_prices_mods: 0,
             toggle_item_prices_vk: 0,
+            collect_icons: true,
         }
     }
 }
@@ -312,6 +317,11 @@ pub struct App {
     /// Bind capture in progress (action, keys-down snapshot at arm time).
     bind_capture: Option<(BindAction, std::collections::HashSet<u16>)>,
     bindings_dirty: bool,
+    /// Teach-tab store (inbox/learned icon crops under data/icons).
+    learn: crate::vision::icon_index::LearnStore,
+    teach_query: String,
+    teach_selected_file: Option<String>,
+    teach_pick: Option<(String, String)>, // (item path, title)
     map_zoom: f32,
     map_pan: [f32; 2],
     journal_status: Option<String>,
@@ -364,6 +374,7 @@ impl App {
         } else {
             None
         };
+        let learn = crate::vision::icon_index::LearnStore::new(&live_data_dir);
         let mut app = Self {
             data_dir,
             prefs_path,
@@ -410,6 +421,10 @@ impl App {
             journal_sync_state: Arc::new(Mutex::new(JournalSyncUiState::Idle)),
             bind_capture: None,
             bindings_dirty: false,
+            learn,
+            teach_query: String::new(),
+            teach_selected_file: None,
+            teach_pick: None,
             map_zoom: 1.0,
             map_pan: [0.0, 0.0],
             journal_status: None,
@@ -735,6 +750,7 @@ impl App {
             show_marker_images: self.prefs.show_marker_images,
             show_item_prices: self.prefs.show_item_prices,
             prices,
+            collect_unknowns: self.prefs.collect_icons,
         });
         self.live_badges_dirty = false;
     }
@@ -827,6 +843,7 @@ impl App {
                     Section::Quests => self.quests(ui, gl, images),
                     Section::Keep => self.keep_items(ui, gl, images),
                     Section::Map => self.map(ui, gl, images),
+                    Section::Teach => self.teach(ui, gl, images),
                     Section::Settings => self.settings(ui, gl, images),
                 }
                 if let Some(message) = &self.dirty_message {
@@ -847,16 +864,24 @@ impl App {
     }
 
     fn navigation(&mut self, ui: &Ui) {
+        let inbox_count = self.learn.inbox().len();
+        let teach_label = if inbox_count > 0 {
+            format!("Teach ({inbox_count})")
+        } else {
+            "Teach".to_string()
+        };
         let tabs = [
-            ("Search", Section::Search),
-            ("Quests", Section::Quests),
-            ("Keep", Section::Keep),
-            ("Map", Section::Map),
-            ("Settings", Section::Settings),
+            ("Search".to_string(), Section::Search),
+            ("Quests".to_string(), Section::Quests),
+            ("Keep".to_string(), Section::Keep),
+            ("Map".to_string(), Section::Map),
+            (teach_label, Section::Teach),
+            ("Settings".to_string(), Section::Settings),
         ];
         let spacing = ui.clone_style().item_spacing[0];
-        let width = ((ui.content_region_avail()[0] - spacing * (tabs.len() - 1) as f32)
-            / tabs.len() as f32)
+        let tab_count = tabs.len();
+        let width = ((ui.content_region_avail()[0] - spacing * (tab_count - 1) as f32)
+            / tab_count as f32)
             .max(1.0);
         for (index, (label, section)) in tabs.into_iter().enumerate() {
             let selected = self.section == section;
@@ -870,7 +895,7 @@ impl App {
                 self.section = section;
                 self.selected = None;
             }
-            if index + 1 < tabs.len() {
+            if index + 1 < tab_count {
                 ui.same_line();
             }
         }
@@ -2119,6 +2144,141 @@ impl App {
         }
     }
 
+    /// Teach: name inbox crops of icons the matcher could not recognise
+    /// (collected live by the supervisor). Taught icons join the matcher
+    /// immediately via a reload — this is how weapons and other
+    /// render-only items (excluded from the built-in index) are learned.
+    fn teach(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Teach icons");
+        ui.text_wrapped(
+            "Unrecognised icons are collected here automatically while in-game markers run (Settings: keep unrecognised icons). Pick a crop, name the item, and it will be recognised from now on.",
+        );
+        ui.input_text("Item name##teach-query", &mut self.teach_query)
+            .hint("Search items to learn an icon as...")
+            .build();
+        if !self.teach_query.is_empty() {
+            let q = self.teach_query.to_lowercase();
+            let mut shown = 0usize;
+            for rec in self
+                .item_records
+                .iter()
+                .filter(|r| r.section == "items" && r.title.to_lowercase().contains(&q))
+            {
+                if shown >= 8 {
+                    break;
+                }
+                shown += 1;
+                let path = rec.path();
+                let selected = self.teach_pick.as_ref().is_some_and(|(p, _)| *p == path);
+                if ui
+                    .selectable_config(format!("{}##teach-pick-{path}", rec.title))
+                    .selected(selected)
+                    .build()
+                {
+                    self.teach_pick = Some((path, rec.title.clone()));
+                }
+            }
+            if shown == 0 {
+                ui.text_disabled("No items match.");
+            }
+        }
+        if let Some((_, title)) = &self.teach_pick {
+            ui.text(format!("Learning as: {title}"));
+        }
+        ui.separator();
+
+        let inbox_files = self.learn.inbox();
+        let learned_files = self.learn.learned();
+        ui.child_window("teach-scroll").size([0.0, 0.0]).build(|| {
+            ui.text_colored(
+                [0.96, 0.79, 0.4, 1.0],
+                format!("To name ({})", inbox_files.len()),
+            );
+            if inbox_files.is_empty() {
+                ui.text_disabled(
+                    "Inbox is empty. Play with in-game markers on and unrecognised items (e.g. weapons in the weapon stash tab) will appear here.",
+                );
+            }
+            for (i, file) in inbox_files.iter().enumerate() {
+                let path = self.learn.dirs.inbox.join(file);
+                let key = format!("{}#96", path.display());
+                match images.get_file(gl, &path, 96, &key) {
+                    Some(tex) => {
+                        Image::new(tex, [56.0, 56.0]).build(ui);
+                    }
+                    None => {
+                        ui.dummy([56.0, 56.0]);
+                    }
+                }
+                ui.same_line();
+                ui.text(file);
+                ui.same_line();
+                let selected = self.teach_selected_file.as_deref() == Some(file.as_str());
+                if ui.button(format!("{}##teach-sel-{i}", if selected { "Selected" } else { "Select" })) {
+                    self.teach_selected_file = if selected {
+                        None
+                    } else {
+                        Some(file.clone())
+                    };
+                }
+                if selected {
+                    ui.same_line();
+                    match &self.teach_pick {
+                        Some((item_path, title)) => {
+                            if ui.button(format!("Teach as {title}##teach-save-{i}")) {
+                                if self.learn.label(file, item_path).is_ok() {
+                                    self.live.reload_index();
+                                }
+                                self.teach_selected_file = None;
+                            }
+                        }
+                        None => ui.text_disabled("Pick an item above first"),
+                    }
+                    ui.same_line();
+                    if ui.button(format!("Not an item##teach-ignore-{i}")) {
+                        let _ = self.learn.ignore(file);
+                        self.teach_selected_file = None;
+                    }
+                }
+            }
+
+            ui.separator();
+            ui.text_colored(
+                [0.96, 0.79, 0.4, 1.0],
+                format!("Taught ({})", learned_files.len()),
+            );
+            for (i, file) in learned_files.iter().enumerate() {
+                let path = self.learn.dirs.learned.join(file);
+                let key = format!("{}#96", path.display());
+                match images.get_file(gl, &path, 96, &key) {
+                    Some(tex) => {
+                        Image::new(tex, [48.0, 48.0]).build(ui);
+                    }
+                    None => {
+                        ui.dummy([48.0, 48.0]);
+                    }
+                }
+                ui.same_line();
+                let item_path = crate::vision::icon_index::learned_item_path(file);
+                let title = match (&self.db, &item_path) {
+                    (Some(db), Some(p)) => db
+                        .by_path
+                        .get(p)
+                        .map(|&idx| db.records[idx].title.clone())
+                        .unwrap_or_else(|| p.clone()),
+                    _ => item_path.clone().unwrap_or_else(|| file.clone()),
+                };
+                ui.text(title);
+                ui.same_line();
+                if ui.button(format!("Forget##teach-forget-{i}")) {
+                    if self.learn.unlearn(file).is_ok() {
+                        self.live.reload_index();
+                    }
+                }
+            }
+        });
+    }
+
     fn settings(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         ui.text_colored([0.96, 0.79, 0.4, 1.0], "Overlay controls");
         if ui.button("Exit overlay") {
@@ -2186,6 +2346,12 @@ impl App {
             let mut show_item_prices = self.prefs.show_item_prices;
             if ui.checkbox("Show item prices", &mut show_item_prices) {
                 self.prefs.show_item_prices = show_item_prices;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            let mut collect_icons = self.prefs.collect_icons;
+            if ui.checkbox("Keep unrecognised icons to teach", &mut collect_icons) {
+                self.prefs.collect_icons = collect_icons;
                 self.live_badges_dirty = true;
                 self.save_prefs();
             }

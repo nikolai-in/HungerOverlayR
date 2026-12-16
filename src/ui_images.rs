@@ -45,19 +45,35 @@ impl UiImages {
         site_path: &str,
         max_size: u32,
     ) -> Option<TextureId> {
-        let cache_key = format!("{site_path}#{max_size}");
+        let file = image_file(&data_dir.join("images"), site_path);
+        self.get_file(gl, &file, max_size, &format!("{site_path}#{max_size}"))
+    }
+
+    /// Texture for an arbitrary local image file (e.g. Teach inbox/learned
+    /// crops under data/icons), decoded on the same background pool.
+    /// `cache_key` should be unique per file+size (the file path works,
+    /// but note a replaced file keeps serving the cached texture).
+    pub fn get_file(
+        &mut self,
+        gl: &glow::Context,
+        file: &Path,
+        max_size: u32,
+        cache_key: &str,
+    ) -> Option<TextureId> {
         self.drain_loaded(gl);
-        if let Some(id) = self.ids.get(&cache_key) {
+        if let Some(id) = self.ids.get(cache_key) {
             return Some(*id);
         }
-        if self.failed.contains(&cache_key) || self.loading.contains(&cache_key) {
+        if self.failed.contains(cache_key) || self.loading.contains(cache_key) {
             return None;
         }
-        let file = image_file(&data_dir.join("images"), site_path);
         self.spawn_loaders();
         if let Some(tx) = &self.load_tx {
-            if tx.send((cache_key.clone(), file, max_size.max(1))).is_ok() {
-                self.loading.insert(cache_key);
+            if tx
+                .send((cache_key.to_string(), file.to_path_buf(), max_size.max(1)))
+                .is_ok()
+            {
+                self.loading.insert(cache_key.to_string());
             }
         }
         None

@@ -33,11 +33,12 @@ use hunger_overlay_native::{
     live_capture::{LiveBadgeConfig, LiveCapture},
     vision::{
         grid::find_cells,
-        icon_index::{load_icon_index, IconIndex},
+        icon_index::{augment_learned, load_icon_index, IconIndex, LearnStore},
         image::{downscale_box, to_gray, Frame},
         map_locate::{identify_map, prepare_frame, prepare_map, PreparedMap},
         map_screen::map_screen_open,
         map_track::{MapTracker, TrackStep},
+        matching::icon_box,
         recognise::{CellStatus, Recogniser},
         screen::menu_open,
     },
@@ -443,6 +444,102 @@ fn stash_frame_recognises_items_with_real_index() {
         "expected dozens of distinct items, got {}",
         unique.len()
     );
+}
+
+/// Teach loop: a wide weapon cell is Unknown with the stock index
+/// (weapons are excluded upstream because their site picture is a 3D
+/// render). Cropping it via icon_box, teaching the crop as an item, and
+/// augmenting the index makes the same cell recognise as that item.
+#[test]
+fn taught_weapon_icon_becomes_recognised() {
+    let Some(dir) = data_dir() else {
+        eprintln!("skipping: no game data dir (set HUNGER_OVERLAY_DATA)");
+        return;
+    };
+    let Some((video, ffmpeg)) = fixtures() else {
+        return;
+    };
+    let Some(mut index) = load_icon_index(&dir) else {
+        eprintln!("skipping: no icon index in {}", dir.display());
+        return;
+    };
+    // t=240s: Weapon Storage tab (wide slots with long weapons).
+    let Some((data, width, height)) = one_frame(&video, &ffmpeg, 240) else {
+        return;
+    };
+    let frame = Frame::new(&data, width as usize, height as usize);
+    let cells = find_cells(&frame, None);
+    let Some(target) = cells.iter().copied().find(|c| c.wide) else {
+        panic!("expected wide weapon cells at 240s");
+    };
+    let same_cell = |c: &hunger_overlay_native::vision::recognise::RecognisedCell| {
+        c.cell.x == target.x && c.cell.y == target.y && c.cell.w == target.w && c.cell.h == target.h
+    };
+    {
+        let mut recogniser = Recogniser::new(600);
+        let result = recogniser.recognise(&frame, &index, false, true, None);
+        let cell = result
+            .cells
+            .iter()
+            .find(|c| same_cell(c))
+            .expect("target cell");
+        eprintln!("baseline wide cell {:?} status={:?}", target, cell.status);
+        assert_eq!(
+            cell.status,
+            CellStatus::Unknown,
+            "stock index should not recognise weapon slots"
+        );
+    }
+
+    // Crop the cell's icon box exactly as the supervisor's collector does.
+    let b = icon_box(target, 0.0, 0.0, 1.0);
+    let s = b.s.round() as u32;
+    let (x0, y0) = (b.x.round() as u32, b.y.round() as u32);
+    let img = image::DynamicImage::ImageRgba8(
+        image::ImageBuffer::from_raw(width, height, data.clone()).unwrap(),
+    );
+    let crop = img.crop_imm(x0, y0, s, s);
+    let mut png = Vec::new();
+    crop.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp = std::env::temp_dir().join(format!("hunger-teach-test-{unique}"));
+    let mut store = LearnStore::new(&temp);
+    let file = store.add_unknown(&png).expect("crop collected to inbox");
+    store.label(&file, "/items/auster").expect("label crop");
+
+    augment_learned(&mut index, &temp);
+    let mut recogniser = Recogniser::new(600);
+    let result = recogniser.recognise(&frame, &index, false, true, None);
+    let cell = result
+        .cells
+        .iter()
+        .find(|c| same_cell(c))
+        .expect("target cell");
+    eprintln!(
+        "taught wide cell status={:?} score={:.3} margin={:.3} items={:?}",
+        cell.status,
+        cell.score,
+        cell.margin,
+        cell.items
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(cell.status, CellStatus::Item | CellStatus::Shared),
+        "taught weapon cell should be accepted, got {:?}",
+        cell.status
+    );
+    assert_eq!(
+        cell.items.first().map(|i| i.path.as_str()),
+        Some("/items/auster")
+    );
+    let _ = fs::remove_dir_all(&temp);
 }
 
 #[test]
