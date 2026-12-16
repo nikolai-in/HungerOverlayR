@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.5.0] - 2026-12-16
+
+### Bug Fixes
+
+- Fix hover OCR for wide (2-slot) weapons: cell-anchored union crop, fast retries, auto-teach exact reads ([`6bfacb1`](https://github.com/nikolai-in/HungerOverlayR/commit/6bfacb179ac0c8029f4425423fa0755f54a0f972))
+
+
+### Other
+
+- Hover-OCR Teach suggestions, quest priority labels, inbox aging (5 min), empty-slot filtering ([`fe8c1f9`](https://github.com/nikolai-in/HungerOverlayR/commit/fe8c1f95e5844d9939e2d89484f60c85cf9eebe7))
+
 ## [v0.4.0] - 2026-12-16
 
 ### Features
