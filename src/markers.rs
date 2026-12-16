@@ -52,15 +52,28 @@ pub struct ItemBadge {
 }
 
 impl ItemBadge {
+    /// Quest-badge label only (price is drawn separately as coloured
+    /// digits; see `parse_price_parts`). For Price-kind badges this is
+    /// the price string itself.
     pub fn text(&self) -> String {
         if self.kind == BadgeKind::Price {
             return self.price.clone().unwrap_or_default();
         }
-        match &self.price {
-            Some(price) => format!("{} · {price}", self.kind.text(self.left)),
-            None => self.kind.text(self.left),
-        }
+        self.kind.text(self.left)
     }
+}
+
+/// Parse a compact price (`"3g 23s 7c"`) into (amount, coin-initial)
+/// parts for coloured-digit rendering. Unparseable tokens are skipped.
+pub fn parse_price_parts(price: &str) -> Vec<(i32, char)> {
+    price
+        .split_whitespace()
+        .filter_map(|token| {
+            let coin = token.chars().last()?;
+            let amount: i32 = token[..token.len() - coin.len_utf8()].parse().ok()?;
+            Some((amount, coin))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -208,18 +221,25 @@ mod tests {
         assert_eq!(badge_for_keep(entry.clone(), 3), Some((BadgeKind::Done, 0)));
         assert_eq!(BadgeKind::Pinned.text(2), "★ 2");
         assert_eq!(BadgeKind::Repeat.text(4), "R 4");
-        // Price composition: appended to quest badges, standalone for Price.
+        // Price is drawn separately (coloured digits); text() is the
+        // quest label only. Price-kind badges keep the price as text.
         let mut badge = ItemBadge {
             kind: BadgeKind::Pinned,
             left: 2,
-            price: Some("3c".to_string()),
+            price: Some("3g 23s 7c".to_string()),
             ..Default::default()
         };
-        assert_eq!(badge.text(), "★ 2 · 3c");
+        assert_eq!(badge.text(), "★ 2");
         badge.kind = BadgeKind::Price;
-        assert_eq!(badge.text(), "3c");
+        assert_eq!(badge.text(), "3g 23s 7c");
         badge.price = None;
         assert_eq!(badge.text(), "");
+        assert_eq!(
+            parse_price_parts("3g 23s 7c"),
+            vec![(3, 'g'), (23, 's'), (7, 'c')]
+        );
+        assert!(parse_price_parts("").is_empty());
+        assert!(parse_price_parts("junk").is_empty());
     }
 
     #[test]

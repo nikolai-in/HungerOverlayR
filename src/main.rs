@@ -1338,6 +1338,48 @@ fn draw_markers(ui: &imgui::Ui, frame: &hunger_overlay_native::markers::MarkerFr
         });
 }
 
+/// Colour for a price token by coin initial: copper/silver/gold.
+fn coin_color(coin: char) -> [f32; 4] {
+    match coin {
+        'g' => [0.98, 0.80, 0.35, 1.0],
+        's' => [0.88, 0.90, 0.94, 1.0],
+        'c' => [0.85, 0.55, 0.30, 1.0],
+        _ => [1.0, 1.0, 1.0, 1.0],
+    }
+}
+
+/// Total width of a price string drawn by `draw_price_digits`.
+fn price_digits_width(ui: &imgui::Ui, price: &str) -> f32 {
+    let parts = hunger_overlay_native::markers::parse_price_parts(price);
+    if parts.is_empty() {
+        return 0.0;
+    }
+    let tokens_w: f32 = parts
+        .iter()
+        .map(|(amount, coin)| ui.calc_text_size(&format!("{amount}{coin}"))[0])
+        .sum();
+    tokens_w + 3.0 * (parts.len() - 1) as f32
+}
+
+/// Draw a compact price (`"3g 23s 7c"`) as coin-coloured digit tokens
+/// with a dark shadow (readable over any cell art), starting at `x`.
+/// Returns the x just past the last token.
+fn draw_price_digits(
+    ui: &imgui::Ui,
+    draw_list: &imgui::DrawListMut<'_>,
+    mut x: f32,
+    y: f32,
+    price: &str,
+) -> f32 {
+    for (amount, coin) in hunger_overlay_native::markers::parse_price_parts(price) {
+        let token = format!("{amount}{coin}");
+        draw_list.add_text([x + 1.0, y + 1.0], [0.0, 0.0, 0.0, 0.7], &token);
+        draw_list.add_text([x, y], coin_color(coin), &token);
+        x += ui.calc_text_size(&token)[0] + 3.0;
+    }
+    x
+}
+
 fn draw_markers_inner(
     ui: &imgui::Ui,
     frame: &hunger_overlay_native::markers::MarkerFrame,
@@ -1348,28 +1390,42 @@ fn draw_markers_inner(
     let sy = display_size[1] / frame.height as f32;
     MARKER_FRAME_IMAGES.with(|images| images.borrow_mut().clear());
 
+    // Slim badge strip along the cell's bottom edge: a chip only as wide
+    // as the quest text (bottom-left), and the price as coloured digits
+    // (bottom-right, no background). Price-only cells get digits alone.
+    let text_h = ui.calc_text_size("Ag")[1];
     for badge in &frame.badges {
         let x = badge.frame_x as f32 * sx;
         let y = badge.frame_y as f32 * sy;
-        let w = (badge.frame_w as f32 * sx).max(18.0);
-        let h = (badge.frame_h as f32 * sy * 0.28).max(14.0);
-        let top = y + (badge.frame_h as f32 * sy * 0.70).max(0.0);
-        draw_list
-            .add_rect(
-                [x - 1.0, top - 1.0],
-                [x + w + 1.0, top + h + 1.0],
-                [0.08, 0.08, 0.08, 0.9],
-            )
-            .rounding(4.0)
-            .filled(true)
-            .build();
-        draw_list
-            .add_rect([x, top], [x + w, top + h], badge.kind.color())
-            .rounding(3.0)
-            .filled(true)
-            .build();
-        draw_list.add_text([x + 4.0, top + 3.0], [0.0, 0.0, 0.0, 0.55], badge.text());
-        draw_list.add_text([x + 3.0, top + 2.0], [1.0, 1.0, 1.0, 1.0], badge.text());
+        let cell_w = badge.frame_w as f32 * sx;
+        let cell_h = badge.frame_h as f32 * sy;
+        let chip_h = (text_h + 4.0).min((cell_h * 0.4).max(10.0));
+        let top = y + cell_h - chip_h;
+        if badge.kind != hunger_overlay_native::markers::BadgeKind::Price {
+            let label = badge.text();
+            let chip_w = ui.calc_text_size(&label)[0] + 8.0;
+            draw_list
+                .add_rect(
+                    [x - 1.0, top - 1.0],
+                    [x + chip_w + 1.0, top + chip_h + 1.0],
+                    [0.08, 0.08, 0.08, 0.9],
+                )
+                .rounding(3.0)
+                .filled(true)
+                .build();
+            draw_list
+                .add_rect([x, top], [x + chip_w, top + chip_h], badge.kind.color())
+                .rounding(2.0)
+                .filled(true)
+                .build();
+            draw_list.add_text([x + 5.0, top + 3.0], [0.0, 0.0, 0.0, 0.55], &label);
+            draw_list.add_text([x + 4.0, top + 2.0], [1.0, 1.0, 1.0, 1.0], &label);
+        }
+        if let Some(price) = &badge.price {
+            let w = price_digits_width(ui, price);
+            let start_x = (x + cell_w - w - 2.0).max(x);
+            draw_price_digits(ui, draw_list, start_x, top + 2.0, price);
+        }
     }
 
     if frame.show_legends && !frame.badges.is_empty() {
@@ -1530,26 +1586,37 @@ fn draw_badge_legend(
             .rounding(3.0)
             .filled(true)
             .build();
-        draw_list
-            .add_rect(
-                swatch,
-                [swatch[0] + 25.0, swatch[1] + line_h - 5.0],
-                kind.color(),
-            )
-            .rounding(3.0)
-            .filled(true)
-            .build();
-        let sample = if *kind == BadgeKind::Price {
-            "3c".to_string()
+        if *kind == BadgeKind::Price {
+            // Price swatch mirrors the in-cell rendering: dark chip with
+            // coin-coloured digits (no coloured background).
+            draw_list
+                .add_rect(
+                    swatch,
+                    [swatch[0] + 25.0, swatch[1] + line_h - 5.0],
+                    [0.05, 0.05, 0.06, 0.9],
+                )
+                .rounding(3.0)
+                .filled(true)
+                .build();
+            draw_price_digits(ui, draw_list, swatch[0] + 3.0, swatch[1], "9c");
         } else {
-            kind.text(3)
-        };
-        draw_list.add_text(
-            [swatch[0] + 3.0, swatch[1] + 1.0],
-            [0.0, 0.0, 0.0, 0.55],
-            &sample,
-        );
-        draw_list.add_text([swatch[0] + 2.0, swatch[1]], [1.0, 1.0, 1.0, 1.0], &sample);
+            draw_list
+                .add_rect(
+                    swatch,
+                    [swatch[0] + 25.0, swatch[1] + line_h - 5.0],
+                    kind.color(),
+                )
+                .rounding(3.0)
+                .filled(true)
+                .build();
+            let sample = kind.text(3);
+            draw_list.add_text(
+                [swatch[0] + 3.0, swatch[1] + 1.0],
+                [0.0, 0.0, 0.0, 0.55],
+                &sample,
+            );
+            draw_list.add_text([swatch[0] + 2.0, swatch[1]], [1.0, 1.0, 1.0, 1.0], &sample);
+        }
         draw_list.add_text([x0 + pad + 40.0, y + 2.0], [1.0, 1.0, 1.0, 1.0], text);
     }
 }
