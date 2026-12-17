@@ -3,7 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use hunger_overlay_native::{
-    app::App,
+    app::{App, ViewKind},
     platform::{self, HotkeyEvent, PlatformEvent},
 };
 
@@ -49,6 +49,129 @@ struct PointerGesture {
     start_cursor: (i32, i32),
     start_bounds: hunger_overlay_native::window_bounds::Rect,
     drag_offset: Option<(i32, i32)>,
+}
+
+/// A secondary overlay OS window (decorated, native move/resize).
+/// All windows share the one GL context and the one ImGui context
+/// (imgui-rs allows a single global context per process); each
+/// window just brings its own winit surface, made current in turn.
+struct OverlayWindow {
+    kind: ViewKind,
+    window_id: winit::window::WindowId,
+    window: Window,
+    surface: Surface<WindowSurface>,
+}
+
+/// Set the shared ImGui IO display size from a specific window.
+/// WinitPlatform::prepare_frame derives it from its own stored
+/// window (the last attached), which is wrong for multi-window use.
+fn set_display_size_for_window(imgui: &mut Context, window: &Window) {
+    let scale = window.scale_factor().max(0.01) as f32;
+    let inner = window.inner_size();
+    let io = imgui.io_mut();
+    io.display_size = [inner.width as f32 / scale, inner.height as f32 / scale];
+    io.display_framebuffer_scale = [scale, scale];
+}
+
+/// Draw the launcher window, then every visible secondary.
+/// Called from both the launcher's RedrawRequested and from
+/// AboutToWait: winit/Windows paint delivery for occluded or
+/// unfocused windows is unreliable (only the frontmost window gets
+/// continuous WM_PAINT), so visible windows are painted directly
+/// each tick instead of relying on redraw events.
+fn draw_launcher_window(
+    app: &mut App,
+    secondaries: &mut [OverlayWindow],
+    imgui: &mut Context,
+    platform: &mut WinitPlatform,
+    renderer: &mut AutoRenderer,
+    images: &mut hunger_overlay_native::ui_images::UiImages,
+    gl_context: &PossiblyCurrentContext,
+    surface: &Surface<WindowSurface>,
+    window: &Window,
+    gl_for_ui: &glow::Context,
+) {
+    if let Err(error) = gl_context.make_current(surface) {
+        eprintln!("Couldn't make main context current: {error}");
+        return;
+    }
+    set_display_size_for_window(imgui, window);
+    let [width, height] = imgui.io().display_size;
+    unsafe {
+        renderer
+            .gl_context()
+            .viewport(0, 0, width.max(1.0) as i32, height.max(1.0) as i32);
+        renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
+        renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
+    }
+    let ui = imgui.frame();
+    app.draw_view(ViewKind::Launcher, ui, gl_for_ui, images);
+    platform.prepare_render(ui, window);
+    let draw_data = imgui.render();
+    if let Err(error) = renderer.render(draw_data) {
+        eprintln!("ImGui render error: {error}");
+        return;
+    }
+    if let Err(error) = surface.swap_buffers(gl_context) {
+        eprintln!("OpenGL buffer swap failed: {error}");
+        return;
+    }
+    for sec in secondaries.iter_mut() {
+        if sec.window.is_visible() == Some(true) {
+            draw_overlay_window(app, sec, imgui, platform, renderer, images, gl_context);
+        }
+    }
+}
+
+fn draw_overlay_window(
+    app: &mut App,
+    win: &mut OverlayWindow,
+    imgui: &mut Context,
+    platform: &mut WinitPlatform,
+    renderer: &mut AutoRenderer,
+    images: &mut hunger_overlay_native::ui_images::UiImages,
+    gl_context: &PossiblyCurrentContext,
+) {
+    if let Err(error) = gl_context.make_current(&win.surface) {
+        eprintln!("Couldn't make context current for {:?}: {error}", win.kind);
+        return;
+    }
+    let prep = platform.prepare_frame(imgui.io_mut(), &win.window);
+    set_display_size_for_window(imgui, &win.window);
+    let [width, height] = imgui.io().display_size;
+    if std::env::var("MULTIWIN_DEBUG").is_ok() {
+        eprintln!(
+            "draw {:?}: prep={prep:?} display={width}x{height} inner={:?}",
+            win.kind,
+            win.window.inner_size()
+        );
+    }
+    unsafe {
+        renderer
+            .gl_context()
+            .viewport(0, 0, width.max(1.0) as i32, height.max(1.0) as i32);
+        renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
+        renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
+    }
+    let ui = imgui.frame();
+    app.draw_view(win.kind, ui, renderer.gl_context(), images);
+    platform.prepare_render(ui, &win.window);
+    let draw_data = imgui.render();
+    if std::env::var("MULTIWIN_DEBUG").is_ok() {
+        eprintln!(
+            "draw {:?}: lists={} vtx={}",
+            win.kind,
+            draw_data.draw_lists_count(),
+            draw_data.total_vtx_count
+        );
+    }
+    if let Err(error) = renderer.render(draw_data) {
+        eprintln!("ImGui render error for {:?}: {error}", win.kind);
+        return;
+    }
+    if let Err(error) = win.surface.swap_buffers(gl_context) {
+        eprintln!("Buffer swap failed for {:?}: {error}", win.kind);
+    }
 }
 
 fn main() {
@@ -130,6 +253,48 @@ fn main() {
             eprintln!("Couldn't enable click-through: {error}");
         }
     }
+    // Secondary view windows: created hidden up front (each with its
+    // own GL context); the launcher toggles their visibility and
+    // their bounds persist per view.
+    let mut secondaries: Vec<OverlayWindow> = Vec::new();
+    {
+        type Rect = hunger_overlay_native::window_bounds::Rect;
+        let (areas, primary) = monitor_areas(&window);
+        let fallback_areas = [primary];
+        let work_areas: &[Rect] = if areas.is_empty() {
+            &fallback_areas
+        } else {
+            &areas
+        };
+        for (i, kind) in ViewKind::SECONDARY.iter().enumerate() {
+            let (dw, dh) = kind.default_size();
+            let rect = match app.view_bounds(*kind) {
+                Some(saved) => hunger_overlay_native::window_bounds::pick_bounds(
+                    Some(saved),
+                    work_areas,
+                    primary,
+                ),
+                None => Rect {
+                    x: primary.x + (primary.width as f64 - dw - 16.0 - i as f64 * 28.0) as i32,
+                    y: primary.y + 16 + (i as f64 * 28.0) as i32,
+                    width: dw as i32,
+                    height: dh as i32,
+                },
+            };
+            let (sw, ssurface, _scfg) = build_gl_window(&event_loop, kind.title(), true, (dw, dh));
+            apply_logical_rect(&sw, rect);
+            sw.set_visible(false);
+            platform.attach_window(imgui.io_mut(), &sw, HiDpiMode::Rounded);
+            secondaries.push(OverlayWindow {
+                kind: *kind,
+                window_id: sw.id(),
+                window: sw,
+                surface: ssurface,
+            });
+        }
+    }
+    let mut pending_view_bounds: Vec<Option<hunger_overlay_native::window_bounds::Rect>> =
+        vec![None; secondaries.len()];
     let mut visible = true;
     let mut last_frame = Instant::now();
     let mut cursor_pos: Option<(i32, i32)> = None;
@@ -150,127 +315,131 @@ fn main() {
                 // Panel gestures only (the marker window also delivers
                 // cursor/mouse events; they must not drive panel drags).
                 if *window_id == window.id() {
-                match window_event {
-                    WindowEvent::CursorMoved { position, .. } => {
-                        // Winit cursor positions are relative to the client area.
-                        let local_cursor = (position.x.round() as i32, position.y.round() as i32);
-                        cursor_pos = Some(local_cursor);
-                        if pointer_down && !app.click_through_enabled() {
-                            let screen_cursor = window
-                                .outer_position()
-                                .map(|outer| (outer.x + local_cursor.0, outer.y + local_cursor.1))
-                                .unwrap_or(local_cursor);
-                            if let Some(gesture) = &pointer_gesture {
-                                if gesture.edges.any() {
-                                    let scale = window.scale_factor().max(0.01);
-                                    let min_width = (300.0 * scale).ceil() as i32;
-                                    let min_height = (360.0 * scale).ceil() as i32;
-                                    let bounds =
-                                        hunger_overlay_native::window_bounds::resized_bounds(
-                                            gesture.start_bounds,
-                                            gesture.start_cursor,
-                                            screen_cursor,
-                                            gesture.edges,
-                                            min_width,
-                                            min_height,
-                                        );
-                                    window.set_outer_position(PhysicalPosition::new(
-                                        bounds.x, bounds.y,
-                                    ));
-                                    let _ = window.request_inner_size(PhysicalSize::new(
-                                        bounds.width.max(1) as u32,
-                                        bounds.height.max(1) as u32,
-                                    ));
-                                } else if let Some(offset) = gesture.drag_offset {
-                                    window.set_outer_position(PhysicalPosition::new(
-                                        screen_cursor.0 - offset.0,
-                                        screen_cursor.1 - offset.1,
-                                    ));
-                                }
-                                if gesture.edges.any() {
-                                    window.set_cursor(cursor_icon_for_edges(gesture.edges));
-                                }
-                            }
-                        } else if !app.click_through_enabled() {
-                            // Hover affordance: resize cursors near edges.
-                            let scale = window.scale_factor().max(0.01);
-                            let inner = window.inner_size();
-                            let threshold = (12.0 * scale).ceil() as i32;
-                            let edges = hunger_overlay_native::window_bounds::resize_edges(
-                                local_cursor.0,
-                                local_cursor.1,
-                                inner.width,
-                                inner.height,
-                                threshold,
-                            );
-                            window.set_cursor(cursor_icon_for_edges(edges));
-                        }
-                    }
-                    WindowEvent::MouseInput {
-                        state,
-                        button: MouseButton::Left,
-                        ..
-                    } => {
-                        pointer_down = *state == ElementState::Pressed;
-                        if pointer_down {
-                            if !app.click_through_enabled() {
-                                if let Some(cursor) = cursor_pos {
-                                    if let Ok(outer) = window.outer_position() {
+                    match window_event {
+                        WindowEvent::CursorMoved { position, .. } => {
+                            // Winit cursor positions are relative to the client area.
+                            let local_cursor =
+                                (position.x.round() as i32, position.y.round() as i32);
+                            cursor_pos = Some(local_cursor);
+                            if pointer_down && !app.click_through_enabled() {
+                                let screen_cursor = window
+                                    .outer_position()
+                                    .map(|outer| {
+                                        (outer.x + local_cursor.0, outer.y + local_cursor.1)
+                                    })
+                                    .unwrap_or(local_cursor);
+                                if let Some(gesture) = &pointer_gesture {
+                                    if gesture.edges.any() {
                                         let scale = window.scale_factor().max(0.01);
-                                        let inner = window.inner_size();
-                                        // cursor_pos is already client-local.
-                                        let local_x = cursor.0;
-                                        let local_y = cursor.1;
-                                        let threshold = (12.0 * scale).ceil() as i32;
-                                        let edges =
-                                            hunger_overlay_native::window_bounds::resize_edges(
-                                                local_x,
-                                                local_y,
-                                                inner.width,
-                                                inner.height,
-                                                threshold,
+                                        let min_width = (300.0 * scale).ceil() as i32;
+                                        let min_height = (360.0 * scale).ceil() as i32;
+                                        let bounds =
+                                            hunger_overlay_native::window_bounds::resized_bounds(
+                                                gesture.start_bounds,
+                                                gesture.start_cursor,
+                                                screen_cursor,
+                                                gesture.edges,
+                                                min_width,
+                                                min_height,
                                             );
-                                        let start_bounds =
-                                            hunger_overlay_native::window_bounds::Rect {
-                                                x: outer.x,
-                                                y: outer.y,
-                                                width: inner.width as i32,
-                                                height: inner.height as i32,
-                                            };
-                                        let drag_offset = if edges.any() {
-                                            None
-                                        } else if local_y <= (34.0 * scale).ceil() as i32 {
-                                            Some((local_x, local_y))
-                                        } else {
-                                            None
-                                        };
-                                        pointer_gesture = if edges.any() || drag_offset.is_some() {
-                                            Some(PointerGesture {
-                                                edges,
-                                                start_cursor: (
-                                                    outer.x + cursor.0,
-                                                    outer.y + cursor.1,
-                                                ),
-                                                start_bounds,
-                                                drag_offset,
-                                            })
-                                        } else {
-                                            None
-                                        };
+                                        window.set_outer_position(PhysicalPosition::new(
+                                            bounds.x, bounds.y,
+                                        ));
+                                        let _ = window.request_inner_size(PhysicalSize::new(
+                                            bounds.width.max(1) as u32,
+                                            bounds.height.max(1) as u32,
+                                        ));
+                                    } else if let Some(offset) = gesture.drag_offset {
+                                        window.set_outer_position(PhysicalPosition::new(
+                                            screen_cursor.0 - offset.0,
+                                            screen_cursor.1 - offset.1,
+                                        ));
+                                    }
+                                    if gesture.edges.any() {
+                                        window.set_cursor(cursor_icon_for_edges(gesture.edges));
                                     }
                                 }
-                            }
-                        } else {
-                            pointer_gesture = None;
-                            window.set_cursor(CursorIcon::Default);
-                            if let Some(bounds) = pending_bounds.take() {
-                                app.save_bounds(bounds);
-                                last_bounds_save = Instant::now();
+                            } else if !app.click_through_enabled() {
+                                // Hover affordance: resize cursors near edges.
+                                let scale = window.scale_factor().max(0.01);
+                                let inner = window.inner_size();
+                                let threshold = (12.0 * scale).ceil() as i32;
+                                let edges = hunger_overlay_native::window_bounds::resize_edges(
+                                    local_cursor.0,
+                                    local_cursor.1,
+                                    inner.width,
+                                    inner.height,
+                                    threshold,
+                                );
+                                window.set_cursor(cursor_icon_for_edges(edges));
                             }
                         }
+                        WindowEvent::MouseInput {
+                            state,
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            pointer_down = *state == ElementState::Pressed;
+                            if pointer_down {
+                                if !app.click_through_enabled() {
+                                    if let Some(cursor) = cursor_pos {
+                                        if let Ok(outer) = window.outer_position() {
+                                            let scale = window.scale_factor().max(0.01);
+                                            let inner = window.inner_size();
+                                            // cursor_pos is already client-local.
+                                            let local_x = cursor.0;
+                                            let local_y = cursor.1;
+                                            let threshold = (12.0 * scale).ceil() as i32;
+                                            let edges =
+                                                hunger_overlay_native::window_bounds::resize_edges(
+                                                    local_x,
+                                                    local_y,
+                                                    inner.width,
+                                                    inner.height,
+                                                    threshold,
+                                                );
+                                            let start_bounds =
+                                                hunger_overlay_native::window_bounds::Rect {
+                                                    x: outer.x,
+                                                    y: outer.y,
+                                                    width: inner.width as i32,
+                                                    height: inner.height as i32,
+                                                };
+                                            let drag_offset = if edges.any() {
+                                                None
+                                            } else if local_y <= (34.0 * scale).ceil() as i32 {
+                                                Some((local_x, local_y))
+                                            } else {
+                                                None
+                                            };
+                                            pointer_gesture =
+                                                if edges.any() || drag_offset.is_some() {
+                                                    Some(PointerGesture {
+                                                        edges,
+                                                        start_cursor: (
+                                                            outer.x + cursor.0,
+                                                            outer.y + cursor.1,
+                                                        ),
+                                                        start_bounds,
+                                                        drag_offset,
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                        }
+                                    }
+                                }
+                            } else {
+                                pointer_gesture = None;
+                                window.set_cursor(CursorIcon::Default);
+                                if let Some(bounds) = pending_bounds.take() {
+                                    app.save_bounds(bounds);
+                                    last_bounds_save = Instant::now();
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
                 }
             }
             match event {
@@ -284,10 +453,8 @@ fn main() {
                     WindowEvent::Resized(size) => {
                         marker_size = (size.width, size.height);
                         // The surface itself is owned by the marker worker.
-                        let _ = marker_worker_tx.try_send(MarkerWorkerMsg::Resize(
-                            size.width,
-                            size.height,
-                        ));
+                        let _ = marker_worker_tx
+                            .try_send(MarkerWorkerMsg::Resize(size.width, size.height));
                     }
                     WindowEvent::CloseRequested => {
                         marker_visible = false;
@@ -295,6 +462,89 @@ fn main() {
                     }
                     _ => {}
                 },
+                Event::WindowEvent {
+                    window_id,
+                    event: ref sec_event,
+                } if secondaries.iter().any(|w| w.window_id == window_id) => {
+                    if std::env::var("MULTIWIN_DEBUG").is_ok() {
+                        eprintln!(
+                            "sec-event {:?} {:?}",
+                            secondaries
+                                .iter()
+                                .find(|w| w.window_id == window_id)
+                                .map(|w| w.kind),
+                            sec_event
+                        );
+                    }
+                    let idx = secondaries
+                        .iter()
+                        .position(|w| w.window_id == window_id)
+                        .expect("secondary window");
+                    match sec_event {
+                        WindowEvent::RedrawRequested => {
+                            // Winit's buffered redraw flush delivers
+                            // RedrawRequested to only one window per
+                            // tick (the last flagged), so draw every
+                            // visible secondary here instead of just
+                            // the event's own window.
+                            for sec in secondaries.iter_mut() {
+                                if sec.window.is_visible() == Some(true) {
+                                    draw_overlay_window(
+                                        &mut app,
+                                        sec,
+                                        &mut imgui,
+                                        &mut platform,
+                                        &mut renderer,
+                                        &mut images,
+                                        &gl_context,
+                                    );
+                                }
+                            }
+                        }
+                        WindowEvent::CloseRequested => {
+                            let kind = secondaries[idx].kind;
+                            secondaries[idx].window.set_visible(false);
+                            if kind == ViewKind::Detail {
+                                app.clear_selection();
+                            } else {
+                                app.set_view_open(kind, false);
+                            }
+                        }
+                        WindowEvent::Resized(size) => {
+                            if let (Some(wd), Some(ht)) =
+                                (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                            {
+                                secondaries[idx].surface.resize(&gl_context, wd, ht);
+                            }
+                            if let Ok(pos) = secondaries[idx].window.outer_position() {
+                                pending_view_bounds[idx] =
+                                    Some(logical_bounds(&secondaries[idx].window, pos, *size));
+                            }
+                            platform.handle_event(
+                                imgui.io_mut(),
+                                &secondaries[idx].window,
+                                &event,
+                            );
+                        }
+                        WindowEvent::Moved(pos) => {
+                            let size = secondaries[idx].window.inner_size();
+                            pending_view_bounds[idx] =
+                                Some(logical_bounds(&secondaries[idx].window, *pos, size));
+                            platform.handle_event(
+                                imgui.io_mut(),
+                                &secondaries[idx].window,
+                                &event,
+                            );
+                        }
+                        _ => {
+                            platform.handle_event(
+                                imgui.io_mut(),
+                                &secondaries[idx].window,
+                                &event,
+                            );
+                        }
+                    }
+                }
                 Event::NewEvents(_) => {
                     let now = Instant::now();
                     imgui
@@ -349,6 +599,53 @@ fn main() {
                     if let Some(hotkeys) = &hotkeys {
                         app.set_hotkey_failures(hotkeys.failures());
                     }
+                    if app.take_quit_requested() {
+                        target.exit();
+                        return;
+                    }
+                    if app.take_hide_requested() {
+                        visible = false;
+                    }
+                    if window.is_visible() != Some(visible) {
+                        window.set_visible(visible);
+                    }
+                    if app.take_bindings_changed() {
+                        if let Some(hotkeys) = &hotkeys {
+                            hotkeys.set_binds(&app.key_binds());
+                        }
+                    }
+                    if let Some(enabled) = app.take_click_through_changed() {
+                        if let Err(error) = platform::set_click_through(&window, enabled) {
+                            eprintln!("Couldn't change click-through: {error}");
+                        }
+                    }
+                    // Secondary windows follow the master visibility
+                    // flag and their launcher toggles (Detail follows
+                    // the selection).
+                    for sec in secondaries.iter_mut() {
+                        let want = visible
+                            && match sec.kind {
+                                ViewKind::Detail => app.has_selection(),
+                                kind => app.view_open(kind),
+                            };
+                        if sec.window.is_visible() != Some(want) {
+                            sec.window.set_visible(want);
+                        }
+                        if want {
+                            sec.window.request_redraw();
+                        }
+                    }
+                    if pending_view_bounds.iter().any(|p| p.is_some())
+                        && last_bounds_save.elapsed() >= Duration::from_millis(250)
+                    {
+                        for (idx, pending) in pending_view_bounds.iter_mut().enumerate() {
+                            if let Some(rect) = pending.take() {
+                                let kind = secondaries[idx].kind;
+                                app.save_view_bounds(kind, rect);
+                            }
+                        }
+                        last_bounds_save = Instant::now();
+                    }
                     if last_game_window_check.elapsed() >= Duration::from_secs(2) {
                         let title = app.game_window_title().to_string();
                         app.set_game_window_found(platform::find_window_title(&title));
@@ -389,18 +686,35 @@ fn main() {
                         }
                         marker_visible = desired_marker_visible;
                     }
-                    if platform.prepare_frame(imgui.io_mut(), &window).is_ok()
-                        && (visible || marker_visible)
-                    {
-                        window.request_redraw();
+                    if platform.prepare_frame(imgui.io_mut(), &window).is_ok() {
+                        set_display_size_for_window(&mut imgui, &window);
+                        if visible || marker_visible {
+                            window.request_redraw();
+                        }
                     }
-                    // Hidden panel: winit delivers no RedrawRequested for it,
-                    // so build marker jobs here instead (rendering nothing
-                    // to the hidden panel itself).
-                    if !visible
-                        && marker_visible
-                        && last_marker_render.elapsed() >= Duration::from_millis(100)
+                    // Paint visible windows directly each tick:
+                    // redraw delivery to occluded/unfocused windows
+                    // is unreliable (see draw_launcher_window).
+                    if visible {
+                        draw_launcher_window(
+                            &mut app,
+                            &mut secondaries,
+                            &mut imgui,
+                            &mut platform,
+                            &mut renderer,
+                            &mut images,
+                            &gl_context,
+                            &surface,
+                            &window,
+                            &gl_for_ui,
+                        );
+                    }
+                    // Marker jobs are built here on the launcher
+                    // context (regardless of panel visibility), at the
+                    // same 100ms present cadence as before.
+                    if marker_visible && last_marker_render.elapsed() >= Duration::from_millis(100)
                     {
+                        let _ = gl_context.make_current(&surface);
                         if let Some(frame) = app.live_visible_frame() {
                             if last_presented_marker_frame.as_ref() != Some(&frame) {
                                 last_marker_render = Instant::now();
@@ -411,117 +725,8 @@ fn main() {
                                 let marker_ui = imgui.frame();
                                 draw_markers(marker_ui, &frame);
                                 let marker_draw_data = imgui.render();
-                                let flat_marker_frame = flatten_draw_data(
-                                    marker_draw_data,
-                                    take_marker_images(),
-                                );
-                                imgui.io_mut().display_size = main_display_size;
-                                imgui.io_mut().font_global_scale = prev_font_scale;
-                                if let Some(flat_marker_frame) = flat_marker_frame {
-                                    let (dest_x, dest_y) = marker_window
-                                        .outer_position()
-                                        .map(|position| (position.x, position.y))
-                                        .unwrap_or((0, 0));
-                                    let job = MarkerWorkerJob {
-                                        hwnd: platform::window_hwnd(&marker_window).unwrap_or(0),
-                                        overlay_hwnd: platform::window_hwnd(&window).unwrap_or(0),
-                                        x: dest_x,
-                                        y: dest_y,
-                                        width: marker_size.0,
-                                        height: marker_size.1,
-                                        frame: flat_marker_frame,
-                                    };
-                                    if marker_worker_tx
-                                        .try_send(MarkerWorkerMsg::Draw(job))
-                                        .is_ok()
-                                    {
-                                        last_presented_marker_frame = Some(frame.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Event::WindowEvent {
-                    event: WindowEvent::RedrawRequested,
-                    ..
-                } => {
-                    if let Err(error) = gl_context.make_current(&surface) {
-                        eprintln!("Couldn't make main context current: {error}");
-                        return;
-                    }
-                    let [width, height] = imgui.io().display_size;
-                    unsafe {
-                        renderer.gl_context().viewport(
-                            0,
-                            0,
-                            width.max(1.0) as i32,
-                            height.max(1.0) as i32,
-                        );
-                        renderer.gl_context().clear_color(0.0, 0.0, 0.0, 0.0);
-                        renderer.gl_context().clear(glow::COLOR_BUFFER_BIT);
-                    }
-
-                    let ui = imgui.frame();
-                    app.draw(ui, &gl_for_ui, &mut images);
-                    if app.take_quit_requested() {
-                        target.exit();
-                        return;
-                    }
-                    if app.take_hide_requested() {
-                        visible = false;
-                        window.set_visible(false);
-                        return;
-                    }
-                    platform.prepare_render(ui, &window);
-                    if app.take_bindings_changed() {
-                        if let Some(hotkeys) = &hotkeys {
-                            hotkeys.set_binds(&app.key_binds());
-                        }
-                    }
-                    if let Some(enabled) = app.take_click_through_changed() {
-                        if let Err(error) = platform::set_click_through(&window, enabled) {
-                            eprintln!("Couldn't change click-through: {error}");
-                        }
-                    }
-                    let draw_data = imgui.render();
-                    if let Err(error) = renderer.render(draw_data) {
-                        eprintln!("ImGui render error: {error}");
-                        target.exit();
-                        return;
-                    }
-                    if let Err(error) = surface.swap_buffers(&gl_context) {
-                        eprintln!("OpenGL buffer swap failed: {error}");
-                        target.exit();
-                    }
-                    if marker_visible && last_marker_render.elapsed() >= Duration::from_millis(100)
-                    {
-                        if let Some(frame) = app.live_visible_frame() {
-                            if last_presented_marker_frame.as_ref() == Some(&frame) {
-                                // Already on the layered surface (e.g. paused
-                                // video): skip render/readback/present so the
-                                // event loop stays responsive to clicks.
-                            } else {
-                                last_marker_render = Instant::now();
-                                let [mw, mh] = [marker_size.0 as f32, marker_size.1 as f32];
-                                // The marker frame needs the marker window's size,
-                                // but display_size is shared with the main panel:
-                                // restore it right after rendering the marker
-                                // frame so the next main frame is unaffected.
-                                let main_display_size = imgui.io().display_size;
-                                imgui.io_mut().display_size = [mw, mh];
-                                let prev_font_scale = boost_marker_font(&mut imgui, mh);
-                                let marker_ui = imgui.frame();
-                                draw_markers(marker_ui, &frame);
-                                let marker_draw_data = imgui.render();
-                                // Flatten into owned buffers first (ends the
-                                // render borrow), then restore the main
-                                // panel's display size. Empty DrawData has a
-                                // null CmdLists array; flatten returns None.
-                                let flat_marker_frame = flatten_draw_data(
-                                    marker_draw_data,
-                                    take_marker_images(),
-                                );
+                                let flat_marker_frame =
+                                    flatten_draw_data(marker_draw_data, take_marker_images());
                                 imgui.io_mut().display_size = main_display_size;
                                 imgui.io_mut().font_global_scale = prev_font_scale;
                                 if let Some(flat_marker_frame) = flat_marker_frame {
@@ -543,9 +748,7 @@ fn main() {
                                             last_presented_marker_frame = Some(frame.clone());
                                         }
                                         Err(mpsc::TrySendError::Full(_)) => {
-                                            // Worker is behind; drop this frame
-                                            // (the next tick retries, since it
-                                            // isn't marked presented).
+                                            // Worker behind; retry next tick.
                                         }
                                         Err(mpsc::TrySendError::Disconnected(_)) => {
                                             if !marker_worker_dead {
@@ -560,6 +763,23 @@ fn main() {
                             }
                         }
                     }
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::RedrawRequested,
+                    ..
+                } => {
+                    draw_launcher_window(
+                        &mut app,
+                        &mut secondaries,
+                        &mut imgui,
+                        &mut platform,
+                        &mut renderer,
+                        &mut images,
+                        &gl_context,
+                        &surface,
+                        &window,
+                        &gl_for_ui,
+                    );
                 }
                 Event::WindowEvent {
                     event: WindowEvent::CloseRequested,
@@ -595,28 +815,23 @@ fn main() {
         .expect("winit event loop failed");
 }
 
-fn create_window(
-    saved_bounds: Option<hunger_overlay_native::window_bounds::Rect>,
-) -> (
-    EventLoop<PlatformEvent>,
-    Window,
-    Surface<WindowSurface>,
-    PossiblyCurrentContext,
-) {
-    let event_loop = EventLoop::<PlatformEvent>::with_user_event()
-        .build()
-        .expect("failed to create event loop");
+fn build_gl_window(
+    event_loop: &EventLoop<PlatformEvent>,
+    title: &str,
+    decorated: bool,
+    size_logical: (f64, f64),
+) -> (Window, Surface<WindowSurface>, glutin::config::Config) {
     let attributes = WindowAttributes::default()
-        .with_title("HUNGER Overlay")
-        .with_inner_size(LogicalSize::new(360.0, 520.0))
+        .with_title(title.to_string())
+        .with_inner_size(LogicalSize::new(size_logical.0, size_logical.1))
         .with_transparent(true)
-        .with_decorations(false)
+        .with_decorations(decorated)
         .with_resizable(true)
         .with_window_level(WindowLevel::AlwaysOnTop);
     let (window, config) = glutin_winit::DisplayBuilder::new()
         .with_window_attributes(Some(attributes))
         .build(
-            &event_loop,
+            event_loop,
             ConfigTemplateBuilder::new().with_alpha_size(8),
             |configs| {
                 configs
@@ -632,6 +847,45 @@ fn create_window(
         )
         .expect("failed to create native window");
     let window = window.expect("window creation returned no window");
+    let raw_window = window
+        .window_handle()
+        .expect("failed to get native window handle")
+        .as_raw();
+    let size = window.inner_size();
+    let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new()
+        .with_srgb(Some(true))
+        .build(
+            raw_window,
+            NonZeroU32::new(size.width.max(1)).unwrap(),
+            NonZeroU32::new(size.height.max(1)).unwrap(),
+        );
+    let surface = unsafe {
+        config
+            .display()
+            .create_window_surface(&config, &surface_attributes)
+            .expect("failed to create OpenGL surface")
+    };
+    (window, surface, config)
+}
+
+fn apply_logical_rect(window: &Window, rect: hunger_overlay_native::window_bounds::Rect) {
+    let scale = window.scale_factor().max(0.01);
+    window.set_outer_position(PhysicalPosition::new(
+        (rect.x as f64 * scale).round() as i32,
+        (rect.y as f64 * scale).round() as i32,
+    ));
+    let _ = window.request_inner_size(LogicalSize::new(
+        rect.width.max(1) as f64,
+        rect.height.max(1) as f64,
+    ));
+}
+
+fn monitor_areas(
+    window: &Window,
+) -> (
+    Vec<hunger_overlay_native::window_bounds::Rect>,
+    hunger_overlay_native::window_bounds::Rect,
+) {
     let areas: Vec<hunger_overlay_native::window_bounds::Rect> = window
         .available_monitors()
         .map(|monitor| logical_monitor_rect(&monitor))
@@ -650,23 +904,25 @@ fn create_window(
                     height: 1080,
                 })
         });
-    let fallback_areas = [primary];
-    let work_areas: &[hunger_overlay_native::window_bounds::Rect] = if areas.is_empty() {
-        &fallback_areas
-    } else {
-        &areas
-    };
-    let picked =
-        hunger_overlay_native::window_bounds::pick_bounds(saved_bounds, work_areas, primary);
-    let picked_width = picked.width.max(300);
-    let picked_height = picked.height.max(360);
-    let scale = window.scale_factor().max(0.01);
-    window.set_outer_position(PhysicalPosition::new(
-        (picked.x as f64 * scale).round() as i32,
-        (picked.y as f64 * scale).round() as i32,
-    ));
-    let _ = window.request_inner_size(LogicalSize::new(picked_width as f64, picked_height as f64));
+    (areas, primary)
+}
 
+fn create_window(
+    saved_bounds: Option<hunger_overlay_native::window_bounds::Rect>,
+) -> (
+    EventLoop<PlatformEvent>,
+    Window,
+    Surface<WindowSurface>,
+    PossiblyCurrentContext,
+) {
+    let event_loop = EventLoop::<PlatformEvent>::with_user_event()
+        .build()
+        .expect("failed to create event loop");
+    let (window, surface, config) =
+        build_gl_window(&event_loop, "HUNGER Overlay", false, (360.0, 520.0));
+    // One GL context shared by every overlay window's surface (and
+    // the single ImGui context): made current on whichever surface
+    // is drawn next. Created here on the launcher surface.
     let raw_window = window
         .window_handle()
         .expect("failed to get native window handle")
@@ -677,20 +933,6 @@ fn create_window(
         raw_window,
     )
     .expect("failed to create OpenGL context (tried 3.3 core, then 3.0 compatibility)");
-    let size = window.inner_size();
-    let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new()
-        .with_srgb(Some(true))
-        .build(
-            raw_window,
-            NonZeroU32::new(size.width.max(1)).unwrap(),
-            NonZeroU32::new(size.height.max(1)).unwrap(),
-        );
-    let surface = unsafe {
-        config
-            .display()
-            .create_window_surface(&config, &surface_attributes)
-            .expect("failed to create OpenGL surface")
-    };
     let context = not_current
         .make_current(&surface)
         .expect("failed to make OpenGL context current");
@@ -701,8 +943,24 @@ fn create_window(
     let gl_version = hunger_overlay_native::gl_context::require_supported_version(|name| {
         context.display().get_proc_address(name).cast()
     });
-    eprintln!("OpenGL context: {gl_version}");
-
+    eprintln!("OpenGL context (HUNGER Overlay): {gl_version}");
+    let (areas, primary) = monitor_areas(&window);
+    let fallback_areas = [primary];
+    let work_areas: &[hunger_overlay_native::window_bounds::Rect] = if areas.is_empty() {
+        &fallback_areas
+    } else {
+        &areas
+    };
+    let picked =
+        hunger_overlay_native::window_bounds::pick_bounds(saved_bounds, work_areas, primary);
+    apply_logical_rect(
+        &window,
+        hunger_overlay_native::window_bounds::Rect {
+            width: picked.width.max(300),
+            height: picked.height.max(360),
+            ..picked
+        },
+    );
     (event_loop, window, surface, context)
 }
 

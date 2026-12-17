@@ -22,15 +22,77 @@ use crate::{
     ui_images::UiImages,
 };
 
+/// Overlay OS windows. The launcher (borderless, custom resize)
+/// toggles the decorated secondary windows; Detail follows the
+/// current selection. Each secondary is its own OS window with its
+/// own GL/ImGui context (see main.rs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Section {
+pub enum ViewKind {
     #[default]
+    Launcher,
     Search,
     Quests,
     Keep,
     Map,
     Teach,
     Settings,
+    Detail,
+}
+
+impl ViewKind {
+    pub const SECONDARY: [ViewKind; 7] = [
+        ViewKind::Search,
+        ViewKind::Quests,
+        ViewKind::Keep,
+        ViewKind::Map,
+        ViewKind::Teach,
+        ViewKind::Settings,
+        ViewKind::Detail,
+    ];
+
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Launcher => "launcher",
+            Self::Search => "search",
+            Self::Quests => "quests",
+            Self::Keep => "keep",
+            Self::Map => "map",
+            Self::Teach => "teach",
+            Self::Settings => "settings",
+            Self::Detail => "detail",
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Launcher => "HUNGER Overlay",
+            Self::Search => "Search",
+            Self::Quests => "Quests",
+            Self::Keep => "Keep",
+            Self::Map => "Map",
+            Self::Teach => "Teach",
+            Self::Settings => "Settings",
+            Self::Detail => "Detail",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::SECONDARY.into_iter().find(|k| k.key() == key)
+    }
+
+    /// Default logical size for a fresh secondary window.
+    pub fn default_size(&self) -> (f64, f64) {
+        match self {
+            Self::Launcher => (360.0, 520.0),
+            Self::Search => (420.0, 600.0),
+            Self::Quests => (420.0, 640.0),
+            Self::Keep => (480.0, 640.0),
+            Self::Map => (720.0, 640.0),
+            Self::Teach => (520.0, 640.0),
+            Self::Settings => (460.0, 720.0),
+            Self::Detail => (520.0, 680.0),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,6 +151,10 @@ fn default_quick_map_hold_vk() -> u32 {
 
 fn default_quick_map_opacity() -> f32 {
     0.92
+}
+
+fn default_open_views() -> Vec<String> {
+    vec!["search".to_string()]
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +238,12 @@ struct NativePrefs {
     quick_map_toggle_mode: bool,
     #[serde(default = "default_quick_map_opacity")]
     quick_map_opacity: f32,
+    /// Secondary windows open at startup (view keys).
+    #[serde(default = "default_open_views")]
+    open_views: Vec<String>,
+    /// Saved bounds per secondary window (view key -> rect).
+    #[serde(default)]
+    view_bounds: BTreeMap<String, crate::window_bounds::Rect>,
     /// Keep crops of unrecognised icons in the Teach inbox.
     #[serde(default = "default_true")]
     collect_icons: bool,
@@ -222,6 +294,8 @@ impl Default for NativePrefs {
             quick_map_hold_vk: default_quick_map_hold_vk(),
             quick_map_toggle_mode: false,
             quick_map_opacity: default_quick_map_opacity(),
+            open_views: default_open_views(),
+            view_bounds: BTreeMap::new(),
             collect_icons: true,
             hover_ocr_teach: false,
         }
@@ -388,7 +462,6 @@ pub struct App {
     map_markers_loaded: bool,
     progress: DecodedProgress,
     prefs: NativePrefs,
-    section: Section,
     query: String,
     active_section: Option<String>,
     selected: Option<usize>,
@@ -488,7 +561,6 @@ impl App {
             map_markers_loaded: false,
             progress: merged,
             prefs,
-            section: Section::Search,
             query: String::new(),
             active_section: None,
             selected: None,
@@ -943,12 +1015,54 @@ impl App {
         self.game_window_found = found;
     }
 
-    pub fn draw(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        self.poll_live();
-        self.poll_journal_sync();
+    /// Whether a secondary view window should be open.
+    pub fn view_open(&self, kind: ViewKind) -> bool {
+        self.prefs.open_views.iter().any(|k| k == kind.key())
+    }
+
+    pub fn set_view_open(&mut self, kind: ViewKind, open: bool) {
+        let key = kind.key().to_string();
+        let has = self.prefs.open_views.contains(&key);
+        if open && !has {
+            self.prefs.open_views.push(key);
+            self.save_prefs();
+        } else if !open && has {
+            self.prefs.open_views.retain(|k| k != &key);
+            self.save_prefs();
+        }
+    }
+
+    pub fn view_bounds(&self, kind: ViewKind) -> Option<crate::window_bounds::Rect> {
+        self.prefs.view_bounds.get(kind.key()).copied()
+    }
+
+    pub fn save_view_bounds(&mut self, kind: ViewKind, bounds: crate::window_bounds::Rect) {
+        self.prefs
+            .view_bounds
+            .insert(kind.key().to_string(), bounds);
+        self.save_prefs();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    /// Draw one OS window's content (fullscreen ImGui window inside
+    /// it). Polling lives in the event loop (AboutToWait), not here.
+    pub fn draw_view(
+        &mut self,
+        kind: ViewKind,
+        ui: &Ui,
+        gl: &glow::Context,
+        images: &mut UiImages,
+    ) {
         let display_size = ui.io().display_size;
         let _alpha = ui.push_style_var(StyleVar::Alpha(self.opacity()));
-        ui.window("HUNGER Overlay")
+        ui.window(kind.title())
             .position([0.0, 0.0], Condition::Always)
             .size(
                 [display_size[0].max(1.0), display_size[1].max(1.0)],
@@ -962,31 +1076,71 @@ impl App {
                     | WindowFlags::NO_SAVED_SETTINGS,
             )
             .build(|| {
-                self.header(ui);
-                ui.separator();
-                self.navigation(ui);
-                ui.separator();
-
-                if let Some(error) = &self.startup_error {
-                    ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
-                } else if let Some(index) = self.selected {
-                    self.detail(ui, index, gl, images);
-                } else {
-                    match self.section {
-                        Section::Search => self.search(ui, gl, images),
-                        Section::Quests => self.quests(ui, gl, images),
-                        Section::Keep => self.keep_items(ui, gl, images),
-                        Section::Map => self.map(ui, gl, images),
-                        Section::Teach => self.teach(ui, gl, images),
-                        Section::Settings => self.settings(ui, gl, images),
-                    }
+                match kind {
+                    ViewKind::Launcher => self.launcher_content(ui, gl, images),
+                    ViewKind::Search => self.search(ui, gl, images),
+                    ViewKind::Quests => self.quests(ui, gl, images),
+                    ViewKind::Keep => self.keep_items(ui, gl, images),
+                    ViewKind::Map => self.map(ui, gl, images),
+                    ViewKind::Teach => self.teach(ui, gl, images),
+                    ViewKind::Settings => self.settings(ui, gl, images),
+                    ViewKind::Detail => match self.selected {
+                        Some(index) => self.detail(ui, index, gl, images),
+                        None => ui.text_disabled("Nothing selected."),
+                    },
+                }
+                if kind != ViewKind::Launcher {
                     if let Some(message) = &self.dirty_message {
                         ui.separator();
                         ui.text_disabled(message);
                     }
                 }
-                self.draw_resize_grip(ui);
+                if kind == ViewKind::Launcher {
+                    self.draw_resize_grip(ui);
+                }
             });
+    }
+
+    fn launcher_content(&mut self, ui: &Ui, _gl: &glow::Context, _images: &mut UiImages) {
+        self.header(ui);
+        ui.separator();
+        if let Some(error) = &self.startup_error {
+            ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
+            ui.separator();
+        }
+        // Toggle buttons for the secondary windows. Teach gets a dot
+        // (not the count, which squeezed at minimum width) when its
+        // inbox has crops.
+        for kind in [
+            ViewKind::Search,
+            ViewKind::Quests,
+            ViewKind::Keep,
+            ViewKind::Map,
+            ViewKind::Teach,
+            ViewKind::Settings,
+        ] {
+            let label = if kind == ViewKind::Teach && !self.learn.inbox().is_empty() {
+                "Teach •".to_string()
+            } else {
+                kind.title().to_string()
+            };
+            let mut open = self.view_open(kind);
+            if ui.checkbox(label, &mut open) {
+                self.set_view_open(kind, open);
+            }
+        }
+        if self.selected.is_some() {
+            ui.separator();
+            ui.text("Detail window is open");
+            if ui.small_button("Close detail") {
+                self.selected = None;
+            }
+        }
+        ui.separator();
+        if ui.button("Exit overlay") {
+            self.quit_requested = true;
+        }
+        ui.text_disabled("(hide/show hotkey toggles all windows)");
     }
 
     /// Visible resize affordance in the bottom-right corner (the panel is
@@ -1014,46 +1168,6 @@ impl App {
         ui.text_colored([0.80, 0.62, 0.36, 1.0], "Overlay");
         ui.same_line();
         ui.text_disabled(format!("v{}", env!("CARGO_PKG_VERSION")));
-    }
-
-    fn navigation(&mut self, ui: &Ui) {
-        // A dot instead of the inbox count: at minimum panel width the
-        // counted label ("Teach (400)") squeezed/clipped the tab row.
-        // The count still shows inside the Teach tab itself.
-        let teach_label = if self.learn.inbox().is_empty() {
-            "Teach".to_string()
-        } else {
-            "Teach •".to_string()
-        };
-        let tabs = [
-            ("Search".to_string(), Section::Search),
-            ("Quests".to_string(), Section::Quests),
-            ("Keep".to_string(), Section::Keep),
-            ("Map".to_string(), Section::Map),
-            (teach_label, Section::Teach),
-            ("Settings".to_string(), Section::Settings),
-        ];
-        let spacing = ui.clone_style().item_spacing[0];
-        let tab_count = tabs.len();
-        let width = ((ui.content_region_avail()[0] - spacing * (tab_count - 1) as f32)
-            / tab_count as f32)
-            .max(1.0);
-        for (index, (label, section)) in tabs.into_iter().enumerate() {
-            let selected = self.section == section;
-            let color = if selected {
-                [0.20, 0.39, 0.58, 1.0]
-            } else {
-                [0.13, 0.16, 0.20, 1.0]
-            };
-            let _button_color = ui.push_style_color(StyleColor::Button, color);
-            if ui.button_with_size(format!("{label}##nav-{index}"), [width, 34.0]) {
-                self.section = section;
-                self.selected = None;
-            }
-            if index + 1 < tab_count {
-                ui.same_line();
-            }
-        }
     }
 
     fn search(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
