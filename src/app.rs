@@ -37,10 +37,11 @@ pub enum ViewKind {
     Teach,
     Settings,
     Detail,
+    Debug,
 }
 
 impl ViewKind {
-    pub const SECONDARY: [ViewKind; 7] = [
+    pub const SECONDARY: [ViewKind; 8] = [
         ViewKind::Search,
         ViewKind::Quests,
         ViewKind::Keep,
@@ -48,6 +49,7 @@ impl ViewKind {
         ViewKind::Teach,
         ViewKind::Settings,
         ViewKind::Detail,
+        ViewKind::Debug,
     ];
 
     pub fn key(&self) -> &'static str {
@@ -60,6 +62,7 @@ impl ViewKind {
             Self::Teach => "teach",
             Self::Settings => "settings",
             Self::Detail => "detail",
+            Self::Debug => "debug",
         }
     }
 
@@ -73,6 +76,7 @@ impl ViewKind {
             Self::Teach => "Teach",
             Self::Settings => "Settings",
             Self::Detail => "Detail",
+            Self::Debug => "Debug",
         }
     }
 
@@ -88,6 +92,7 @@ impl ViewKind {
             Self::Teach => "✎",
             Self::Settings => "⚙",
             Self::Detail => "▸",
+            Self::Debug => "⚒",
         }
     }
 
@@ -106,6 +111,7 @@ impl ViewKind {
             Self::Teach => (520.0, 640.0),
             Self::Settings => (460.0, 720.0),
             Self::Detail => (520.0, 680.0),
+            Self::Debug => (560.0, 640.0),
         }
     }
 }
@@ -170,6 +176,57 @@ fn default_quick_map_opacity() -> f32 {
 
 fn default_open_views() -> Vec<String> {
     vec!["search".to_string()]
+}
+
+/// Window chrome palette for the Settings → Accent choice. All
+/// title-bar/border/heading colours derive from here so the whole
+/// UI re-themes from one preference ("brass" is the default and the
+/// fallback for unknown values).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Theme {
+    border: [f32; 4],
+    title_bg: [f32; 4],
+    title_active: [f32; 4],
+    title_collapsed: [f32; 4],
+    heading: [f32; 4],
+    button_open: [f32; 4],
+    button_active: [f32; 4],
+    button_hovered: [f32; 4],
+}
+
+fn theme_for(accent: &str) -> Theme {
+    match accent {
+        "blue" => Theme {
+            border: [0.28, 0.48, 0.78, 0.85],
+            title_bg: [0.07, 0.10, 0.16, 0.98],
+            title_active: [0.15, 0.30, 0.52, 1.0],
+            title_collapsed: [0.06, 0.08, 0.13, 0.98],
+            heading: [0.55, 0.78, 1.0, 1.0],
+            button_open: [0.18, 0.44, 0.74, 1.0],
+            button_active: [0.13, 0.33, 0.58, 1.0],
+            button_hovered: [0.20, 0.26, 0.36, 1.0],
+        },
+        "green" => Theme {
+            border: [0.28, 0.58, 0.38, 0.85],
+            title_bg: [0.07, 0.12, 0.09, 0.98],
+            title_active: [0.15, 0.33, 0.21, 1.0],
+            title_collapsed: [0.06, 0.10, 0.07, 0.98],
+            heading: [0.55, 0.95, 0.68, 1.0],
+            button_open: [0.17, 0.50, 0.30, 1.0],
+            button_active: [0.12, 0.38, 0.23, 1.0],
+            button_hovered: [0.19, 0.27, 0.22, 1.0],
+        },
+        _ => Theme {
+            border: [0.45, 0.35, 0.18, 0.85],
+            title_bg: [0.13, 0.11, 0.08, 0.98],
+            title_active: [0.30, 0.24, 0.13, 1.0],
+            title_collapsed: [0.10, 0.09, 0.07, 0.98],
+            heading: [0.96, 0.79, 0.40, 1.0],
+            button_open: [0.42, 0.32, 0.15, 1.0],
+            button_active: [0.32, 0.24, 0.12, 1.0],
+            button_hovered: [0.25, 0.22, 0.16, 1.0],
+        },
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -266,6 +323,17 @@ struct NativePrefs {
     /// in the Teach tab for one-click confirmation.
     #[serde(default)]
     hover_ocr_teach: bool,
+    /// Windows that stay up when the overlay is hidden via the
+    /// hide/show hotkey (view keys; "launcher" pins the launcher).
+    #[serde(default)]
+    pinned_views: Vec<String>,
+    /// Chrome accent: "brass" (default), "blue" or "green".
+    #[serde(default = "default_accent")]
+    accent: String,
+}
+
+fn default_accent() -> String {
+    "brass".to_string()
 }
 
 impl Default for NativePrefs {
@@ -313,6 +381,8 @@ impl Default for NativePrefs {
             view_bounds: BTreeMap::new(),
             collect_icons: true,
             hover_ocr_teach: false,
+            pinned_views: Vec::new(),
+            accent: "brass".to_string(),
         }
     }
 }
@@ -514,6 +584,10 @@ pub struct App {
     journal_status: Option<String>,
     hide_requested: bool,
     quit_requested: bool,
+    /// Hide/show hotkey state: when true, only pinned windows draw
+    /// (see `draw_canvas`); the OS canvas stays up iff a pinned
+    /// window is open (`canvas_visible`).
+    ui_hidden: bool,
 }
 
 impl App {
@@ -620,6 +694,7 @@ impl App {
             journal_status: None,
             hide_requested: false,
             quit_requested: false,
+            ui_hidden: false,
         };
         app.ensure_character();
         if app.prefs.in_game_markers {
@@ -1052,6 +1127,64 @@ impl App {
         }
     }
 
+    /// Current chrome palette (Settings → Accent).
+    fn theme(&self) -> Theme {
+        theme_for(&self.prefs.accent)
+    }
+
+    /// Whether this window stays visible when the overlay is hidden
+    /// via the hide/show hotkey (title-bar pin toggle).
+    pub fn view_pinned(&self, kind: ViewKind) -> bool {
+        self.prefs.pinned_views.iter().any(|k| k == kind.key())
+    }
+
+    pub fn set_view_pinned(&mut self, kind: ViewKind, pinned: bool) {
+        let key = kind.key().to_string();
+        let has = self.prefs.pinned_views.contains(&key);
+        if pinned && !has {
+            self.prefs.pinned_views.push(key);
+            self.save_prefs();
+        } else if !pinned && has {
+            self.prefs.pinned_views.retain(|k| k != &key);
+            self.save_prefs();
+        }
+    }
+
+    /// Any pinned window currently drawn (the launcher always counts
+    /// as drawn when pinned).
+    pub fn any_pinned_open(&self) -> bool {
+        if self.view_pinned(ViewKind::Launcher) {
+            return true;
+        }
+        ViewKind::SECONDARY.iter().any(|&kind| {
+            self.view_pinned(kind)
+                && match kind {
+                    ViewKind::Detail => self.selected.is_some(),
+                    k => self.view_open(k),
+                }
+        })
+    }
+
+    /// Hide/show hotkey state (runtime only).
+    pub fn ui_hidden(&self) -> bool {
+        self.ui_hidden
+    }
+
+    pub fn set_ui_hidden(&mut self, hidden: bool) {
+        self.ui_hidden = hidden;
+    }
+
+    pub fn toggle_ui_hidden(&mut self) {
+        self.ui_hidden = !self.ui_hidden;
+    }
+
+    /// Whether the fullscreen OS canvas should be visible at all:
+    /// shown normally, and while hidden only if a pinned window
+    /// remains to draw.
+    pub fn canvas_visible(&self) -> bool {
+        !self.ui_hidden || self.any_pinned_open()
+    }
+
     pub fn view_bounds(&self, kind: ViewKind) -> Option<crate::window_bounds::Rect> {
         self.prefs.view_bounds.get(kind.key()).copied()
     }
@@ -1079,13 +1212,19 @@ impl App {
     pub fn draw_canvas(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         let _alpha = ui.push_style_var(StyleVar::Alpha(self.opacity()));
         self.ui_rects.clear();
-        self.view_window(ui, ViewKind::Launcher, gl, images);
+        // Hidden (hide/show hotkey): only pinned windows draw. The
+        // OS canvas itself follows `canvas_visible` in main.rs, so
+        // with nothing pinned it is not shown at all.
+        let hidden = self.ui_hidden;
+        if !hidden || self.view_pinned(ViewKind::Launcher) {
+            self.view_window(ui, ViewKind::Launcher, gl, images);
+        }
         for kind in ViewKind::SECONDARY {
             let open = match kind {
                 ViewKind::Detail => self.selected.is_some(),
                 k => self.view_open(k),
             };
-            if open {
+            if open && (!hidden || self.view_pinned(kind)) {
                 self.view_window(ui, kind, gl, images);
             }
         }
@@ -1112,6 +1251,20 @@ impl App {
                 [dw as f32, dh as f32],
             ),
         };
+        // The launcher must never shrink below its content (Exit
+        // would become unreachable): clamp the requested size and
+        // enforce the same floor as a resize constraint below. The
+        // floor scales with the font scale.
+        let launcher_min = if kind == ViewKind::Launcher {
+            let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+            Some([300.0 * fs, 450.0 * fs])
+        } else {
+            None
+        };
+        let size = match launcher_min {
+            Some(min) => [size[0].max(min[0]), size[1].max(min[1])],
+            None => size,
+        };
         let mut rect = crate::window_bounds::Rect {
             x: pos[0] as i32,
             y: pos[1] as i32,
@@ -1125,118 +1278,179 @@ impl App {
             .find(|(k, _)| *k == kind)
             .map(|(_, r)| (r.x as f32, r.y as f32, r.width as f32, r.height as f32))
             .unwrap_or((pos[0], pos[1], size[0], size[1]));
-        ui.get_background_draw_list()
-            .add_rect(
-                [sx + 5.0, sy + 8.0],
-                [sx + sw + 11.0, sy + sh + 16.0],
-                [0.0, 0.0, 0.0, 0.32],
+        // Layered drop shadow (three expanding, fading rects read
+        // as a soft blur at this size, unlike one hard-edged block).
+        let bg = ui.get_background_draw_list();
+        for (dx, dy, alpha) in [(11.0, 14.0, 0.07), (8.0, 11.0, 0.11), (5.0, 8.0, 0.16)] {
+            bg.add_rect(
+                [sx + dx - 2.0, sy + dy - 2.0],
+                [sx + sw + dx + 4.0, sy + sh + dy + 4.0],
+                [0.0, 0.0, 0.0, alpha],
             )
-            .rounding(10.0)
+            .rounding(10.0 + dx)
             .filled(true)
             .build();
-        // Brass-accented chrome shared by every window.
-        let _border = ui.push_style_color(StyleColor::Border, [0.45, 0.35, 0.18, 0.85]);
-        let _title_bg = ui.push_style_color(StyleColor::TitleBg, [0.13, 0.11, 0.08, 0.98]);
-        let _title_active = ui.push_style_color(StyleColor::TitleBgActive, [0.30, 0.24, 0.13, 1.0]);
+        }
+        // Accent chrome shared by every window (Settings → Accent).
+        let theme = self.theme();
+        let _border = ui.push_style_color(StyleColor::Border, theme.border);
+        let _title_bg = ui.push_style_color(StyleColor::TitleBg, theme.title_bg);
+        let _title_active = ui.push_style_color(StyleColor::TitleBgActive, theme.title_active);
         let _title_collapsed =
-            ui.push_style_color(StyleColor::TitleBgCollapsed, [0.10, 0.09, 0.07, 0.98]);
+            ui.push_style_color(StyleColor::TitleBgCollapsed, theme.title_collapsed);
+        // Collapsing headers inside the window follow the accent too
+        // (ImGui's defaults are blue whatever the chrome is).
+        let _header = ui.push_style_color(StyleColor::Header, theme.title_bg);
+        let _header_hovered = ui.push_style_color(StyleColor::HeaderHovered, theme.title_active);
+        let _header_active = ui.push_style_color(StyleColor::HeaderActive, theme.button_open);
         let _border_size = ui.push_style_var(StyleVar::WindowBorderSize(1.5));
         let _rounding = ui.push_style_var(StyleVar::WindowRounding(9.0));
         let mut close_requested = false;
-        ui.window(format!("{} {}##{}", kind.glyph(), kind.title(), kind.key()))
+        let mut pin_requested = false;
+        let window = ui
+            .window(format!("{} {}##{}", kind.glyph(), kind.title(), kind.key()))
             .position(pos, Condition::FirstUseEver)
             .size(size, Condition::FirstUseEver)
-            .flags(WindowFlags::NO_SAVED_SETTINGS)
-            .build(|| {
-                match kind {
-                    ViewKind::Launcher => self.launcher_content(ui, gl, images),
-                    ViewKind::Search => self.search(ui, gl, images),
-                    ViewKind::Quests => self.quests(ui, gl, images),
-                    ViewKind::Keep => self.keep_items(ui, gl, images),
-                    ViewKind::Map => self.map(ui, gl, images),
-                    ViewKind::Teach => self.teach(ui, gl, images),
-                    ViewKind::Settings => self.settings(ui, gl, images),
-                    ViewKind::Detail => match self.selected {
-                        Some(index) => {
-                            if ui.small_button("Close") {
-                                self.selected = None;
-                            }
-                            self.detail(ui, index, gl, images)
+            .flags(WindowFlags::NO_SAVED_SETTINGS);
+        let window = match launcher_min {
+            Some(min) => window.size_constraints(min, [100000.0, 100000.0]),
+            None => window,
+        };
+        window.build(|| {
+            match kind {
+                ViewKind::Launcher => self.launcher_content(ui, gl, images),
+                ViewKind::Search => self.search(ui, gl, images),
+                ViewKind::Quests => self.quests(ui, gl, images),
+                ViewKind::Keep => self.keep_items(ui, gl, images),
+                ViewKind::Map => self.map(ui, gl, images),
+                ViewKind::Teach => self.teach(ui, gl, images),
+                ViewKind::Settings => self.settings(ui, gl, images),
+                ViewKind::Debug => self.debug(ui, gl, images),
+                ViewKind::Detail => match self.selected {
+                    Some(index) => {
+                        if ui.small_button("Close") {
+                            self.selected = None;
                         }
-                        None => {
-                            ui.text_disabled("Nothing selected.");
-                        }
-                    },
-                }
-                if let Some(message) = &self.dirty_message {
-                    ui.separator();
-                    ui.text_disabled(message);
-                }
-                // Close ✕ in the title bar + resize grip (manual:
-                // ImGui's title bar has no close button of ours).
-                if kind != ViewKind::Launcher {
-                    let wp = ui.window_pos();
-                    let ws = ui.window_size();
-                    let (x0, y0) = (wp[0] + ws[0] - 26.0, wp[1] + 3.0);
-                    let io = ui.io();
-                    // Geometric hit test PLUS ImGui's own topmost-window
-                    // hover: a purely geometric test also fires for
-                    // windows obscured by another window, so one click
-                    // could close a behind window whose ✕ happened to
-                    // sit under the cursor.
-                    let hovered = io.mouse_pos[0] >= x0
-                        && io.mouse_pos[0] <= x0 + 20.0
-                        && io.mouse_pos[1] >= y0
-                        && io.mouse_pos[1] <= y0 + 20.0
-                        && ui.is_window_hovered();
-                    // Window list (not foreground) so a behind window's
-                    // ✕ is painted over by windows in front of it; the
-                    // clip is reset to the full window rect because the
-                    // default clip is the content region, which would
-                    // hide title-bar art.
-                    let dl = ui.get_window_draw_list();
-                    dl.with_clip_rect(wp, [wp[0] + ws[0], wp[1] + ws[1]], || {
-                        if hovered {
-                            dl.add_rect([x0, y0], [x0 + 20.0, y0 + 20.0], [0.72, 0.30, 0.25, 0.9])
-                                .rounding(4.0)
-                                .filled(true)
-                                .build();
-                        }
-                        let col = if hovered {
-                            [1.0, 0.85, 0.80, 1.0]
-                        } else {
-                            [0.80, 0.72, 0.55, 0.9]
-                        };
+                        self.detail(ui, index, gl, images)
+                    }
+                    None => {
+                        ui.text_disabled("Nothing selected.");
+                    }
+                },
+            }
+            if let Some(message) = &self.dirty_message {
+                ui.separator();
+                ui.text_disabled(message);
+            }
+            // Title-bar buttons (manual: ImGui's title bar has no
+            // buttons of ours): a pin toggle on every window
+            // (keeps it drawn while the overlay is hidden) and,
+            // on secondary windows, a close ✕ + resize grip.
+            {
+                let wp = ui.window_pos();
+                let ws = ui.window_size();
+                let (x0, y0) = (wp[0] + ws[0] - 26.0, wp[1] + 3.0);
+                let (px0, py0) = if kind == ViewKind::Launcher {
+                    (x0, y0)
+                } else {
+                    (x0 - 22.0, y0)
+                };
+                let io = ui.io();
+                // Geometric hit test PLUS ImGui's own topmost-window
+                // hover: a purely geometric test also fires for
+                // windows obscured by another window, so one click
+                // could close a behind window whose ✕ happened to
+                // sit under the cursor.
+                let window_hovered = ui.is_window_hovered();
+                let in_rect = |rx: f32, ry: f32| {
+                    io.mouse_pos[0] >= rx
+                        && io.mouse_pos[0] <= rx + 20.0
+                        && io.mouse_pos[1] >= ry
+                        && io.mouse_pos[1] <= ry + 20.0
+                        && window_hovered
+                };
+                let hovered = kind != ViewKind::Launcher && in_rect(x0, y0);
+                let pin_hovered = in_rect(px0, py0);
+                let pinned = self.view_pinned(kind);
+                // Window list (not foreground) so a behind window's
+                // ✕ is painted over by windows in front of it; the
+                // clip is reset to the full window rect because the
+                // default clip is the content region, which would
+                // hide title-bar art.
+                let dl = ui.get_window_draw_list();
+                dl.with_clip_rect(wp, [wp[0] + ws[0], wp[1] + ws[1]], || {
+                    // Pin glyph: filled head + stem when pinned
+                    // (accent colour), plain outline otherwise.
+                    if pin_hovered {
+                        dl.add_rect([px0, py0], [px0 + 20.0, py0 + 20.0], [1.0, 1.0, 1.0, 0.18])
+                            .rounding(4.0)
+                            .filled(true)
+                            .build();
+                    }
+                    let pin_col = if pinned {
+                        theme.heading
+                    } else if pin_hovered {
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        [0.85, 0.85, 0.85, 0.7]
+                    };
+                    let (pcx, pcy) = (px0 + 10.0, py0 + 8.0);
+                    dl.add_circle([pcx, pcy], 4.0, pin_col)
+                        .filled(pinned)
+                        .build();
+                    dl.add_line([pcx, pcy + 2.0], [pcx, py0 + 16.0], pin_col)
+                        .thickness(2.0)
+                        .build();
+                    if hovered {
+                        dl.add_rect([x0, y0], [x0 + 20.0, y0 + 20.0], [0.72, 0.30, 0.25, 0.9])
+                            .rounding(4.0)
+                            .filled(true)
+                            .build();
+                    }
+                    let col = if hovered {
+                        [1.0, 0.85, 0.80, 1.0]
+                    } else {
+                        [0.80, 0.72, 0.55, 0.9]
+                    };
+                    if kind != ViewKind::Launcher {
                         dl.add_line([x0 + 5.0, y0 + 5.0], [x0 + 15.0, y0 + 15.0], col)
                             .thickness(1.5)
                             .build();
                         dl.add_line([x0 + 5.0, y0 + 15.0], [x0 + 15.0, y0 + 5.0], col)
                             .thickness(1.5)
                             .build();
-                        for i in 0..3 {
-                            let o = i as f32 * 5.0;
-                            dl.add_line(
-                                [wp[0] + ws[0] - 8.0 - o, wp[1] + ws[1] - 8.0],
-                                [wp[0] + ws[0] - 8.0, wp[1] + ws[1] - 8.0 - o],
-                                [1.0, 1.0, 1.0, 0.35],
-                            )
-                            .thickness(1.5)
-                            .build();
-                        }
-                    });
-                    if hovered && ui.is_mouse_clicked(imgui::MouseButton::Left) {
-                        close_requested = true;
                     }
+                    for i in 0..3 {
+                        let o = i as f32 * 5.0;
+                        dl.add_line(
+                            [wp[0] + ws[0] - 8.0 - o, wp[1] + ws[1] - 8.0],
+                            [wp[0] + ws[0] - 8.0, wp[1] + ws[1] - 8.0 - o],
+                            [1.0, 1.0, 1.0, 0.35],
+                        )
+                        .thickness(1.5)
+                        .build();
+                    }
+                });
+                if hovered && ui.is_mouse_clicked(imgui::MouseButton::Left) {
+                    close_requested = true;
                 }
-                let wp = ui.window_pos();
-                let ws = ui.window_size();
-                rect = crate::window_bounds::Rect {
-                    x: wp[0].round() as i32,
-                    y: wp[1].round() as i32,
-                    width: ws[0].round() as i32,
-                    height: ws[1].round() as i32,
-                };
-            });
+                if pin_hovered && ui.is_mouse_clicked(imgui::MouseButton::Left) {
+                    pin_requested = true;
+                }
+            }
+            let wp = ui.window_pos();
+            let ws = ui.window_size();
+            rect = crate::window_bounds::Rect {
+                x: wp[0].round() as i32,
+                y: wp[1].round() as i32,
+                width: ws[0].round() as i32,
+                height: ws[1].round() as i32,
+            };
+        });
+        if pin_requested {
+            let pinned = self.view_pinned(kind);
+            self.set_view_pinned(kind, !pinned);
+        }
         if close_requested {
             if kind == ViewKind::Detail {
                 self.selected = None;
@@ -1284,24 +1498,25 @@ impl App {
             ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
             ui.separator();
         }
-        // Window toggles as a two-column button grid; open windows
-        // get the accent fill. Teach carries a dot (not the count,
-        // which squeezed at minimum width) when its inbox has crops.
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Windows");
+        // Window toggles as a two-column button grid (Debug spans
+        // the full width); open windows get the accent fill. Teach
+        // carries a dot (not the count, which squeezed at minimum
+        // width) when its inbox has crops.
+        let theme = self.theme();
+        ui.text_colored(theme.heading, "Windows");
         let teach_pending = !self.learn.inbox().is_empty();
         let gap = ui.clone_style().item_spacing[0];
         let bw = ((ui.content_region_avail()[0] - gap) / 2.0).max(60.0);
-        for (i, kind) in [
+        let grid_kinds = [
             ViewKind::Search,
             ViewKind::Quests,
             ViewKind::Keep,
             ViewKind::Map,
             ViewKind::Teach,
             ViewKind::Settings,
-        ]
-        .iter()
-        .enumerate()
-        {
+            ViewKind::Debug,
+        ];
+        for (i, kind) in grid_kinds.iter().enumerate() {
             let open = self.view_open(*kind);
             let dot = if *kind == ViewKind::Teach && teach_pending {
                 " •"
@@ -1312,17 +1527,22 @@ impl App {
             let _c = ui.push_style_color(
                 StyleColor::Button,
                 if open {
-                    [0.20, 0.39, 0.58, 1.0]
+                    theme.button_open
                 } else {
                     [0.13, 0.16, 0.20, 1.0]
                 },
             );
-            let _c2 = ui.push_style_color(StyleColor::ButtonActive, [0.16, 0.28, 0.44, 1.0]);
-            let _c3 = ui.push_style_color(StyleColor::ButtonHovered, [0.22, 0.24, 0.28, 1.0]);
-            if ui.button_with_size(label, [bw, 34.0]) {
+            let _c2 = ui.push_style_color(StyleColor::ButtonActive, theme.button_active);
+            let _c3 = ui.push_style_color(StyleColor::ButtonHovered, theme.button_hovered);
+            let width = if *kind == ViewKind::Debug {
+                ui.content_region_avail()[0].max(60.0)
+            } else {
+                bw
+            };
+            if ui.button_with_size(label, [width, 34.0]) {
                 self.set_view_open(*kind, !open);
             }
-            if i % 2 == 0 {
+            if i % 2 == 0 && i + 1 < grid_kinds.len() {
                 ui.same_line_with_spacing(0.0, gap);
             }
         }
@@ -1332,7 +1552,24 @@ impl App {
             }
         }
         ui.separator();
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Status");
+        ui.text_colored(theme.heading, "Status");
+        // Game window + capture pipeline state (the supervisor and
+        // the window-title poll in main.rs agree here when healthy).
+        {
+            let found = self.game_window_found || self.live_status().game_found;
+            ui.text_colored(
+                if found {
+                    [0.45, 0.85, 0.45, 1.0]
+                } else {
+                    [0.85, 0.55, 0.45, 1.0]
+                },
+                if found {
+                    format!("● Game window: \"{}\" found", self.prefs.window_title)
+                } else {
+                    format!("● Game window: \"{}\" not found", self.prefs.window_title)
+                },
+            );
+        }
         // Markers + quick map state, with inline actions.
         let markers_on = self.prefs.in_game_markers;
         ui.text_colored(
@@ -1398,7 +1635,7 @@ impl App {
             match &state {
                 UpdateUiState::Available(offer) => {
                     ui.text_colored(
-                        [0.96, 0.79, 0.4, 1.0],
+                        theme.heading,
                         format!("Update v{} available", offer.version),
                     );
                     let offer = offer.clone();
@@ -1420,13 +1657,15 @@ impl App {
         if ui.button_with_size("Exit overlay", [avail, 34.0]) {
             self.quit_requested = true;
         }
-        ui.text_disabled("(hide/show hotkey toggles all windows)");
+        ui.text_wrapped(
+            "(hide/show hotkey hides unpinned windows; pin a window via the pin in its title bar to keep it up)",
+        );
     }
 
     fn header(&mut self, ui: &Ui) {
         ui.text_colored([0.93, 0.88, 0.77, 1.0], "HUNGER");
         ui.same_line();
-        ui.text_colored([0.80, 0.62, 0.36, 1.0], "Overlay");
+        ui.text_colored(self.theme().heading, "Overlay");
         ui.same_line();
         ui.text_disabled(format!("v{}", env!("CARGO_PKG_VERSION")));
     }
@@ -2489,7 +2728,7 @@ impl App {
         } else {
             Vec::new()
         };
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Map data and pins");
+        ui.text_colored(self.theme().heading, "Map data and pins");
         ui.text_wrapped("Numbered markers are your active quests; gold dots are your Map Pins. Pin quest items below (or from an item's detail view) to mark where to find them, here and on the in-game map.");
         let quest_file = self
             .data_dir
@@ -3035,7 +3274,7 @@ impl App {
     fn key_binds_section(&mut self, ui: &Ui) {
         self.poll_bind_capture();
         ui.separator();
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Key binds");
+        ui.text_colored(self.theme().heading, "Key binds");
         ui.text_wrapped(
             "Global shortcuts, editable. “Set bind” then press the combination (Esc cancels). Changes apply immediately and are saved.",
         );
@@ -3104,7 +3343,7 @@ impl App {
         // Age out stale inbox crops (also frees their fingerprints).
         self.learn
             .prune_inbox(crate::vision::icon_index::INBOX_MAX_AGE);
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Teach icons");
+        ui.text_colored(self.theme().heading, "Teach icons");
         ui.text_wrapped(
             "Unrecognised icons are collected here automatically while in-game markers run (Settings: keep unrecognised icons). Pick a crop, name the item, and it will be recognised from now on. Crops not named within 5 minutes are discarded automatically.",
         );
@@ -3165,7 +3404,7 @@ impl App {
         let learned_files = self.learn.learned();
         ui.child_window("teach-scroll").size([0.0, 0.0]).build(|| {
             ui.text_colored(
-                [0.96, 0.79, 0.4, 1.0],
+                self.theme().heading,
                 format!("To name ({})", inbox_files.len()),
             );
             if inbox_files.is_empty() {
@@ -3243,7 +3482,7 @@ impl App {
 
             ui.separator();
             ui.text_colored(
-                [0.96, 0.79, 0.4, 1.0],
+                self.theme().heading,
                 format!("Taught ({})", learned_files.len()),
             );
             // Near-duplicate learned variants of the same item
@@ -3295,13 +3534,284 @@ impl App {
         });
     }
 
+    /// Debug/diagnostics window: capture pipeline, inventory
+    /// recognition, map tracking and UI state. All values come from
+    /// the supervisor's published `DebugStats` snapshot plus App-side
+    /// state; reading them is read-only apart from the two action
+    /// buttons (index reload / open Teach).
+    fn debug(&mut self, ui: &Ui, _gl: &glow::Context, _images: &mut UiImages) {
+        let dbg = self.live.debug_stats();
+        let status = self.live_status();
+        let inbox_count = self.learn.inbox().len();
+        let learned_count = self.learn.learned().len();
+        let frame = self.live_visible_frame();
+        let theme = self.theme();
+
+        if ui.collapsing_header("Pipeline", TreeNodeFlags::DEFAULT_OPEN) {
+            ui.text_wrapped(format!("Status: {}", status.message));
+            ui.text(format!(
+                "Markers: {} · supervisor running: {}",
+                if self.prefs.in_game_markers {
+                    "on"
+                } else {
+                    "off"
+                },
+                dbg.enabled
+            ));
+            ui.text(format!(
+                "Game window \"{}\": supervisor {} · title poll {}",
+                self.prefs.window_title,
+                if dbg.game_found { "found" } else { "not found" },
+                if self.game_window_found {
+                    "found"
+                } else {
+                    "not found"
+                }
+            ));
+            ui.text(format!(
+                "Frame: {}x{} · processed {} · last frame {} ago",
+                dbg.frame_width,
+                dbg.frame_height,
+                dbg.frames_processed,
+                match dbg.last_frame_age_ms {
+                    Some(ms) => format!("{ms} ms"),
+                    None => "never".to_string(),
+                }
+            ));
+            ui.text(format!(
+                "Scans: {} (relayout {}, region {}) · recogniser matched {} / reused {} / waited {}",
+                dbg.scans,
+                dbg.relayouts,
+                dbg.region_searches,
+                dbg.recogniser_matched,
+                dbg.recogniser_reused,
+                dbg.recogniser_waited
+            ));
+            ui.text(format!(
+                "Timings: scan {:.1} ms · process {:.1} ms · map {:.1} ms",
+                dbg.last_scan_ms, dbg.last_process_ms, dbg.last_map_ms
+            ));
+            ui.text(format!(
+                "Published frame: {} badges · {} quest markers · quick map {}",
+                frame.as_ref().map_or(0, |f| f.badges.len()),
+                frame.as_ref().map_or(0, |f| f.quests.len()),
+                if frame.as_ref().is_some_and(|f| f.quick_map.is_some()) {
+                    "shown"
+                } else if dbg.quick_map_active {
+                    "active (no frame)"
+                } else {
+                    "off"
+                }
+            ));
+            if ui.button("Reload icon index") {
+                self.live.reload_index();
+            }
+        }
+
+        if ui.collapsing_header("Item recognition", TreeNodeFlags::DEFAULT_OPEN) {
+            ui.text(format!(
+                "Inventory screen: {} · menu box sides [{:.2}, {:.2}, {:.2}, {:.2}]",
+                if dbg.inventory_open { "open" } else { "closed" },
+                dbg.menu_sides[0],
+                dbg.menu_sides[1],
+                dbg.menu_sides[2],
+                dbg.menu_sides[3]
+            ));
+            ui.text(format!(
+                "Cells: {} item · {} shared · {} unknown · {} empty · {} pending",
+                dbg.cells_item,
+                dbg.cells_shared,
+                dbg.cells_unknown,
+                dbg.cells_empty,
+                dbg.cells_pending
+            ));
+            ui.text(format!(
+                "Badges published: {} · icon index: {} icons{}",
+                dbg.badges_published,
+                dbg.index_icons,
+                match &dbg.index_built_at {
+                    Some(built) => format!(" (built {built})"),
+                    None => String::new(),
+                }
+            ));
+            ui.text(format!(
+                "Teach: {} learned · {} in inbox · {} pending OCR · {} cells tracked for collection · {} hover-OCR attempts",
+                learned_count,
+                inbox_count,
+                dbg.pending_teach,
+                dbg.collect_tracked,
+                dbg.hover_attempted
+            ));
+            if inbox_count > 0 {
+                if ui.small_button("Open Teach") {
+                    self.set_view_open(ViewKind::Teach, true);
+                }
+            }
+            // Per-cell detail for the last scan (non-empty cells).
+            let shown: Vec<_> = dbg
+                .cells
+                .iter()
+                .filter(|c| c.status != "empty")
+                .take(150)
+                .collect();
+            if shown.is_empty() {
+                ui.text_disabled("No non-empty cells in the last scan.");
+            } else {
+                ui.text_disabled(format!("Last scan cells ({} shown):", shown.len()));
+                ui.child_window("debug-cells").size([0.0, 240.0]).build(|| {
+                    for cell in &shown {
+                        let col = match cell.status.as_str() {
+                            "item" => [0.45, 0.85, 0.45, 1.0],
+                            "shared" => [0.55, 0.75, 1.0, 1.0],
+                            "unknown" => [0.96, 0.65, 0.35, 1.0],
+                            _ => [0.75, 0.75, 0.75, 1.0],
+                        };
+                        ui.text_colored(
+                            col,
+                            format!(
+                                "{} @{},{} {}x{} score {:.2} margin {:.2}",
+                                cell.status,
+                                cell.x,
+                                cell.y,
+                                cell.w,
+                                cell.h,
+                                cell.score,
+                                cell.margin
+                            ),
+                        );
+                        let what = cell.items.join(", ");
+                        let img = cell.image.clone().unwrap_or_default();
+                        if !what.is_empty() || !img.is_empty() {
+                            ui.text_wrapped(format!("  {img} {what}"));
+                        }
+                        if let Some(runner) = &cell.runner_up {
+                            if !runner.is_empty() {
+                                ui.text_disabled(format!("  runner-up: {runner}"));
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        if ui.collapsing_header("Map tracking", TreeNodeFlags::DEFAULT_OPEN) {
+            ui.text(format!(
+                "Prepared maps loaded: {} · in-game map: {}",
+                dbg.maps_loaded,
+                if dbg.map_open { "open" } else { "closed" }
+            ));
+            match &dbg.map_slug {
+                Some(slug) => ui.text(format!(
+                    "Map: {slug} · score {:.3} · scale {:.4} · {} markers",
+                    dbg.map_score, dbg.map_scale, dbg.map_markers
+                )),
+                None => ui.text_disabled("No map identified yet."),
+            }
+            match &dbg.player_slug {
+                Some(slug) => {
+                    ui.text(format!(
+                        "Player ({slug}): {:.0}, {:.0} · candidate pending: {} · marker {} · detect {} ago",
+                        dbg.player_x,
+                        dbg.player_y,
+                        if dbg.player_candidate {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        if dbg.player_found_recently {
+                            "seen"
+                        } else {
+                            "not seen"
+                        },
+                        match dbg.player_detect_age_ms {
+                            Some(ms) => format!("{ms} ms"),
+                            None => "never".to_string(),
+                        }
+                    ));
+                }
+                None => ui.text_disabled("Player position unknown (open the in-game map once)."),
+            }
+            ui.text(format!(
+                "Quick map: {}",
+                if dbg.quick_map_active {
+                    "active (key held / toggled on)"
+                } else {
+                    "inactive"
+                }
+            ));
+        }
+
+        if ui.collapsing_header("UI & hotkeys", TreeNodeFlags::DEFAULT_OPEN) {
+            let io = ui.io();
+            ui.text(format!(
+                "ImGui: {:.1} fps · frame {:.2} ms",
+                io.framerate,
+                io.delta_time * 1000.0
+            ));
+            ui.text(format!(
+                "Overlay hidden: {} · canvas visible: {}",
+                if self.ui_hidden { "yes" } else { "no" },
+                if self.canvas_visible() { "yes" } else { "no" }
+            ));
+            let pinned: Vec<&str> = std::iter::once(ViewKind::Launcher)
+                .chain(ViewKind::SECONDARY)
+                .filter(|k| self.view_pinned(*k))
+                .map(|k| k.key())
+                .collect();
+            ui.text(format!(
+                "Open windows: {} · pinned: {}",
+                self.prefs.open_views.join(", "),
+                if pinned.is_empty() {
+                    "—".to_string()
+                } else {
+                    pinned.join(", ")
+                }
+            ));
+            if self.hotkey_failures.is_empty() {
+                ui.text_disabled("Hotkeys: all registered.");
+            } else {
+                for failure in &self.hotkey_failures {
+                    ui.text_colored([1.0, 0.55, 0.32, 1.0], failure.clone());
+                }
+            }
+        }
+
+        if ui.collapsing_header("Data", TreeNodeFlags::DEFAULT_OPEN) {
+            ui.text(format!(
+                "Database: {} · {} quests · {} items",
+                if self.db.is_some() {
+                    "loaded"
+                } else {
+                    "MISSING"
+                },
+                self.quest_records.len(),
+                self.item_records.len()
+            ));
+            ui.text_wrapped(format!("Data dir: {}", self.data_dir.display()));
+            ui.text(format!(
+                "Video replay mode: {}",
+                if self.video_mode { "yes" } else { "no" }
+            ));
+            if let Some(error) = &self.startup_error {
+                ui.text_colored(theme.heading, "Startup error:");
+                ui.text_wrapped(error.clone());
+            }
+        }
+    }
+
     fn settings(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         if ui.collapsing_header("Panel & display", TreeNodeFlags::DEFAULT_OPEN) {
             if ui.button("Exit overlay") {
                 self.quit_requested = true;
             }
             ui.same_line();
-            ui.text_disabled("(Ctrl+Shift+H hides/shows the panel; closing the window also exits)");
+            ui.text_disabled(format!(
+                "({} hides/shows unpinned windows; closing the window also exits)",
+                crate::platform::chord_name(
+                    self.prefs.toggle_overlay_mods,
+                    self.prefs.toggle_overlay_vk
+                )
+            ));
             ui.spacing();
             let mut opacity = self.prefs.opacity.clamp(0.3, 1.0);
             if ui.slider("Opacity", 0.3, 1.0, &mut opacity) {
@@ -3310,6 +3820,29 @@ impl App {
             let mut font_scale = self.prefs.font_scale.clamp(0.75, 1.75);
             if ui.slider("Font size", 0.75, 1.75, &mut font_scale) {
                 self.set_font_scale(font_scale);
+            }
+            {
+                let current = match self.prefs.accent.as_str() {
+                    "blue" => "Blue",
+                    "green" => "Green",
+                    _ => "Brass",
+                };
+                if let Some(combo) = ui.begin_combo("Accent colour", current) {
+                    for (label, value) in [("Brass", "brass"), ("Blue", "blue"), ("Green", "green")]
+                    {
+                        if ui
+                            .selectable_config(label)
+                            .selected(self.prefs.accent == value)
+                            .build()
+                        {
+                            if self.prefs.accent != value {
+                                self.prefs.accent = value.to_string();
+                                self.save_prefs();
+                            }
+                        }
+                    }
+                    drop(combo);
+                }
             }
             if ui.checkbox(
                 "Click-through (mouse passes to the game)",
@@ -3870,6 +4403,18 @@ mod tests {
         let prefs = NativePrefs::default();
         assert_eq!(prefs.min_chance, 0.1);
         assert_eq!(prefs.keep_tab(), KeepTab::All);
+    }
+
+    #[test]
+    fn accent_themes_are_distinct_with_brass_fallback() {
+        assert_eq!(theme_for("brass"), theme_for("unknown-accent"));
+        assert_eq!(theme_for(""), theme_for("brass"));
+        assert_ne!(theme_for("blue"), theme_for("brass"));
+        assert_ne!(theme_for("green"), theme_for("blue"));
+        // Old prefs files (no accent/pinned_views keys) still parse.
+        let prefs: NativePrefs = serde_json::from_str("{}").expect("empty prefs object");
+        assert_eq!(prefs.accent, "brass");
+        assert!(prefs.pinned_views.is_empty());
     }
 
     #[test]

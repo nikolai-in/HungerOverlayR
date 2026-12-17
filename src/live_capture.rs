@@ -172,6 +172,108 @@ pub struct LiveCaptureStatus {
     pub message: String,
 }
 
+/// One recognised cell reduced to plain data for the Debug window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DebugCell {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// "item" | "shared" | "unknown" | "empty" | "pending"
+    pub status: String,
+    pub image: Option<String>,
+    /// Item titles/paths the matched icon stands for.
+    pub items: Vec<String>,
+    pub score: f64,
+    pub margin: f64,
+    pub runner_up: Option<String>,
+}
+
+/// Point-in-time diagnostics snapshot published by the supervisor
+/// thread for the Debug window (see `App::debug`). Cheap to clone:
+/// updated at most once per processed frame / map step / scan, plus
+/// a 16 ms timeout republish so ages stay live while idle.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DebugStats {
+    pub enabled: bool,
+    pub game_found: bool,
+    pub status_message: String,
+    pub frame_width: usize,
+    pub frame_height: usize,
+    pub frames_processed: u64,
+    /// Milliseconds since the last captured frame (None = never).
+    pub last_frame_age_ms: Option<u64>,
+    pub scans: u64,
+    pub relayouts: u64,
+    pub region_searches: u64,
+    pub recogniser_matched: u64,
+    pub recogniser_reused: u64,
+    pub recogniser_waited: u64,
+    pub last_scan_ms: f64,
+    pub last_process_ms: f64,
+    pub last_map_ms: f64,
+    pub inventory_open: bool,
+    pub menu_sides: [f64; 4],
+    pub cells_item: usize,
+    pub cells_shared: usize,
+    pub cells_unknown: usize,
+    pub cells_empty: usize,
+    pub cells_pending: usize,
+    pub badges_published: usize,
+    pub index_icons: usize,
+    pub index_built_at: Option<String>,
+    pub pending_teach: usize,
+    pub collect_tracked: usize,
+    pub hover_attempted: usize,
+    pub map_open: bool,
+    pub map_slug: Option<String>,
+    pub map_score: f64,
+    pub map_scale: f64,
+    pub map_markers: usize,
+    pub maps_loaded: usize,
+    pub player_slug: Option<String>,
+    pub player_x: f64,
+    pub player_y: f64,
+    pub player_candidate: bool,
+    pub player_found_recently: bool,
+    pub player_detect_age_ms: Option<u64>,
+    pub quick_map_active: bool,
+    /// Last scan's cells (all statuses, capped).
+    pub cells: Vec<DebugCell>,
+}
+
+fn debug_cell(cell: &RecognisedCell) -> DebugCell {
+    let status = match cell.status {
+        CellStatus::Item => "item",
+        CellStatus::Shared => "shared",
+        CellStatus::Unknown => "unknown",
+        CellStatus::Empty => "empty",
+        CellStatus::Pending => "pending",
+    };
+    DebugCell {
+        x: cell.cell.x as i32,
+        y: cell.cell.y as i32,
+        w: cell.cell.w as i32,
+        h: cell.cell.h as i32,
+        status: status.to_string(),
+        image: cell.image.clone(),
+        items: cell
+            .items
+            .iter()
+            .map(|i| {
+                if i.title.is_empty() {
+                    i.path.clone()
+                } else {
+                    format!("{} ({})", i.title, i.path)
+                }
+            })
+            .collect(),
+        score: cell.score,
+        margin: cell.margin,
+        runner_up: cell.runner_up.clone(),
+    }
+}
+
 pub struct LiveCapture {
     // Commands travel on their own unbounded channel: sending one must
     // never block the UI thread while the supervisor is busy processing a
@@ -181,6 +283,7 @@ pub struct LiveCapture {
     controller: Arc<Mutex<MarkerController>>,
     preview: Arc<Mutex<Option<PreviewSnapshot>>>,
     video_control: Arc<Mutex<VideoControlInner>>,
+    debug: Arc<Mutex<DebugStats>>,
 }
 
 impl LiveCapture {
@@ -203,8 +306,10 @@ impl LiveCapture {
         let (cmd_tx, cmd_rx) = mpsc::channel::<LiveCaptureCommand>();
         let status = Arc::new(Mutex::new(LiveCaptureStatus::default()));
         let controller = Arc::new(Mutex::new(MarkerController::default()));
+        let debug = Arc::new(Mutex::new(DebugStats::default()));
         let thread_status = Arc::clone(&status);
         let thread_controller = Arc::clone(&controller);
+        let thread_debug = Arc::clone(&debug);
         let preview = Arc::new(Mutex::new(None));
         let thread_preview = Arc::clone(&preview);
         let video_control = Arc::new(Mutex::new(VideoControlInner {
@@ -268,6 +373,8 @@ impl LiveCapture {
                     tx: handler_tx,
                     status: thread_status,
                     controller: thread_controller,
+                    dbg: DebugStats::default(),
+                    debug_tx: thread_debug,
                 };
                 supervisor.run(rx, cmd_rx);
             })
@@ -278,6 +385,7 @@ impl LiveCapture {
             controller,
             preview,
             video_control,
+            debug,
         }
     }
 
@@ -332,6 +440,11 @@ impl LiveCapture {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Latest diagnostics snapshot for the Debug window.
+    pub fn debug_stats(&self) -> DebugStats {
+        self.debug.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn controller_snapshot(&self) -> MarkerController {
@@ -497,6 +610,9 @@ struct Supervisor {
     tx: mpsc::SyncSender<LiveMessage>,
     status: Arc<Mutex<LiveCaptureStatus>>,
     controller: Arc<Mutex<MarkerController>>,
+    /// Supervisor-owned debug accumulator, published to `debug_tx`.
+    dbg: DebugStats,
+    debug_tx: Arc<Mutex<DebugStats>>,
 }
 
 impl Supervisor {
@@ -518,6 +634,7 @@ impl Supervisor {
                     if self.enabled {
                         self.check_stall();
                     }
+                    self.publish_debug();
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -885,10 +1002,15 @@ impl Supervisor {
             let (slug, transform) = match step {
                 TrackStep::Closed => {
                     self.map_was_open = false;
+                    self.dbg.map_open = false;
+                    self.dbg.map_slug = None;
+                    self.dbg.map_markers = 0;
                     return false;
                 }
-                TrackStep::Lost { .. } => {
+                TrackStep::Lost { slug } => {
                     self.map_was_open = true;
+                    self.dbg.map_open = true;
+                    self.dbg.map_slug = slug;
                     self.clear_or_quickmap(
                         frame.width as i32,
                         frame.height as i32,
@@ -1029,6 +1151,12 @@ impl Supervisor {
                 self.player_candidate = Some((slug.clone(), px, py));
             }
         }
+        self.dbg.map_open = true;
+        self.dbg.map_slug = Some(slug.clone());
+        self.dbg.map_score = transform.score;
+        self.dbg.map_scale = transform.s;
+        self.dbg.map_markers = quests_out.len();
+        self.dbg.player_found_recently = player_pos.is_some();
         let _ = (slug, transform);
         let count = quests_out.iter().filter(|q| q.number > 0).count();
         self.controller
@@ -1213,8 +1341,18 @@ impl Supervisor {
     }
 
     fn process_frame(&mut self, frame: OwnedFrame) {
+        let started = Instant::now();
+        self.process_frame_inner(frame);
+        self.dbg.frames_processed += 1;
+        self.dbg.last_process_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.publish_debug();
+    }
+
+    fn process_frame_inner(&mut self, frame: OwnedFrame) {
         let frame = Arc::new(frame);
         self.last_frame_at = Some(Instant::now());
+        self.dbg.frame_width = frame.width;
+        self.dbg.frame_height = frame.height;
         let (Some(index), Some(recogniser)) = (self.index.as_ref(), self.recogniser.as_mut())
         else {
             return;
@@ -1313,6 +1451,8 @@ impl Supervisor {
             let full = VisionFrame::new(&frame.data, frame.width, frame.height);
             if !crate::vision::map_screen::map_screen_open(&full).open {
                 self.map_was_open = false;
+                self.dbg.map_open = false;
+                self.dbg.map_markers = 0;
                 if let Some(tracker) = self.map_tracker.as_mut() {
                     tracker.reset();
                 }
@@ -1343,7 +1483,11 @@ impl Supervisor {
                 config.obj_done.clone(),
                 config.legend_position,
             );
-            if !self.process_map_frame(&frame, &map_inputs) {
+            let map_started = Instant::now();
+            let map_handled = self.process_map_frame(&frame, &map_inputs);
+            self.dbg.last_map_ms = map_started.elapsed().as_secs_f64() * 1000.0;
+            self.dbg.map_open = map_handled || self.map_was_open;
+            if !map_handled {
                 // Maps not ready yet, or the map closed between the check
                 // above and tracking proper: clear and resume next frame.
                 self.map_was_open = false;
@@ -1467,7 +1611,48 @@ impl Supervisor {
             }
         }
         let searched = relayout || region.is_some();
+        let scan_started = Instant::now();
         let result = recogniser.recognise(&vision_frame, index, false, relayout, region);
+        self.dbg.last_scan_ms = scan_started.elapsed().as_secs_f64() * 1000.0;
+        self.dbg.scans += 1;
+        if relayout {
+            self.dbg.relayouts += 1;
+        }
+        if region.is_some() {
+            self.dbg.region_searches += 1;
+        }
+        let taken = recogniser.take_stats();
+        self.dbg.recogniser_matched += taken.matched as u64;
+        self.dbg.recogniser_reused += taken.reused as u64;
+        self.dbg.recogniser_waited += taken.waited as u64;
+        self.dbg.inventory_open = result.open;
+        self.dbg.menu_sides = result.screen.sides;
+        self.dbg.cells_item = result
+            .cells
+            .iter()
+            .filter(|c| c.status == CellStatus::Item)
+            .count();
+        self.dbg.cells_shared = result
+            .cells
+            .iter()
+            .filter(|c| c.status == CellStatus::Shared)
+            .count();
+        self.dbg.cells_unknown = result
+            .cells
+            .iter()
+            .filter(|c| c.status == CellStatus::Unknown)
+            .count();
+        self.dbg.cells_empty = result
+            .cells
+            .iter()
+            .filter(|c| c.status == CellStatus::Empty)
+            .count();
+        self.dbg.cells_pending = result
+            .cells
+            .iter()
+            .filter(|c| c.status == CellStatus::Pending)
+            .count();
+        self.dbg.cells = result.cells.iter().take(400).map(debug_cell).collect();
         if searched {
             self.last_relayout = Some(Instant::now());
             if self.video_path.is_none() {
@@ -1570,7 +1755,11 @@ impl Supervisor {
                 config.obj_done.clone(),
                 config.legend_position,
             );
-            if self.process_map_frame(&frame, &map_inputs) {
+            let map_started = Instant::now();
+            let map_handled = self.process_map_frame(&frame, &map_inputs);
+            self.dbg.last_map_ms = map_started.elapsed().as_secs_f64() * 1000.0;
+            self.dbg.map_open = map_handled || self.map_was_open;
+            if map_handled {
                 return;
             }
             self.clear_or_quickmap(
@@ -1693,6 +1882,7 @@ impl Supervisor {
                 &config.obj_done,
             ),
         };
+        self.dbg.badges_published = badges.len();
         self.controller
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1719,6 +1909,42 @@ impl Supervisor {
         status.running = running;
         status.game_found = game_found;
         status.message = message.into();
+    }
+
+    /// Refresh the cheap derived fields (ages, sizes, counters owned
+    /// elsewhere) and publish a clone for the Debug window.
+    fn publish_debug(&mut self) {
+        let status = self
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.dbg.enabled = self.enabled;
+        self.dbg.game_found = status.game_found;
+        self.dbg.status_message = status.message;
+        self.dbg.last_frame_age_ms = self.last_frame_at.map(|t| t.elapsed().as_millis() as u64);
+        self.dbg.index_icons = self.index.as_ref().map_or(0, |i| i.icons.len());
+        self.dbg.index_built_at = self.index.as_ref().and_then(|i| i.built_at.clone());
+        self.dbg.pending_teach = self.pending_teach.len();
+        self.dbg.collect_tracked = self.collect_seen.len();
+        self.dbg.hover_attempted = self.hover_attempted.len();
+        self.dbg.maps_loaded = self.map_prepared.as_ref().map_or(0, |m| m.len());
+        if let Some((slug, x, y)) = &self.last_map_view {
+            self.dbg.player_slug = Some(slug.clone());
+            self.dbg.player_x = *x;
+            self.dbg.player_y = *y;
+        } else {
+            self.dbg.player_slug = None;
+        }
+        self.dbg.player_candidate = self.player_candidate.is_some();
+        self.dbg.player_detect_age_ms = self
+            .last_player_detect
+            .map(|t| t.elapsed().as_millis() as u64);
+        self.dbg.quick_map_active = self
+            .config
+            .as_ref()
+            .is_some_and(|c| c.quick_map_on || quick_hold_down(c.quick_map_hold_vk));
+        *self.debug_tx.lock().unwrap_or_else(|e| e.into_inner()) = self.dbg.clone();
     }
 }
 

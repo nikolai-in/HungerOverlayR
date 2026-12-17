@@ -159,7 +159,8 @@ fn main() {
                     last_frame = now;
                 }
                 Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleOverlay)) => {
-                    visible = !visible;
+                    app.toggle_ui_hidden();
+                    visible = app.canvas_visible();
                     window.set_visible(visible);
                 }
                 Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleClickThrough)) => {
@@ -175,10 +176,11 @@ fn main() {
                 }
                 Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::SyncJournal)) => {
                     // Sync runs on its own thread now; safe from here too.
-                    if !visible {
-                        visible = true;
-                        window.set_visible(true);
+                    if app.ui_hidden() {
+                        app.set_ui_hidden(false);
                     }
+                    visible = app.canvas_visible();
+                    window.set_visible(visible);
                     app.sync_journal();
                 }
                 Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleItemPrices)) => {
@@ -210,8 +212,12 @@ fn main() {
                         return;
                     }
                     if app.take_hide_requested() {
-                        visible = false;
+                        app.set_ui_hidden(true);
                     }
+                    // Recomputed every tick: unpinning/closing the
+                    // last pinned window while hidden must also drop
+                    // the OS canvas, not just skip drawing it.
+                    visible = app.canvas_visible();
                     if window.is_visible() != Some(visible) {
                         window.set_visible(visible);
                     }
