@@ -1605,10 +1605,12 @@ impl App {
         // enlarged glyph in the title-bar block below (the title
         // font's built-in glyphs read too small).
         let window = ui
-            .window(format!("     {}##{}", kind.title(), kind.key()))
+            .window(format!("        {}##{}", kind.title(), kind.key()))
             .position(pos, Condition::FirstUseEver)
             .size(size, size_cond)
-            .flags(WindowFlags::NO_SAVED_SETTINGS);
+            // NO_COLLAPSE: the built-in collapse arrow sits in the
+            // top-left title-bar corner, on top of our view glyph.
+            .flags(WindowFlags::NO_SAVED_SETTINGS | WindowFlags::NO_COLLAPSE);
         let window = match window_min {
             Some(min) => window.size_constraints(min, [100000.0, 100000.0]),
             None => window,
@@ -1697,11 +1699,11 @@ impl App {
                     } else {
                         [0.75, 0.72, 0.65, 0.85]
                     };
-                    // Centred in the reserved slot (the five leading
+                    // Centred in the reserved slot (the eight leading
                     // spaces in the title) and in the title bar.
                     let fs = ui.current_font_size();
                     let scale = 1.15;
-                    let slot_w = ui.calc_text_size("     ")[0];
+                    let slot_w = ui.calc_text_size("        ")[0];
                     let gw = ui.calc_text_size(kind.glyph())[0] * scale;
                     let gx =
                         wp[0] + ui.clone_style().window_padding[0] + ((slot_w - gw) / 2.0).max(0.0);
