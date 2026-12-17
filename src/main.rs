@@ -312,7 +312,9 @@ fn main() {
                     // ignore the mouse unless it is over a drawn
                     // window (polled, since ignored windows receive
                     // no events to re-enable themselves with).
-                    let ignore_cursor = if app.click_through_enabled() {
+                    // Pinned windows are display-only while hidden:
+                    // the whole canvas ignores the mouse then.
+                    let ignore_cursor = if app.click_through_enabled() || app.ui_hidden() {
                         true
                     } else {
                         match platform::cursor_screen_pos() {

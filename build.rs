@@ -48,8 +48,7 @@ fn main() {
             .replace('\\', "/");
         let rc_path = Path::new(&out_dir).join("app.rc");
         let res_path = Path::new(&out_dir).join("app.res");
-        std::fs::write(&rc_path, format!("1 ICON \"{icon}\"\n"))
-            .expect("write app.rc");
+        std::fs::write(&rc_path, format!("1 ICON \"{icon}\"\n")).expect("write app.rc");
         let status = Command::new(&rc)
             .args(["/fo"])
             .arg(&res_path)
