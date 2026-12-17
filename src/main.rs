@@ -57,6 +57,9 @@ fn main() {
     let initial_font_scale = initial_app.font_scale();
     let initial_bounds = initial_app.saved_bounds();
     let (event_loop, window, surface, gl_context) = create_window(initial_bounds);
+    // Canvas (and marker layer below) follow the game's monitor.
+    let mut canvas_rect = game_monitor_rect(&window, initial_app.game_window_title());
+    apply_logical_rect(&window, canvas_rect);
     let event_proxy = event_loop.create_proxy();
     let (mut platform, mut imgui) = initialize_imgui(&window);
     let gl = unsafe {
@@ -116,6 +119,12 @@ fn main() {
     // at 30 fps — panel content is static when the player is in the
     // game, and halving the present rate halves that cost.
     let mut last_input_at = Instant::now() - Duration::from_secs(10);
+    // Damage-tracking state for skipping static-canvas repaints:
+    // marker generation + mouse position as of the last presented
+    // canvas frame, and previous-tick canvas visibility.
+    let mut last_canvas_generation: Option<u64> = None;
+    let mut last_mouse_pos: [f32; 2] = [-1.0, -1.0];
+    let mut prev_visible = true;
     // Last marker frame handed to the presenter. Skipping unchanged frames
     // avoids a Mesa render + 14MB readback + GDI present 10x/second.
     let mut last_presented_marker_frame: Option<hunger_overlay_native::markers::MarkerFrame> = None;
@@ -221,8 +230,30 @@ fn main() {
                         || last_input_at.elapsed() < Duration::from_millis(750);
                     let redraw_interval =
                         Duration::from_millis(app.canvas_redraw_ms(interacting));
+                    // Damage tracking: skip repainting a static
+                    // canvas entirely (wake only for polls) when
+                    // nothing could have changed since the last
+                    // frame — no input/mouse motion, marker frame
+                    // generation unchanged, no async completion
+                    // pending, and no always-dynamic content (Debug
+                    // open, bind capture, video preview).
+                    let generation = app.live_frame_generation();
+                    let mouse_pos = imgui.io().mouse_pos;
+                    let became_visible = app.canvas_visible() && !prev_visible;
+                    let dynamic = interacting
+                        || mouse_pos != last_mouse_pos
+                        || became_visible
+                        || app.take_ui_dirty()
+                        || app.update_tag_changed()
+                        || last_canvas_generation != Some(generation)
+                        || app.canvas_always_dynamic()
+                        || imgui.io().want_text_input;
                     let delay = if visible {
-                        redraw_interval
+                        if dynamic {
+                            redraw_interval
+                        } else {
+                            Duration::from_millis(50)
+                        }
                     } else if marker_visible {
                         Duration::from_millis(100)
                     } else {
@@ -248,6 +279,7 @@ fn main() {
                     // last pinned window while hidden must also drop
                     // the OS canvas, not just skip drawing it.
                     visible = app.canvas_visible();
+                    prev_visible = visible;
                     if window.is_visible() != Some(visible) {
                         window.set_visible(visible);
                     }
@@ -267,7 +299,17 @@ fn main() {
                         match platform::cursor_screen_pos() {
                             Some((px, py)) => {
                                 let scale = window.scale_factor().max(0.01) as f32;
-                                !app.cursor_in_ui(px as f32 / scale, py as f32 / scale)
+                                // Canvas-local logical coords: screen
+                                // coords minus the canvas origin (the
+                                // canvas may sit on a secondary monitor).
+                                let origin = window
+                                    .outer_position()
+                                    .map(|p| (p.x as f32 / scale, p.y as f32 / scale))
+                                    .unwrap_or((0.0, 0.0));
+                                !app.cursor_in_ui(
+                                    px as f32 / scale - origin.0,
+                                    py as f32 / scale - origin.1,
+                                )
                             }
                             None => false,
                         }
@@ -281,6 +323,15 @@ fn main() {
                     if last_game_window_check.elapsed() >= Duration::from_secs(2) {
                         let title = app.game_window_title().to_string();
                         app.set_game_window_found(platform::find_window_title(&title));
+                        // Follow the game to another monitor (canvas
+                        // and marker layer both move; the marker
+                        // surface resizes via its Resized event).
+                        let desired = game_monitor_rect(&window, &title);
+                        if desired != canvas_rect {
+                            canvas_rect = desired;
+                            apply_logical_rect(&window, desired);
+                            apply_logical_rect(&marker_window, desired);
+                        }
                         last_game_window_check = Instant::now();
                     }
                     let font_scale = app.font_scale();
@@ -321,9 +372,10 @@ fn main() {
                         // are built below regardless of canvas
                         // visibility, so a hidden canvas needs no
                         // redraw requests at all.
-                        if visible && last_redraw_at.elapsed() >= redraw_interval {
+                        if visible && dynamic && last_redraw_at.elapsed() >= redraw_interval {
                             window.request_redraw();
                             last_redraw_at = Instant::now();
+                            last_canvas_generation = Some(generation);
                         }
                     }
                     // Marker jobs are built here on the launcher
@@ -386,6 +438,7 @@ fn main() {
                         }
                         }
                     }
+                    last_mouse_pos = mouse_pos;
                 }
                 Event::WindowEvent {
                     event: WindowEvent::RedrawRequested,
@@ -590,6 +643,35 @@ fn create_window(
     apply_logical_rect(&window, primary);
     window.set_resizable(false);
     (event_loop, window, surface, context)
+}
+
+/// Logical rect of the monitor the named game window sits on
+/// (by its centre), falling back to the primary monitor. The
+/// canvas (and marker layer) follow the game to secondary
+/// displays instead of being pinned to the primary.
+fn game_monitor_rect(
+    window: &Window,
+    game_title: &str,
+) -> hunger_overlay_native::window_bounds::Rect {
+    if let Some((gx, gy, gw, gh)) = platform::find_window_rect(game_title) {
+        let (cx, cy) = (gx + gw / 2, gy + gh / 2);
+        for monitor in window.available_monitors() {
+            let p = monitor.position();
+            let s = monitor.size();
+            if cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32 {
+                return logical_monitor_rect(&monitor);
+            }
+        }
+    }
+    window
+        .primary_monitor()
+        .map(|monitor| logical_monitor_rect(&monitor))
+        .unwrap_or(hunger_overlay_native::window_bounds::Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        })
 }
 
 fn logical_monitor_rect(monitor: &MonitorHandle) -> hunger_overlay_native::window_bounds::Rect {

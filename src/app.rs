@@ -651,6 +651,11 @@ pub struct App {
     /// (see `draw_canvas`); the OS canvas stays up iff a pinned
     /// window is open (`canvas_visible`).
     ui_hidden: bool,
+    /// Set by async completions (journal sync) so the main loop
+    /// knows the canvas must repaint even when nothing else changed.
+    ui_dirty: bool,
+    /// Last-seen updater state tag (see `update_tag_changed`).
+    last_update_tag: String,
 }
 
 impl App {
@@ -758,6 +763,8 @@ impl App {
             hide_requested: false,
             quit_requested: false,
             ui_hidden: false,
+            ui_dirty: false,
+            last_update_tag: String::new(),
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
@@ -845,6 +852,7 @@ impl App {
             }
         };
         let Some(result) = result else { return };
+        self.ui_dirty = true;
         self.journal_status = Some(result.message.clone());
         if result.ok {
             if let Ok(local) = fs::read_to_string(&self.local_progress_path) {
@@ -1213,6 +1221,44 @@ impl App {
         self.prefs.canvas_redraw_ms(interacting)
     }
 
+    /// True when the canvas has continuously-changing content and
+    /// must keep repainting at the configured rate regardless of
+    /// damage tracking: Debug open (live stats), a bind capture in
+    /// progress, or video preview mode.
+    pub fn canvas_always_dynamic(&self) -> bool {
+        self.view_open(ViewKind::Debug) || self.bind_capture.is_some() || self.video_mode
+    }
+
+    /// Consume the async-completion dirty flag (journal sync).
+    pub fn take_ui_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.ui_dirty)
+    }
+
+    /// Whether the updater state changed since last asked (the
+    /// launcher shows update offers; without a repaint trigger
+    /// they'd lag until the next input).
+    pub fn update_tag_changed(&mut self) -> bool {
+        let state = self
+            .update_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let tag = match &state {
+            UpdateUiState::Available(offer) => format!("available:{}", offer.version),
+            UpdateUiState::Checking => "checking".to_string(),
+            UpdateUiState::Downloading => "downloading".to_string(),
+            UpdateUiState::Ready(path) => format!("ready:{path}"),
+            UpdateUiState::Failed(error) => format!("failed:{error}"),
+            UpdateUiState::Idle | UpdateUiState::UpToDate => String::new(),
+        };
+        if tag != self.last_update_tag {
+            self.last_update_tag = tag;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether this window stays visible when the overlay is hidden
     /// via the hide/show hotkey (title-bar pin toggle).
     pub fn view_pinned(&self, kind: ViewKind) -> bool {
@@ -1345,6 +1391,19 @@ impl App {
         let size = match launcher_min {
             Some(min) => [size[0].max(min[0]), size[1].max(min[1])],
             None => size,
+        };
+        // Keep the title bar reachable if the canvas moved to a
+        // smaller/different monitor than the bounds were saved on
+        // (at least 80 px horizontally and the title strip must
+        // stay on screen vertically).
+        let disp = ui.io().display_size;
+        let pos = if disp[0] > 80.0 && disp[1] > 40.0 {
+            [
+                pos[0].clamp(-(size[0] - 80.0), disp[0] - 80.0),
+                pos[1].clamp(0.0, disp[1] - 40.0),
+            ]
+        } else {
+            pos
         };
         let mut rect = crate::window_bounds::Rect {
             x: pos[0] as i32,
