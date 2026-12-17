@@ -2014,6 +2014,34 @@ struct LiveFrameHandler {
     sender: mpsc::SyncSender<LiveMessage>,
     interval_ms: Arc<AtomicU64>,
     last_forward: Option<Instant>,
+    /// Last full frame forwarded (the gate below forwards at most
+    /// one full frame per heartbeat when no screen is open).
+    last_full_forward: Option<Instant>,
+    last_dims: (u32, u32),
+}
+
+/// Copy a capture buffer (full or cropped) into a packed RGBA Vec,
+/// swapping BGRA→RGBA in place.
+#[cfg(windows)]
+fn packed_rgba(buffer: &windows_capture::frame::FrameBuffer<'_>) -> Vec<u8> {
+    use windows_capture::settings::ColorFormat;
+    // `as_nopadding_buffer` only fills our Vec on the padded path;
+    // with no padding (the common case) it returns a slice of the
+    // capture surface and leaves the Vec untouched — assuming the
+    // Vec was filled sends empty frames and kills all markers.
+    let mut raw = Vec::new();
+    if buffer.has_padding() {
+        let packed_len = buffer.as_nopadding_buffer(&mut raw).len();
+        raw.truncate(packed_len);
+    } else {
+        raw.extend_from_slice(buffer.as_nopadding_buffer(&mut Vec::new()));
+    }
+    if buffer.color_format() == ColorFormat::Bgra8 {
+        for chunk in raw.chunks_exact_mut(4) {
+            chunk.swap(0, 2);
+        }
+    }
+    raw
 }
 
 #[cfg(windows)]
@@ -2026,6 +2054,8 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
             sender: ctx.flags.sender,
             interval_ms: ctx.flags.interval_ms,
             last_forward: None,
+            last_full_forward: None,
+            last_dims: (0, 0),
         })
     }
 
@@ -2034,8 +2064,6 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
         frame: &mut windows_capture::frame::Frame,
         _capture_control: windows_capture::graphics_capture_api::InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        use windows_capture::settings::ColorFormat;
-
         // Forward at the configured rate (default 10 fps), dropping
         // the rest before any copying: at 4K a frame is 33 MB, and
         // the supervisor scans at most every 100 ms anyway (upstream
@@ -2049,28 +2077,29 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
         }
         self.last_forward = Some(Instant::now());
 
+        // Region gating (Electron-style): most of the time no
+        // inventory/map screen is open and the supervisor would
+        // only run its cheap closed-world checks on the frame.
+        // Decide with two tiny GPU crops instead of copying the
+        // whole frame: forward in full only when a screen is open
+        // (or on a 1 s heartbeat / size change, so the supervisor's
+        // stall detection and closed-world checks stay fed).
+        // Crop failures fall back to forwarding.
+        let (w, h) = (frame.width(), frame.height());
+        let dims_changed = (w, h) != self.last_dims;
+        let heartbeat_due = self
+            .last_full_forward
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        if !dims_changed && !heartbeat_due && !self.screen_open(frame, w, h) {
+            return Ok(());
+        }
+        self.last_full_forward = Some(Instant::now());
+        self.last_dims = (w, h);
+
         let buffer = frame.buffer()?;
         let width = buffer.width() as usize;
         let height = buffer.height() as usize;
-        let color_format = buffer.color_format();
-        // One copy out of the capture surface, channels swapped in place
-        // (previously: to_vec() copy + a second per-pixel extend rebuild).
-        // Careful: `as_nopadding_buffer` only fills our Vec on the padded
-        // path; with no padding (the common case) it returns a slice of
-        // the capture surface and leaves the Vec untouched — assuming the
-        // Vec was filled sends empty frames and kills all markers.
-        let mut raw = Vec::new();
-        if buffer.has_padding() {
-            let packed_len = buffer.as_nopadding_buffer(&mut raw).len();
-            raw.truncate(packed_len);
-        } else {
-            raw.extend_from_slice(buffer.as_nopadding_buffer(&mut Vec::new()));
-        }
-        if color_format == ColorFormat::Bgra8 {
-            for chunk in raw.chunks_exact_mut(4) {
-                chunk.swap(0, 2);
-            }
-        }
+        let raw = packed_rgba(&buffer);
         let _ = self.sender.try_send(LiveMessage::Frame(OwnedFrame {
             width,
             height,
@@ -2082,6 +2111,57 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
     fn on_closed(&mut self) -> Result<(), Self::Error> {
         let _ = self.sender.try_send(LiveMessage::Closed);
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl LiveFrameHandler {
+    /// Cheap gate: is an inventory-type screen (BACK button) or the
+    /// in-game map (help box) open? Both checks run on small GPU
+    /// crops with frame offsets — the same region-frame support
+    /// the supervisor's own checks use. Any crop failure forwards
+    /// (returns true) rather than risking a missed screen.
+    fn screen_open(&self, frame: &mut windows_capture::frame::Frame, w: u32, h: u32) -> bool {
+        let (w, h) = (w as usize, h as usize);
+        let r = crate::vision::screen::back_button_region(w, h);
+        match frame.buffer_crop(
+            r.x as u32,
+            r.y as u32,
+            (r.x + r.w) as u32,
+            (r.y + r.h) as u32,
+        ) {
+            Ok(buf) => {
+                let data = packed_rgba(&buf);
+                let f = VisionFrame {
+                    data: &data,
+                    width: r.w,
+                    height: r.h,
+                    ox: r.x as isize,
+                    oy: r.y as isize,
+                    full_height: Some(h),
+                };
+                if crate::vision::screen::menu_open(&f).open {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+        let (x0, y0, x1, y1) = crate::vision::map_screen::map_box_region(w, h);
+        match frame.buffer_crop(x0 as u32, y0 as u32, x1 as u32, y1 as u32) {
+            Ok(buf) => {
+                let data = packed_rgba(&buf);
+                let f = VisionFrame {
+                    data: &data,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                    ox: x0 as isize,
+                    oy: y0 as isize,
+                    full_height: Some(h),
+                };
+                crate::vision::map_screen::map_screen_open(&f).open
+            }
+            Err(_) => true,
+        }
     }
 }
 
