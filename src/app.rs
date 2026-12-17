@@ -83,6 +83,14 @@ fn default_click_through_vk() -> u32 {
     0x4C // VK_L
 }
 
+fn default_quick_map_hold_vk() -> u32 {
+    0x05 // VK_XBUTTON1 (Mouse 4)
+}
+
+fn default_quick_map_opacity() -> f32 {
+    0.92
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct NativePrefs {
@@ -155,6 +163,15 @@ struct NativePrefs {
     toggle_item_prices_mods: u32,
     #[serde(default)]
     toggle_item_prices_vk: u32,
+    /// Quick map: hold this key for the large map (0 = unbound).
+    #[serde(default = "default_quick_map_hold_vk")]
+    quick_map_hold_vk: u32,
+    /// Quick map key mode: false = press-and-hold (polled), true =
+    /// toggle (registered as a global hotkey with no modifiers).
+    #[serde(default)]
+    quick_map_toggle_mode: bool,
+    #[serde(default = "default_quick_map_opacity")]
+    quick_map_opacity: f32,
     /// Keep crops of unrecognised icons in the Teach inbox.
     #[serde(default = "default_true")]
     collect_icons: bool,
@@ -202,6 +219,9 @@ impl Default for NativePrefs {
             sync_journal_vk: 0,
             toggle_item_prices_mods: 0,
             toggle_item_prices_vk: 0,
+            quick_map_hold_vk: default_quick_map_hold_vk(),
+            quick_map_toggle_mode: false,
+            quick_map_opacity: default_quick_map_opacity(),
             collect_icons: true,
             hover_ocr_teach: false,
         }
@@ -287,6 +307,9 @@ enum BindAction {
     ToggleMarkers,
     SyncJournal,
     ToggleItemPrices,
+    /// Press-and-hold quick-map key (single VK, capture ignores
+    /// modifiers; not listed in the Key binds section).
+    QuickHoldKey,
 }
 
 impl BindAction {
@@ -305,6 +328,7 @@ impl BindAction {
             BindAction::ToggleMarkers => "Toggle in-game markers",
             BindAction::SyncJournal => "Sync Journal",
             BindAction::ToggleItemPrices => "Toggle item prices",
+            BindAction::QuickHoldKey => "Quick map hold key",
         }
     }
 
@@ -315,6 +339,7 @@ impl BindAction {
             BindAction::ToggleMarkers => 2,
             BindAction::SyncJournal => 3,
             BindAction::ToggleItemPrices => 4,
+            BindAction::QuickHoldKey => 5,
         }
     }
 }
@@ -384,6 +409,8 @@ pub struct App {
     /// Bind capture in progress (action, keys-down snapshot at arm time).
     bind_capture: Option<(BindAction, std::collections::HashSet<u16>)>,
     bindings_dirty: bool,
+    /// Quick-map toggle state (toggle mode only; runtime, not saved).
+    quick_map_on: bool,
     /// Per-bind hotkey registration failures to show in Settings.
     hotkey_failures: Vec<String>,
     /// Teach-tab store (inbox/learned icon crops under data/icons).
@@ -490,6 +517,7 @@ impl App {
             journal_sync_state: Arc::new(Mutex::new(JournalSyncUiState::Idle)),
             bind_capture: None,
             bindings_dirty: false,
+            quick_map_on: false,
             hotkey_failures: Vec::new(),
             learn,
             teach_query: String::new(),
@@ -600,7 +628,7 @@ impl App {
     /// Current global hotkey binds (all four actions; vk 0 = unbound).
     pub fn key_binds(&self) -> Vec<crate::platform::KeyBind> {
         use crate::platform::{HotkeyEvent, KeyBind};
-        vec![
+        let mut binds = vec![
             KeyBind {
                 event: HotkeyEvent::ToggleOverlay,
                 modifiers: self.prefs.toggle_overlay_mods,
@@ -626,7 +654,17 @@ impl App {
                 modifiers: self.prefs.toggle_item_prices_mods,
                 vk: self.prefs.toggle_item_prices_vk,
             },
-        ]
+        ];
+        // Quick-map key in toggle mode registers as a modifier-less
+        // global hotkey (the same VK the hold row captures).
+        if self.prefs.quick_map_toggle_mode && self.prefs.quick_map_hold_vk != 0 {
+            binds.push(KeyBind {
+                event: HotkeyEvent::ToggleQuickMap,
+                modifiers: 0,
+                vk: self.prefs.quick_map_hold_vk,
+            });
+        }
+        binds
     }
 
     pub fn take_bindings_changed(&mut self) -> bool {
@@ -656,6 +694,7 @@ impl App {
                 self.prefs.toggle_item_prices_mods,
                 self.prefs.toggle_item_prices_vk,
             ),
+            BindAction::QuickHoldKey => (0, self.prefs.quick_map_hold_vk),
         }
     }
 
@@ -681,6 +720,10 @@ impl App {
                 self.prefs.toggle_item_prices_mods = modifiers;
                 self.prefs.toggle_item_prices_vk = vk;
             }
+            BindAction::QuickHoldKey => {
+                self.prefs.quick_map_hold_vk = vk;
+                self.live_badges_dirty = true;
+            }
         }
         self.save_prefs();
         self.bindings_dirty = true;
@@ -704,6 +747,13 @@ impl App {
         self.refresh_live_badges();
     }
 
+    /// Global-hotkey action (toggle mode): flip quick-map visibility.
+    pub fn toggle_quick_map_bind(&mut self) {
+        self.quick_map_on = !self.quick_map_on;
+        self.live_badges_dirty = true;
+        self.refresh_live_badges();
+    }
+
     /// While capturing a bind, assign the first newly pressed non-modifier
     /// key (with the modifiers held at that moment); Esc cancels.
     fn poll_bind_capture(&mut self) {
@@ -717,6 +767,11 @@ impl App {
             .filter(|vk| !snapshot.contains(vk))
             .collect();
         fresh.sort_unstable();
+        // Mouse buttons are capture candidates only for the
+        // quick-map hold key (Mouse 4/5); chord binds stay keyboard.
+        fresh.retain(|vk| {
+            *vk >= 0x08 || (action == BindAction::QuickHoldKey && (*vk == 0x05 || *vk == 0x06))
+        });
         for vk in fresh {
             if vk == 0x1B {
                 self.bind_capture = None;
@@ -824,6 +879,9 @@ impl App {
             min_chance: self.prefs.min_chance,
             show_legends: self.prefs.show_legends,
             legend_position: crate::markers::LegendPosition::from_pref(&self.prefs.legend_position),
+            quick_map_hold_vk: self.prefs.quick_map_hold_vk,
+            quick_map_on: self.quick_map_on,
+            quick_map_opacity: self.prefs.quick_map_opacity,
             show_marker_images: self.prefs.show_marker_images,
             show_item_prices: self.prefs.show_item_prices,
             prices,
@@ -2952,6 +3010,84 @@ impl App {
                         drop(combo);
                     }
                 }
+                {
+                    let current_mode = if self.prefs.quick_map_toggle_mode {
+                        "Toggle"
+                    } else {
+                        "Hold"
+                    };
+                    if let Some(combo) = ui.begin_combo("Quick map key mode", current_mode) {
+                        for (label, toggle) in [
+                            ("Hold (while pressed)", false),
+                            ("Toggle (press to show/hide)", true),
+                        ] {
+                            if ui
+                                .selectable_config(label)
+                                .selected(self.prefs.quick_map_toggle_mode == toggle)
+                                .build()
+                            {
+                                if self.prefs.quick_map_toggle_mode != toggle {
+                                    self.prefs.quick_map_toggle_mode = toggle;
+                                    if !toggle {
+                                        self.quick_map_on = false;
+                                    }
+                                    self.bindings_dirty = true;
+                                    self.live_badges_dirty = true;
+                                    self.save_prefs();
+                                }
+                            }
+                        }
+                        drop(combo);
+                    }
+                    if ui.is_item_hovered() {
+                        ui.tooltip_text(
+                            "Toggle mode registers the key globally with no modifiers — single keys like Tab will be intercepted system-wide while the overlay runs.",
+                        );
+                    }
+                }
+                // Quick map: press-and-hold key shows a large map
+                // over the game (position from the last in-game map
+                // opening via the red player marker).
+                {
+                    let action = BindAction::QuickHoldKey;
+                    let capturing = matches!(self.bind_capture, Some((a, _)) if a == action);
+                    let current = if self.prefs.quick_map_hold_vk == 0 {
+                        "—".to_string()
+                    } else {
+                        crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
+                    };
+                    ui.text(format!(
+                        "Hold for quick map: {}",
+                        if capturing {
+                            "press a key…"
+                        } else {
+                            &current
+                        }
+                    ));
+                    ui.same_line();
+                    if ui.small_button("Set hold key##quick-hold-set") {
+                        let snapshot: std::collections::HashSet<u16> =
+                            crate::platform::pressed_vks().into_iter().collect();
+                        self.bind_capture = Some((action, snapshot));
+                    }
+                    ui.same_line();
+                    if ui.small_button("Clear##quick-hold-clear") {
+                        self.prefs.quick_map_hold_vk = 0;
+                        self.live_badges_dirty = true;
+                        self.save_prefs();
+                    }
+                    if ui.is_item_hovered() {
+                        ui.tooltip_text(
+                            "Hold the key to peek at a large map centred on your last known position. Open the in-game map once to set it.",
+                        );
+                    }
+                }
+                let mut quick_opacity = self.prefs.quick_map_opacity.clamp(0.4, 1.0);
+                if ui.slider("Quick map opacity", 0.4, 1.0, &mut quick_opacity) {
+                    self.prefs.quick_map_opacity = quick_opacity;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
                 let mut show_marker_images = self.prefs.show_marker_images;
                 if ui.checkbox("Show item image on map markers", &mut show_marker_images) {
                     self.prefs.show_marker_images = show_marker_images;
@@ -3011,6 +3147,7 @@ impl App {
                     crate::platform::HotkeyEvent::ToggleMarkers => "Toggle in-game markers",
                     crate::platform::HotkeyEvent::SyncJournal => "Sync Journal",
                     crate::platform::HotkeyEvent::ToggleItemPrices => "Toggle item prices",
+                    crate::platform::HotkeyEvent::ToggleQuickMap => "Toggle quick map",
                 };
                 format!(
                     "{}: {}",

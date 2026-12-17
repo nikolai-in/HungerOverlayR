@@ -7,6 +7,7 @@ pub enum HotkeyEvent {
     ToggleMarkers,
     SyncJournal,
     ToggleItemPrices,
+    ToggleQuickMap,
 }
 
 /// Win32 MOD_* modifier bits (as stored in prefs / passed to RegisterHotKey).
@@ -65,6 +66,8 @@ pub fn modifiers_from_vks(down: &[u16]) -> u32 {
 /// Display name for a virtual-key code ("H", "F5", "Space", "VK2E"...).
 pub fn vk_name(vk: u32) -> String {
     match vk {
+        0x05 => "Mouse 4".to_string(),
+        0x06 => "Mouse 5".to_string(),
         0x08 => "Backspace".to_string(),
         0x09 => "Tab".to_string(),
         0x0D => "Enter".to_string(),
@@ -192,12 +195,13 @@ mod native {
 
     use super::{chord_name, EventLoopProxy, HotkeyEvent, KeyBind, PlatformEvent, Window};
 
-    const HOTKEY_IDS: [(i32, HotkeyEvent); 5] = [
+    const HOTKEY_IDS: [(i32, HotkeyEvent); 6] = [
         (1, HotkeyEvent::ToggleOverlay),
         (2, HotkeyEvent::ToggleClickThrough),
         (3, HotkeyEvent::ToggleMarkers),
         (4, HotkeyEvent::SyncJournal),
         (5, HotkeyEvent::ToggleItemPrices),
+        (6, HotkeyEvent::ToggleQuickMap),
     ];
 
     fn hotkey_id(event: HotkeyEvent) -> i32 {
@@ -282,9 +286,11 @@ mod native {
         }
     }
 
-    /// Currently-down virtual-key codes (for bind capture in the UI).
+    /// Currently-down virtual-key codes (for bind capture in the UI;
+    /// includes mouse buttons so the quick-map hold key can be
+    /// Mouse 4/5 — chord capture filters those out).
     pub fn pressed_vks() -> Vec<u16> {
-        (0x08..=0xFE)
+        (0x01..=0xFE)
             .filter(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0)
             .collect()
     }
