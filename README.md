@@ -12,7 +12,7 @@ The native app now loads the existing local `data/db.json` and provides:
 - Local quest done/pin controls and Items-to-Keep counts with editable carried stock.
 - An interactive Map tab (quest markers, gold Map Pins, per-item pin/hide, drop-chance filter, zoom/pan) plus live in-game map tracking that places the same markers over the game's own map screen.
 - Persistent local preferences, window bounds, font scale, and opacity.
-- Resizable `300×360` minimum native overlay window with no fixed maximum size.
+- Resizable windows with per-window minimum sizes (the launcher auto-fits its height to its content); no fixed maximum size.
 - Transparent, borderless, always-on-top native panel that can be dragged by its header and resized from its borders/corners.
 - Windows global shortcuts (editable in Settings → Key binds; defaults `Ctrl+Shift+H` show/hide and `Ctrl+Shift+L` mouse click-through).
 - Exact-title game-window discovery for the Settings status view.
@@ -21,6 +21,10 @@ The native app now loads the existing local `data/db.json` and provides:
 - Live in-game markers: `windows-capture` frames run through the icon recogniser, and Keep
   badges are drawn on a second transparent, click-through, always-on-top window over the
   primary display. Markers are suppressed while the game window is not in front.
+- Pinnable windows: pinned views stay on screen while the overlay is hidden (under a
+  separate pinned opacity, click-through), and a pinned Map sheds its chrome into a loose
+  borderless picture of the map and markers. The press-and-hold/toggle quick map shows
+  the same picture. A tray icon toggles visibility.
 
 Core Rust modules also cover map-response indexing, map/quest spot data, item icon recognition,
 Journal text matching, Windows OCR integration, live Windows frame capture, marker state, and
@@ -29,6 +33,26 @@ performance validation, and Windows release packaging (zip/exe + in-app self-upd
 
 The intended safety model stays the same as the original: an ordinary topmost window, no process
 injection, no DLL loading into the game, and no game-memory reads.
+
+## Screenshots
+
+Captured during video test runs (fullscreen playback of the recordings with the live
+marker pipeline running, exactly as over the game):
+
+![Search and launcher over gameplay](docs/screenshots/search-gameplay.png)
+*Catalog search over gameplay, with the launcher menu.*
+
+![Stash item badges](docs/screenshots/stash-badges.png)
+*Live item badges over the stash: sell prices, quest stars, and remaining counts.*
+
+![In-game map markers](docs/screenshots/in-game-map.png)
+*Quest markers, item thumbnails, and pins over the game's own map screen.*
+
+![Map window](docs/screenshots/map-window.png)
+*The Map tab: quest markers and gold pins on the captured map image.*
+
+![Items to Keep](docs/screenshots/keep.png)
+*Items-to-Keep list with carried-stock counters.*
 
 ## Run
 

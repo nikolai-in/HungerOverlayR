@@ -5,6 +5,56 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.8.0] - 2026-12-17
+
+### Features
+
+- Launcher auto-fit height, window minimums, centred glyphs, small-button fix\n\nLauncher redesigned as a compact menu: no section heading,\nleft-aligned icon+label buttons, Debug/Exit row aligned the\nsame way, version bottom-right. Its height auto-fits the\nmeasured content height every frame (width stays resizable),\nso no empty space is reserved below the buttons any more \n(saved 480px-tall bounds shrink to ~191px).\n\nEvery window gets a minimum size (300x220 generic, 340x280\nDetail, 520x460 Map, launcher width floor), enforced both as\nthe requested size and as resize constraints \n tiny saved bounds clamp up instead of opening unusably small.\n\nTitle glyphs: drawn at 1.15x centred in the reserved slot\nand vertically in the title bar (was 1.4x, off-centre). The\nFA thumbtack pin is centred in its 20x20 box both axes.\n\nSearch/Keep/Teach inputs and the Search category + character\npickers now span the full window width (set_next_item_width),\nremoving the dead space where their labels used to be.\nRemaining Segoe glyphs in row buttons replaced with FA\n(star, gear).\n\nSmall buttons (stock -/+/, Open, toolbar, row actions) now\nuse an explicit height with centred text alignment via a\nsmall_btn helper; ImGui's small_button rendered its text\nnoticeably low in the frame. ([`d2710bb`](https://github.com/nikolai-in/HungerOverlayR/commit/d2710bb8bbb7c77a98908919530127c4f91d62da))
+
+- Launcher/map cleanup: FA icons, no shadows, pinned opacity, map redesign ([`ed53b04`](https://github.com/nikolai-in/HungerOverlayR/commit/ed53b0439b7146e190c4e3a188cb354bd17afe89))
+
+- Make canvas rate and capture rate settings ([`02a535e`](https://github.com/nikolai-in/HungerOverlayR/commit/02a535ee297cbc925a18a3925dc65ea214ae1a4e))
+
+
+### Bug Fixes
+
+- Fix main-loop busy spin: throttle redraw requests to 16 ms ([`aa8a11a`](https://github.com/nikolai-in/HungerOverlayR/commit/aa8a11ab1ff1228796abe0c47d59b3a3e740c931))
+
+
+### Other
+
+- Release v0.8.0: README screenshots, version bump ([`be15c0b`](https://github.com/nikolai-in/HungerOverlayR/commit/be15c0b03fbfda14503d003bc2b1f4640b7a680f))
+
+- Quick map uses the loose picture; title-bar-only dragging; zoom floor 100% ([`f9b0fb2`](https://github.com/nikolai-in/HungerOverlayR/commit/f9b0fb2e77b6355019acac67cad42acc96808c04))
+
+- Pinned map becomes a loose picture while hidden ([`3beae56`](https://github.com/nikolai-in/HungerOverlayR/commit/3beae56af7f500a52d8e8096c1c56d5554c2622f))
+
+- Remove window collapse arrow from title bars ([`a096344`](https://github.com/nikolai-in/HungerOverlayR/commit/a0963440dd8da31c1fcc38c218f862525b0cb90f))
+
+- Panic guard, quick-map persistence, surface robustness, thread CPU, app icon, launcher/map redesign ([`cb5570b`](https://github.com/nikolai-in/HungerOverlayR/commit/cb5570bef81f693560e379a4ef31c82d8cbf4574))
+
+- Panic guard, quick-map persistence, surface robustness, thread CPU, app icon ([`c637f6b`](https://github.com/nikolai-in/HungerOverlayR/commit/c637f6bac52ffa5ca90035a47361fe1d7a3562ca))
+
+- Tray icon, Alt+1..7 view toggles, Debug sparklines ([`7a10c07`](https://github.com/nikolai-in/HungerOverlayR/commit/7a10c07b7109e53ba0e268e715fde592e87285e6))
+
+- Region-gated capture forwarding: skip full-frame copies when closed ([`fe9cd02`](https://github.com/nikolai-in/HungerOverlayR/commit/fe9cd0227642cea9d28bd724410b0697e4bdb621))
+
+- Canvas follows the game's monitor; skip static repaints ([`8738aa0`](https://github.com/nikolai-in/HungerOverlayR/commit/8738aa06bbbb0dc710afba5d0b26cda77bc4c3dd))
+
+- Single-instance guard + file logging with Debug log tail ([`eb41ada`](https://github.com/nikolai-in/HungerOverlayR/commit/eb41ada58f8bbf8cf48e1cdc1f1b0895438688ee))
+
+- Trim idle CPU: adaptive redraw rate, generation-gated marker clones, 10 fps capture forward ([`1669a96`](https://github.com/nikolai-in/HungerOverlayR/commit/1669a960491bc62158d11e6b0053b84ff3de0ae5))
+
+- Pin windows, accent themes, launcher floor + game status, Debug window ([`1a8d7c7`](https://github.com/nikolai-in/HungerOverlayR/commit/1a8d7c7e33470e45823e2aea5295c7818a0c51f9))
+
+- Decorated windows + redesigned launcher (status dashboard) ([`32889d9`](https://github.com/nikolai-in/HungerOverlayR/commit/32889d9426c63ab48a1d22e28adefee2a04d4290))
+
+- Canvas windows: floating per-view windows in one fullscreen overlay surface ([`ef09bdf`](https://github.com/nikolai-in/HungerOverlayR/commit/ef09bdffaeb0c12ddc297fafa099efa594a105d4))
+
+- Separate OS windows per view (launcher + Search/Quests/Keep/Map/Teach/Settings/Detail) ([`4f23e69`](https://github.com/nikolai-in/HungerOverlayR/commit/4f23e69207ddf495548f2155d5da67bd9910fc91))
+
+- Quick map: press-and-hold (or toggle) large map overlay ([`3e74259`](https://github.com/nikolai-in/HungerOverlayR/commit/3e7425908553aaf7339362de7d663ad8e935e97c))
+
 ## [v0.7.0] - 2026-12-16
 
 ### Features
