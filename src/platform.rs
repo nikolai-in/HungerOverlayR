@@ -259,7 +259,8 @@ mod native {
     use raw_window_handle::HasWindowHandle;
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, SIZE,
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
+            POINT, SIZE, WPARAM,
         },
         Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
@@ -268,20 +269,30 @@ mod native {
         },
         System::{
             Console::{SetStdHandle, STD_ERROR_HANDLE},
+            LibraryLoader::GetModuleHandleW,
             Threading::{CreateMutexW, GetCurrentThreadId},
         },
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
             },
+            Shell::{
+                Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+                NIM_SETVERSION, NOTIFYICONDATAW,
+            },
             WindowsAndMessaging::{
-                EnumWindows, FindWindowW, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-                GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, MessageBoxW,
-                PeekMessageW, PostThreadMessageW, SetForegroundWindow, SetWindowLongPtrW,
-                SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST,
-                MB_ICONINFORMATION, MB_OK, MSG, PM_NOREMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, ULW_ALPHA, WM_HOTKEY, WM_QUIT, WM_USER,
-                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+                DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetMessageW,
+                GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
+                IsWindowVisible, LoadIconW, MessageBoxW, PeekMessageW, PostMessageW,
+                PostQuitMessage, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
+                SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow,
+                GWLP_USERDATA, GWL_EXSTYLE, HWND_MESSAGE, HWND_TOPMOST, IDI_APPLICATION,
+                MB_ICONINFORMATION, MB_OK, MF_STRING, MSG, PM_NOREMOVE, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, TPM_NONOTIFY, TPM_RETURNCMD,
+                TPM_RIGHTBUTTON, ULW_ALPHA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_QUIT,
+                WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TRANSPARENT,
             },
         },
     };
@@ -1002,10 +1013,175 @@ mod native {
         }
         Some(handle as usize)
     }
+
+    const TRAY_CALLBACK: u32 = WM_USER + 1;
+    const TRAY_MENU_TOGGLE: usize = 1001;
+    const TRAY_MENU_EXIT: usize = 1002;
+
+    /// Spawn the tray icon thread: a message-only window owning a
+    /// notify icon. Left-click toggles overlay visibility,
+    /// right-click opens a small menu (Show/Hide, Exit). Events
+    /// ride the same proxy as hotkeys.
+    pub fn start_tray(proxy: EventLoopProxy<PlatformEvent>) -> JoinHandle<()> {
+        thread::spawn(move || tray_thread(proxy))
+    }
+
+    unsafe extern "system" fn tray_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> windows_sys::Win32::Foundation::LRESULT {
+        match msg {
+            TRAY_CALLBACK => {
+                let proxy = unsafe {
+                    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                    if p == 0 {
+                        null_mut()
+                    } else {
+                        p as *mut EventLoopProxy<PlatformEvent>
+                    }
+                };
+                match lparam as u32 {
+                    WM_LBUTTONUP => {
+                        if !proxy.is_null() {
+                            let _ = unsafe { &*proxy }.send_event(PlatformEvent::TrayToggle);
+                        }
+                    }
+                    WM_RBUTTONUP => {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        unsafe {
+                            let _ = GetCursorPos(&mut pt);
+                            // Required so the popup dismisses correctly.
+                            let _ = SetForegroundWindow(hwnd);
+                            let menu = CreatePopupMenu();
+                            if !menu.is_null() {
+                                let label: Vec<u16> =
+                                    "Show/Hide overlay\0".encode_utf16().collect();
+                                let _ =
+                                    AppendMenuW(menu, MF_STRING, TRAY_MENU_TOGGLE, label.as_ptr());
+                                let exit_label: Vec<u16> = "Exit\0".encode_utf16().collect();
+                                let _ = AppendMenuW(
+                                    menu,
+                                    MF_STRING,
+                                    TRAY_MENU_EXIT,
+                                    exit_label.as_ptr(),
+                                );
+                                let cmd = TrackPopupMenu(
+                                    menu,
+                                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                    pt.x,
+                                    pt.y,
+                                    0,
+                                    hwnd,
+                                    null_mut(),
+                                );
+                                let _ = DestroyMenu(menu);
+                                let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+                                if !proxy.is_null() {
+                                    let proxy_ref = &*proxy;
+                                    match cmd as usize {
+                                        TRAY_MENU_TOGGLE => {
+                                            let _ = proxy_ref.send_event(PlatformEvent::TrayToggle);
+                                        }
+                                        TRAY_MENU_EXIT => {
+                                            let _ = proxy_ref.send_event(PlatformEvent::TrayExit);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                0
+            }
+            WM_DESTROY => {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn tray_thread(proxy: EventLoopProxy<PlatformEvent>) {
+        unsafe {
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+            let hinstance: HINSTANCE = GetModuleHandleW(null_mut());
+            let class_name: Vec<u16> = "HungerOverlayTrayWindow\0".encode_utf16().collect();
+            let mut wc = WNDCLASSW::default();
+            wc.lpfnWndProc = Some(tray_wndproc);
+            wc.hInstance = hinstance;
+            wc.lpszClassName = class_name.as_ptr();
+            if RegisterClassW(&wc) == 0 {
+                return;
+            }
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                hinstance,
+                null_mut(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            // Leak the proxy into the window's user data for the
+            // thread's lifetime (the thread is process-lifetime).
+            let proxy_box = Box::new(proxy);
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                Box::leak(proxy_box) as *mut EventLoopProxy<PlatformEvent> as isize,
+            );
+            let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+            data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            data.hWnd = hwnd;
+            data.uID = 1;
+            data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            data.uCallbackMessage = TRAY_CALLBACK;
+            data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            for (ch, slot) in "HUNGER Overlay".encode_utf16().zip(data.szTip.iter_mut()) {
+                *slot = ch;
+            }
+            if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+                eprintln!(
+                    "Tray icon install failed (GetLastError={:?})",
+                    GetLastError()
+                );
+                return;
+            }
+            // NOTIFYICON_VERSION_4: callback lparam carries the
+            // mouse message, wparam the icon id.
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            eprintln!("Tray icon installed.");
+            loop {
+                let result = GetMessageW(&mut msg, null_mut(), 0, 0);
+                if result <= 0 {
+                    break;
+                }
+                let _ = DispatchMessageW(&msg);
+            }
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod native {
+    use std::thread::{self, JoinHandle};
+
     use super::{EventLoopProxy, KeyBind, PlatformEvent, Window};
 
     pub struct Hotkeys;
@@ -1086,6 +1262,10 @@ mod native {
     }
 
     pub fn close_handle(_handle: usize) {}
+
+    pub fn start_tray(_proxy: EventLoopProxy<PlatformEvent>) -> JoinHandle<()> {
+        thread::spawn(|| {})
+    }
 }
 
 pub use native::{cursor_screen_pos, pressed_vks, Hotkeys};
@@ -1137,6 +1317,13 @@ pub fn raise_overlay_hwnd(hwnd: usize) -> Result<(), String> {
 
 pub fn find_window_title(title: &str) -> bool {
     native::find_window_title(title)
+}
+
+/// Spawn the system-tray icon thread (left-click toggles overlay
+/// visibility; right-click menu: Show/Hide, Exit). The returned
+/// handle may be dropped (the thread is process-lifetime).
+pub fn start_tray(proxy: EventLoopProxy<PlatformEvent>) -> std::thread::JoinHandle<()> {
+    native::start_tray(proxy)
 }
 
 /// Physical screen rect (x, y, w, h) of the named window, if found.

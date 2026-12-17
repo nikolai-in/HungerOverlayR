@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -656,6 +656,11 @@ pub struct App {
     ui_dirty: bool,
     /// Last-seen updater state tag (see `update_tag_changed`).
     last_update_tag: String,
+    /// Debug sparkline history: canvas frame ms and supervisor
+    /// scan ms (capped at 180 samples each).
+    frame_ms_history: VecDeque<f32>,
+    scan_ms_history: VecDeque<f32>,
+    spark_seen_frames: u64,
 }
 
 impl App {
@@ -765,6 +770,9 @@ impl App {
             ui_hidden: false,
             ui_dirty: false,
             last_update_tag: String::new(),
+            frame_ms_history: VecDeque::new(),
+            scan_ms_history: VecDeque::new(),
+            spark_seen_frames: 0,
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
@@ -782,6 +790,17 @@ impl App {
 
     pub fn take_quit_requested(&mut self) -> bool {
         std::mem::take(&mut self.quit_requested)
+    }
+
+    /// Ask the event loop to exit (tray Exit menu).
+    pub fn request_quit(&mut self) {
+        self.quit_requested = true;
+    }
+
+    /// Toggle a secondary view window (Alt+1..7 in the main loop).
+    pub fn toggle_view(&mut self, kind: ViewKind) {
+        let open = self.view_open(kind);
+        self.set_view_open(kind, !open);
     }
 
     pub fn click_through_enabled(&self) -> bool {
@@ -1339,6 +1358,21 @@ impl App {
     pub fn draw_canvas(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         let _alpha = ui.push_style_var(StyleVar::Alpha(self.opacity()));
         self.ui_rects.clear();
+        // Sparkline history for the Debug window.
+        self.frame_ms_history
+            .push_back((ui.io().delta_time * 1000.0).min(50.0));
+        while self.frame_ms_history.len() > 180 {
+            self.frame_ms_history.pop_front();
+        }
+        let processed = self.live.frames_processed();
+        if processed != self.spark_seen_frames {
+            self.spark_seen_frames = processed;
+            self.scan_ms_history
+                .push_back(self.live.last_scan_ms() as f32);
+            while self.scan_ms_history.len() > 180 {
+                self.scan_ms_history.pop_front();
+            }
+        }
         // Hidden (hide/show hotkey): only pinned windows draw. The
         // OS canvas itself follows `canvas_visible` in main.rs, so
         // with nothing pinned it is not shown at all.
@@ -3731,6 +3765,22 @@ impl App {
                 "Timings: scan {:.1} ms · process {:.1} ms · map {:.1} ms",
                 dbg.last_scan_ms, dbg.last_process_ms, dbg.last_map_ms
             ));
+            if self.frame_ms_history.len() > 4 {
+                let vals: Vec<f32> = self.frame_ms_history.iter().copied().collect();
+                ui.plot_lines("##frame_ms", &vals)
+                    .overlay_text("frame ms")
+                    .graph_size([ui.content_region_avail()[0], 40.0])
+                    .scale_min(0.0)
+                    .build();
+            }
+            if self.scan_ms_history.len() > 4 {
+                let vals: Vec<f32> = self.scan_ms_history.iter().copied().collect();
+                ui.plot_lines("##scan_ms", &vals)
+                    .overlay_text("scan ms")
+                    .graph_size([ui.content_region_avail()[0], 40.0])
+                    .scale_min(0.0)
+                    .build();
+            }
             ui.text(format!(
                 "Published frame: {} badges · {} quest markers · quick map {}",
                 frame.as_ref().map_or(0, |f| f.badges.len()),
@@ -3885,7 +3935,7 @@ impl App {
             let io = ui.io();
             ui.text(format!(
                 "ImGui: {:.1} fps · frame {:.2} ms",
-                io.framerate,
+                io.framerate.min(240.0),
                 io.delta_time * 1000.0
             ));
             ui.text(format!(

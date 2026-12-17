@@ -3,7 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use hunger_overlay_native::{
-    app::App,
+    app::{App, ViewKind},
     platform::{self, HotkeyEvent, PlatformEvent},
 };
 
@@ -61,6 +61,7 @@ fn main() {
     let mut canvas_rect = game_monitor_rect(&window, initial_app.game_window_title());
     apply_logical_rect(&window, canvas_rect);
     let event_proxy = event_loop.create_proxy();
+    let _tray = platform::start_tray(event_proxy.clone());
     let (mut platform, mut imgui) = initialize_imgui(&window);
     let gl = unsafe {
         glow::Context::from_loader_function_cstr(|name| {
@@ -125,6 +126,9 @@ fn main() {
     let mut last_canvas_generation: Option<u64> = None;
     let mut last_mouse_pos: [f32; 2] = [-1.0, -1.0];
     let mut prev_visible = true;
+    // Modifier state as of the last ModifiersChanged event (for
+    // Alt+digit view toggles; live GetAsyncKeyState races keyup).
+    let mut modifiers = winit::keyboard::ModifiersState::empty();
     // Last marker frame handed to the presenter. Skipping unchanged frames
     // avoids a Mesa render + 14MB readback + GDI present 10x/second.
     let mut last_presented_marker_frame: Option<hunger_overlay_native::markers::MarkerFrame> = None;
@@ -218,6 +222,14 @@ fn main() {
                 }
                 Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleQuickMap)) => {
                     app.toggle_quick_map_bind();
+                }
+                Event::UserEvent(PlatformEvent::TrayToggle) => {
+                    app.toggle_ui_hidden();
+                    visible = app.canvas_visible();
+                    window.set_visible(visible);
+                }
+                Event::UserEvent(PlatformEvent::TrayExit) => {
+                    app.request_quit();
                 }
                 Event::AboutToWait => {
                     // Adaptive canvas rate: 60 fps while interacting
@@ -496,9 +508,86 @@ fn main() {
                 } if platform::imgui_mouse_button(button).is_none() => {
                     last_input_at = Instant::now();
                 }
+                Event::WindowEvent {
+                    event: WindowEvent::ModifiersChanged(m),
+                    ..
+                } => {
+                    modifiers = m.state();
+                    last_input_at = Instant::now();
+                }
                 event => {
                     last_input_at = Instant::now();
-                    platform.handle_event(imgui.io_mut(), &window, &event);
+                    // Alt+1..7 toggles view windows (grid order:
+                    // Search, Quests, Keep, Map, Teach, Settings,
+                    // Debug). Consumed before ImGui sees the key.
+                    let mut handled = false;
+                    if let Event::WindowEvent {
+                        event:
+                            WindowEvent::KeyboardInput {
+                                event: key, ..
+                            },
+                        ..
+                    } = &event
+                    {
+                        use winit::event::ElementState;
+                        use winit::keyboard::{Key, KeyCode, NativeKey, PhysicalKey};
+                        if key.state == ElementState::Pressed
+                            && modifiers.contains(winit::keyboard::ModifiersState::ALT)
+                        {
+                            let from_code = |digit: u8| match digit {
+                                1 => Some(ViewKind::Search),
+                                2 => Some(ViewKind::Quests),
+                                3 => Some(ViewKind::Keep),
+                                4 => Some(ViewKind::Map),
+                                5 => Some(ViewKind::Teach),
+                                6 => Some(ViewKind::Settings),
+                                7 => Some(ViewKind::Debug),
+                                _ => None,
+                            };
+                            let from_vk = |vk: u32| {
+                                if (0x31..=0x37).contains(&vk) {
+                                    from_code((vk - 0x30) as u8)
+                                } else {
+                                    None
+                                }
+                            };
+                            let kind = match key.physical_key {
+                                PhysicalKey::Code(KeyCode::Digit1)
+                                | PhysicalKey::Code(KeyCode::Numpad1) => from_code(1),
+                                PhysicalKey::Code(KeyCode::Digit2)
+                                | PhysicalKey::Code(KeyCode::Numpad2) => from_code(2),
+                                PhysicalKey::Code(KeyCode::Digit3)
+                                | PhysicalKey::Code(KeyCode::Numpad3) => from_code(3),
+                                PhysicalKey::Code(KeyCode::Digit4)
+                                | PhysicalKey::Code(KeyCode::Numpad4) => from_code(4),
+                                PhysicalKey::Code(KeyCode::Digit5)
+                                | PhysicalKey::Code(KeyCode::Numpad5) => from_code(5),
+                                PhysicalKey::Code(KeyCode::Digit6)
+                                | PhysicalKey::Code(KeyCode::Numpad6) => from_code(6),
+                                PhysicalKey::Code(KeyCode::Digit7)
+                                | PhysicalKey::Code(KeyCode::Numpad7) => from_code(7),
+                                // No scan code (synthetic/keybd_event
+                                // chords): fall through to the logical
+                                // key, which carries the VK code.
+                                _ => match &key.logical_key {
+                                    Key::Character(c) => {
+                                        c.parse::<u8>().ok().and_then(from_code)
+                                    }
+                                    Key::Unidentified(NativeKey::Windows(vk)) => {
+                                        from_vk(u32::from(*vk))
+                                    }
+                                    _ => None,
+                                },
+                            };
+                            if let Some(kind) = kind {
+                                app.toggle_view(kind);
+                                handled = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        platform.handle_event(imgui.io_mut(), &window, &event);
+                    }
                 }
             }
         })

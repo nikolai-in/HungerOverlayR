@@ -461,6 +461,21 @@ impl LiveCapture {
             .clone()
     }
 
+    /// Cheap counters for sparkline history (no full clone).
+    pub fn frames_processed(&self) -> u64 {
+        self.debug
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frames_processed
+    }
+
+    pub fn last_scan_ms(&self) -> f64 {
+        self.debug
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_scan_ms
+    }
+
     /// Latest diagnostics snapshot for the Debug window.
     pub fn debug_stats(&self) -> DebugStats {
         self.debug.lock().unwrap_or_else(|e| e.into_inner()).clone()
