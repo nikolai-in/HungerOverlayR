@@ -159,6 +159,39 @@ pub fn log_file_path() -> Option<&'static std::path::Path> {
     LOG_PATH.get().map(|p| p.as_path())
 }
 
+static THREAD_NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, String>>> =
+    std::sync::OnceLock::new();
+
+/// Name the current thread for the Debug window's per-thread CPU
+/// readout (call at thread entry; main thread included).
+pub fn register_thread_name(name: &str) {
+    let tid = native::current_tid();
+    if tid == 0 {
+        return;
+    }
+    let map = THREAD_NAMES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut m) = map.lock() {
+        m.insert(tid, name.to_string());
+    }
+}
+
+/// Registry name for a thread id ("thread {tid}" when unnamed).
+pub fn thread_name(tid: u32) -> String {
+    if let Some(map) = THREAD_NAMES.get() {
+        if let Ok(m) = map.lock() {
+            if let Some(name) = m.get(&tid) {
+                return name.clone();
+            }
+        }
+    }
+    format!("thread {tid}")
+}
+
+/// Per-thread CPU seconds for this process: (os tid, cpu seconds).
+pub fn thread_cpu_times() -> Vec<(u32, f64)> {
+    native::thread_cpu_times()
+}
+
 /// Redirect stderr to `<settings dir>/overlay.log` (rotated to
 /// `.old` past 512 KB) and chain a panic hook into it. The binary
 /// is GUI-subsystem, so without this every `eprintln!` diagnostic
@@ -259,8 +292,8 @@ mod native {
     use raw_window_handle::HasWindowHandle;
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
-            POINT, SIZE, WPARAM,
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HINSTANCE, HWND,
+            LPARAM, POINT, SIZE, WPARAM,
         },
         Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
@@ -269,8 +302,14 @@ mod native {
         },
         System::{
             Console::{SetStdHandle, STD_ERROR_HANDLE},
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD,
+                THREADENTRY32,
+            },
             LibraryLoader::GetModuleHandleW,
-            Threading::{CreateMutexW, GetCurrentThreadId},
+            Threading::{
+                CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, GetThreadTimes, OpenThread,
+            },
         },
         UI::{
             Input::KeyboardAndMouse::{
@@ -451,6 +490,7 @@ mod native {
         initial: Vec<KeyBind>,
         failures: Arc<Mutex<Vec<String>>>,
     ) {
+        super::register_thread_name("hotkeys");
         let thread_id = unsafe { GetCurrentThreadId() };
         let mut msg = MSG::default();
         unsafe {
@@ -1108,6 +1148,7 @@ mod native {
     }
 
     fn tray_thread(proxy: EventLoopProxy<PlatformEvent>) {
+        super::register_thread_name("tray");
         unsafe {
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
@@ -1151,7 +1192,13 @@ mod native {
             data.uID = 1;
             data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             data.uCallbackMessage = TRAY_CALLBACK;
-            data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            // Embedded app icon (resource id 1 via winresource);
+            // fall back to the stock application icon.
+            let mut hicon = LoadIconW(hinstance, 1 as *const u16);
+            if hicon.is_null() {
+                hicon = LoadIconW(null_mut(), IDI_APPLICATION);
+            }
+            data.hIcon = hicon;
             for (ch, slot) in "HUNGER Overlay".encode_utf16().zip(data.szTip.iter_mut()) {
                 *slot = ch;
             }
@@ -1175,6 +1222,58 @@ mod native {
             }
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);
         }
+    }
+
+    pub fn current_tid() -> u32 {
+        unsafe { GetCurrentThreadId() }
+    }
+
+    /// (os tid, cpu seconds) for every thread of this process.
+    pub fn thread_cpu_times() -> Vec<(u32, f64)> {
+        let mut out = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap.is_null() || snap == -1isize as HANDLE {
+                return out;
+            }
+            let pid = GetCurrentProcessId();
+            let mut entry = THREADENTRY32 {
+                dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            if Thread32First(snap, &mut entry) != 0 {
+                loop {
+                    if entry.th32OwnerProcessID == pid {
+                        // THREAD_QUERY_LIMITED_INFORMATION (0x0040)
+                        // suffices for GetThreadTimes.
+                        let th = OpenThread(0x0040, 0, entry.th32ThreadID);
+                        if !th.is_null() {
+                            let (mut c, mut e, mut k, mut u) = (
+                                FILETIME::default(),
+                                FILETIME::default(),
+                                FILETIME::default(),
+                                FILETIME::default(),
+                            );
+                            if GetThreadTimes(th, &mut c, &mut e, &mut k, &mut u) != 0 {
+                                let to_secs = |f: &FILETIME| {
+                                    ((u64::from(f.dwHighDateTime) << 32)
+                                        | u64::from(f.dwLowDateTime))
+                                        as f64
+                                        / 10_000_000.0
+                                };
+                                out.push((entry.th32ThreadID, to_secs(&k) + to_secs(&u)));
+                            }
+                            let _ = CloseHandle(th);
+                        }
+                    }
+                    if Thread32Next(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        out
     }
 }
 
@@ -1265,6 +1364,14 @@ mod native {
 
     pub fn start_tray(_proxy: EventLoopProxy<PlatformEvent>) -> JoinHandle<()> {
         thread::spawn(|| {})
+    }
+
+    pub fn current_tid() -> u32 {
+        0
+    }
+
+    pub fn thread_cpu_times() -> Vec<(u32, f64)> {
+        Vec::new()
     }
 }
 

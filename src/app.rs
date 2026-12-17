@@ -1,10 +1,10 @@
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use imgui::{
@@ -229,6 +229,16 @@ fn theme_for(accent: &str) -> Theme {
     }
 }
 
+/// Persisted quick-map player position (map slug + map coords),
+/// saved when the in-game map closes and used to seed the quick
+/// map after a restart, before the map is next opened in-game.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuickMapPos {
+    pub slug: String,
+    pub x: f64,
+    pub y: f64,
+}
+
 /// Last `max_lines` lines of the log file (reads only the tail).
 fn log_tail(path: &Path, max_lines: usize) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -365,6 +375,9 @@ struct NativePrefs {
     /// recogniser per second; default 10).
     #[serde(default = "default_capture_fps")]
     capture_fps: u32,
+    /// Last settled quick-map player position (see `QuickMapPos`).
+    #[serde(default)]
+    quick_map_last: Option<QuickMapPos>,
 }
 
 fn default_accent() -> String {
@@ -428,6 +441,7 @@ impl Default for NativePrefs {
             accent: "brass".to_string(),
             canvas_fps_mode: "auto".to_string(),
             capture_fps: 10,
+            quick_map_last: None,
         }
     }
 }
@@ -661,6 +675,11 @@ pub struct App {
     frame_ms_history: VecDeque<f32>,
     scan_ms_history: VecDeque<f32>,
     spark_seen_frames: u64,
+    /// Per-thread CPU sampling for the Debug window (previous
+    /// snapshot, sample time, computed %-of-one-core rows).
+    thread_cpu_prev: Vec<(u32, f64)>,
+    thread_cpu_at: Option<Instant>,
+    thread_cpu_rows: Vec<(String, f64)>,
 }
 
 impl App {
@@ -773,9 +792,16 @@ impl App {
             frame_ms_history: VecDeque::new(),
             scan_ms_history: VecDeque::new(),
             spark_seen_frames: 0,
+            thread_cpu_prev: Vec::new(),
+            thread_cpu_at: None,
+            thread_cpu_rows: Vec::new(),
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
+        if let Some(pos) = &app.prefs.quick_map_last {
+            app.live
+                .seed_map_view(Some((pos.slug.clone(), pos.x, pos.y)));
+        }
         if app.prefs.in_game_markers {
             app.live.enable();
         }
@@ -1048,6 +1074,19 @@ impl App {
     pub fn poll_live(&mut self) {
         if self.prefs.in_game_markers && self.live_badges_dirty {
             self.refresh_live_badges();
+        }
+        // Persist the quick-map position once the in-game map has
+        // closed (settled values only — not on every pan frame).
+        if self.prefs.in_game_markers {
+            if let Some((slug, x, y, map_open)) = self.live.player_pos() {
+                if !map_open {
+                    let cur = Some(QuickMapPos { slug, x, y });
+                    if self.prefs.quick_map_last != cur {
+                        self.prefs.quick_map_last = cur;
+                        self.save_prefs();
+                    }
+                }
+            }
         }
     }
 
@@ -3947,6 +3986,45 @@ impl App {
                 },
                 self.live.capture_fps()
             ));
+            // Per-thread CPU (% of one core), sampled 1/s while
+            // Debug is open.
+            {
+                let now = Instant::now();
+                if self
+                    .thread_cpu_at
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+                {
+                    let cur = crate::platform::thread_cpu_times();
+                    if let Some(prev_at) = self.thread_cpu_at {
+                        let elapsed = now.duration_since(prev_at).as_secs_f64();
+                        if elapsed > 0.0 {
+                            let prev: HashMap<u32, f64> =
+                                self.thread_cpu_prev.iter().copied().collect();
+                            let mut rows: Vec<(String, f64)> = cur
+                                .iter()
+                                .filter_map(|(tid, cpu)| {
+                                    prev.get(tid).map(|p| {
+                                        (
+                                            crate::platform::thread_name(*tid),
+                                            ((cpu - p).max(0.0) / elapsed * 100.0),
+                                        )
+                                    })
+                                })
+                                .collect();
+                            rows.sort_by(|a, b| {
+                                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            rows.truncate(6);
+                            self.thread_cpu_rows = rows;
+                        }
+                    }
+                    self.thread_cpu_prev = cur;
+                    self.thread_cpu_at = Some(now);
+                }
+                for (name, pct) in &self.thread_cpu_rows {
+                    ui.text(format!("{name}: {pct:.0}%"));
+                }
+            }
             ui.text(format!(
                 "Overlay hidden: {} · canvas visible: {}",
                 if self.ui_hidden { "yes" } else { "no" },
@@ -4707,6 +4785,23 @@ mod tests {
         prefs.canvas_fps_mode = "bogus".to_string();
         assert_eq!(prefs.canvas_redraw_ms(true), 16);
         assert_eq!(prefs.canvas_redraw_ms(false), 33);
+    }
+
+    #[test]
+    fn quick_map_position_persists_in_prefs() {
+        let mut prefs = NativePrefs::default();
+        assert!(prefs.quick_map_last.is_none());
+        prefs.quick_map_last = Some(QuickMapPos {
+            slug: "sarlat-farm".to_string(),
+            x: 1234.5,
+            y: -678.25,
+        });
+        let json = serde_json::to_string(&prefs).expect("serialize prefs");
+        let back: NativePrefs = serde_json::from_str(&json).expect("parse prefs");
+        assert_eq!(back.quick_map_last, prefs.quick_map_last);
+        // Old files without the key parse to None.
+        let old: NativePrefs = serde_json::from_str("{}").expect("empty prefs");
+        assert!(old.quick_map_last.is_none());
     }
 
     #[test]

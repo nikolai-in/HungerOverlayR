@@ -97,21 +97,24 @@ impl UiImages {
             let result_tx = result_tx.clone();
             let _ = thread::Builder::new()
                 .name("hunger-overlay-thumbnail".to_string())
-                .spawn(move || loop {
-                    let job = {
-                        let queue = job_rx.lock().unwrap_or_else(|e| e.into_inner());
-                        queue.recv()
-                    };
-                    let Ok((key, file, max_size)) = job else {
-                        break;
-                    };
-                    let result = image::open(&file).ok().map(|img| {
-                        let thumb = img.thumbnail(max_size, max_size).to_rgba8();
-                        let (width, height) = thumb.dimensions();
-                        (thumb.into_raw(), width, height)
-                    });
-                    if result_tx.send((key, result)).is_err() {
-                        break;
+                .spawn(move || {
+                    crate::platform::register_thread_name("thumbnails");
+                    loop {
+                        let job = {
+                            let queue = job_rx.lock().unwrap_or_else(|e| e.into_inner());
+                            queue.recv()
+                        };
+                        let Ok((key, file, max_size)) = job else {
+                            break;
+                        };
+                        let result = image::open(&file).ok().map(|img| {
+                            let thumb = img.thumbnail(max_size, max_size).to_rgba8();
+                            let (width, height) = thumb.dimensions();
+                            (thumb.into_raw(), width, height)
+                        });
+                        if result_tx.send((key, result)).is_err() {
+                            break;
+                        }
                     }
                 });
         }

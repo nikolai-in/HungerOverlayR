@@ -155,6 +155,9 @@ pub enum LiveCaptureCommand {
     /// Re-read the icon index (incl. newly taught icons) and reset the
     /// recogniser cache, after a Teach-tab change.
     ReloadIndex,
+    /// Seed the last-known player position (persisted quick-map
+    /// position from a previous session) before any map is opened.
+    SeedMapView(Option<(String, f64, f64)>),
 }
 
 /// Frame-channel messages (commands travel on their own unbounded channel
@@ -340,6 +343,7 @@ impl LiveCapture {
         thread::Builder::new()
             .name("hunger-overlay-live-capture".to_string())
             .spawn(move || {
+                crate::platform::register_thread_name("capture supervisor");
                 let mut supervisor = Supervisor {
                     title: window_title,
                     learn: LearnStore::new(&data_dir),
@@ -445,6 +449,21 @@ impl LiveCapture {
 
     pub fn reload_index(&mut self) {
         let _ = self.cmd_tx.send(LiveCaptureCommand::ReloadIndex);
+    }
+
+    /// Seed the quick-map player position (persisted from a
+    /// previous session); real detections override it as usual.
+    pub fn seed_map_view(&self, pos: Option<(String, f64, f64)>) {
+        let _ = self.cmd_tx.send(LiveCaptureCommand::SeedMapView(pos));
+    }
+
+    /// Last known player position (slug, x, y, map currently open),
+    /// from the published debug snapshot — cheap, no cell clone.
+    pub fn player_pos(&self) -> Option<(String, f64, f64, bool)> {
+        let d = self.debug.lock().unwrap_or_else(|e| e.into_inner());
+        d.player_slug
+            .clone()
+            .map(|slug| (slug, d.player_x, d.player_y, d.map_open))
     }
 
     pub fn suppress(&mut self, suppressed: bool) {
@@ -717,7 +736,34 @@ impl Supervisor {
                         }
                     }
                     if self.enabled {
-                        self.process_frame(latest);
+                        // A panic in frame processing (vision edge
+                        // cases, bad index data) must not silently
+                        // kill marking for the rest of the session:
+                        // log it, reset the stateful trackers, and
+                        // keep going (they rebuild on next frames).
+                        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.process_frame(latest)
+                        }))
+                        .is_err();
+                        if failed {
+                            eprintln!(
+                                "live capture: frame processing panicked; resetting recognition state"
+                            );
+                            self.recogniser = None;
+                            self.map_tracker = None;
+                            self.inventory_open = false;
+                            self.map_was_open = false;
+                            self.controller
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clear();
+                            self.set_status(
+                                true,
+                                true,
+                                "Recovered from a processing error; recognition restarted",
+                            );
+                            self.publish_debug();
+                        }
                     }
                 }
             }
@@ -782,6 +828,10 @@ impl Supervisor {
                 if self.index.is_some() {
                     self.recogniser = Some(Recogniser::new(600));
                 }
+            }
+            LiveCaptureCommand::SeedMapView(pos) => {
+                self.last_map_view = pos;
+                self.player_candidate = None;
             }
         }
     }
@@ -886,6 +936,8 @@ impl Supervisor {
         // The capture session ended (game closed, window destroyed, or the
         // session was invalidated). Drop the dead control so the retry loop
         // in run() starts a fresh session.
+        self.dbg.map_open = false;
+        self.map_was_open = false;
         self.stop_capture();
         self.last_frame_at = None;
         self.front_candidate = None;
@@ -3094,6 +3146,7 @@ fn run_video_replay(
     stop: Arc<AtomicBool>,
     control: Arc<Mutex<VideoControlInner>>,
 ) {
+    crate::platform::register_thread_name("video replay");
     let ffmpeg = std::env::var_os("FFMPEG").map_or_else(|| PathBuf::from("ffmpeg"), PathBuf::from);
     let fps = env_f64("HUNGER_VIDEO_FPS", 10.0).clamp(1.0, 60.0);
     let speed = env_f64("HUNGER_VIDEO_SPEED", 1.0).clamp(0.1, 8.0);

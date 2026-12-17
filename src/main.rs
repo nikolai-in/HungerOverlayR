@@ -53,10 +53,11 @@ fn main() {
         None => return,
     };
     platform::init_file_logging();
+    platform::register_thread_name("main");
     let initial_app = App::load();
     let initial_font_scale = initial_app.font_scale();
     let initial_bounds = initial_app.saved_bounds();
-    let (event_loop, window, surface, gl_context) = create_window(initial_bounds);
+    let (event_loop, window, mut surface, gl_context, config) = create_window(initial_bounds);
     // Canvas (and marker layer below) follow the game's monitor.
     let mut canvas_rect = game_monitor_rect(&window, initial_app.game_window_title());
     apply_logical_rect(&window, canvas_rect);
@@ -126,6 +127,11 @@ fn main() {
     let mut last_canvas_generation: Option<u64> = None;
     let mut last_mouse_pos: [f32; 2] = [-1.0, -1.0];
     let mut prev_visible = true;
+    // Display size as of the last presented canvas frame (a size
+    // change — startup resize, monitor move — must repaint even
+    // when nothing else changed; the first frames can legitimately
+    // present empty while the surface is still 0-sized).
+    let mut last_canvas_display: [f32; 2] = [0.0, 0.0];
     // Modifier state as of the last ModifiersChanged event (for
     // Alt+digit view toggles; live GetAsyncKeyState races keyup).
     let mut modifiers = winit::keyboard::ModifiersState::empty();
@@ -258,6 +264,7 @@ fn main() {
                         || app.take_ui_dirty()
                         || app.update_tag_changed()
                         || last_canvas_generation != Some(generation)
+                        || imgui.io().display_size != last_canvas_display
                         || app.canvas_always_dynamic()
                         || imgui.io().want_text_input;
                     let delay = if visible {
@@ -387,7 +394,15 @@ fn main() {
                         if visible && dynamic && last_redraw_at.elapsed() >= redraw_interval {
                             window.request_redraw();
                             last_redraw_at = Instant::now();
-                            last_canvas_generation = Some(generation);
+                            // Only consume the generation/display when
+                            // the frame will actually have drawn into a
+                            // real surface (a 0-sized startup frame
+                            // must not freeze the canvas empty).
+                            let disp = imgui.io().display_size;
+                            if disp[0] > 0.0 && disp[1] > 0.0 {
+                                last_canvas_generation = Some(generation);
+                                last_canvas_display = disp;
+                            }
                         }
                     }
                     // Marker jobs are built here on the launcher
@@ -462,6 +477,27 @@ fn main() {
                     }
                     set_display_size_for_window(&mut imgui, &window);
                     let [width, height] = imgui.io().display_size;
+                    // Self-heal surface size: compare against the
+                    // surface's OWN reported size (not a tracked
+                    // guess) — a resize event can be missed or
+                    // coalesced during startup monitor/DPI
+                    // transitions, leaving the surface at its
+                    // initial 360x520 while the window is
+                    // fullscreen; panels then clip outside the
+                    // framebuffer and damage-skipping can freeze
+                    // that empty frame on screen.
+                    let inner = window.inner_size();
+                    if (surface.width() != Some(inner.width)
+                        || surface.height() != Some(inner.height))
+                        && inner.width > 0
+                        && inner.height > 0
+                    {
+                        if let (Some(w), Some(h)) =
+                            (NonZeroU32::new(inner.width), NonZeroU32::new(inner.height))
+                        {
+                            surface.resize(&gl_context, w, h);
+                        }
+                    }
                     unsafe {
                         renderer.gl_context().viewport(
                             0,
@@ -498,7 +534,30 @@ fn main() {
                     if let (Some(width), Some(height)) =
                         (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
                     {
-                        surface.resize(&gl_context, width, height);
+                        // Recreate the surface instead of resizing:
+                        // on this WGL/VM stack resize() can leave the
+                        // swapchain at its initial 360x520 (panels
+                        // clip outside it and damage-skipping then
+                        // freezes the empty frame). A fresh surface
+                        // at the new size always matches the window.
+                        if let Ok(handle) = window.window_handle() {
+                            let attrs = SurfaceAttributesBuilder::<WindowSurface>::new()
+                                .with_srgb(Some(true))
+                                .build(handle.as_raw(), width, height);
+                            match unsafe {
+                                gl_context.display().create_window_surface(&config, &attrs)
+                            } {
+                                Ok(new_surface) => {
+                                    surface = new_surface;
+                                    let _ = gl_context.make_current(&surface);
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "Couldn't recreate canvas surface on resize: {error}"
+                                    );
+                                }
+                            }
+                        }
                     }
                     platform.handle_event(imgui.io_mut(), &window, &event);
                 }
@@ -626,11 +685,28 @@ fn build_gl_window(
         )
         .expect("failed to create native window");
     let window = window.expect("window creation returned no window");
+    // Size the window to the primary monitor BEFORE creating the
+    // GL surface: a swapchain born at the initial small size can
+    // get stuck presenting at that size after later resizes on
+    // some WGL/VM stacks (panels clip outside it). create_window
+    // re-applies the rect (idempotent) and may move us to the
+    // game's monitor, which goes through the resize path.
+    let (_areas, primary) = monitor_areas(&window);
+    apply_logical_rect(&window, primary);
     let raw_window = window
         .window_handle()
         .expect("failed to get native window handle")
         .as_raw();
-    let size = window.inner_size();
+    // NB: compute the surface size from the requested rect, not
+    // window.inner_size() — right after request_inner_size the
+    // cached inner size can still report the initial small size,
+    // and a surface born at that size can get stuck presenting
+    // its initial region even after later resizes.
+    let scale = window.scale_factor().max(0.01);
+    let size = winit::dpi::PhysicalSize::new(
+        (primary.width as f64 * scale).round().max(1.0) as u32,
+        (primary.height as f64 * scale).round().max(1.0) as u32,
+    );
     let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new()
         .with_srgb(Some(true))
         .build(
@@ -693,6 +769,7 @@ fn create_window(
     Window,
     Surface<WindowSurface>,
     PossiblyCurrentContext,
+    glutin::config::Config,
 ) {
     let event_loop = EventLoop::<PlatformEvent>::with_user_event()
         .build()
@@ -731,7 +808,7 @@ fn create_window(
     let _ = saved_bounds;
     apply_logical_rect(&window, primary);
     window.set_resizable(false);
-    (event_loop, window, surface, context)
+    (event_loop, window, surface, context, config)
 }
 
 /// Logical rect of the monitor the named game window sits on
@@ -1319,6 +1396,7 @@ fn spawn_marker_worker(
 ) -> mpsc::SyncSender<MarkerWorkerMsg> {
     let (tx, rx) = mpsc::sync_channel::<MarkerWorkerMsg>(2);
     thread::spawn(move || {
+        platform::register_thread_name("marker presenter");
         let context = match context.make_current(&surface) {
             Ok(context) => context,
             Err(error) => {
