@@ -76,6 +76,21 @@ impl ViewKind {
         }
     }
 
+    /// Title-bar glyph (Segoe UI Symbol ranges registered in
+    /// initialize_imgui cover these blocks).
+    pub fn glyph(&self) -> &'static str {
+        match self {
+            Self::Launcher => "◆",
+            Self::Search => "⌕",
+            Self::Quests => "★",
+            Self::Keep => "⚑",
+            Self::Map => "⌖",
+            Self::Teach => "✎",
+            Self::Settings => "⚙",
+            Self::Detail => "▸",
+        }
+    }
+
     pub fn from_key(key: &str) -> Option<Self> {
         Self::SECONDARY.into_iter().find(|k| k.key() == key)
     }
@@ -1103,7 +1118,32 @@ impl App {
             width: size[0] as i32,
             height: size[1] as i32,
         };
-        ui.window(kind.title())
+        // Drop shadow (previous frame's rect while dragging).
+        let (sx, sy, sw, sh) = self
+            .ui_rects
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, r)| (r.x as f32, r.y as f32, r.width as f32, r.height as f32))
+            .unwrap_or((pos[0], pos[1], size[0], size[1]));
+        ui.get_background_draw_list()
+            .add_rect(
+                [sx + 5.0, sy + 8.0],
+                [sx + sw + 11.0, sy + sh + 16.0],
+                [0.0, 0.0, 0.0, 0.32],
+            )
+            .rounding(10.0)
+            .filled(true)
+            .build();
+        // Brass-accented chrome shared by every window.
+        let _border = ui.push_style_color(StyleColor::Border, [0.45, 0.35, 0.18, 0.85]);
+        let _title_bg = ui.push_style_color(StyleColor::TitleBg, [0.13, 0.11, 0.08, 0.98]);
+        let _title_active = ui.push_style_color(StyleColor::TitleBgActive, [0.30, 0.24, 0.13, 1.0]);
+        let _title_collapsed =
+            ui.push_style_color(StyleColor::TitleBgCollapsed, [0.10, 0.09, 0.07, 0.98]);
+        let _border_size = ui.push_style_var(StyleVar::WindowBorderSize(1.5));
+        let _rounding = ui.push_style_var(StyleVar::WindowRounding(9.0));
+        let mut close_requested = false;
+        ui.window(format!("{} {}##{}", kind.glyph(), kind.title(), kind.key()))
             .position(pos, Condition::FirstUseEver)
             .size(size, Condition::FirstUseEver)
             .flags(WindowFlags::NO_SAVED_SETTINGS)
@@ -1132,6 +1172,62 @@ impl App {
                     ui.separator();
                     ui.text_disabled(message);
                 }
+                // Close ✕ in the title bar + resize grip (manual:
+                // ImGui's title bar has no close button of ours).
+                if kind != ViewKind::Launcher {
+                    let wp = ui.window_pos();
+                    let ws = ui.window_size();
+                    let (x0, y0) = (wp[0] + ws[0] - 26.0, wp[1] + 3.0);
+                    let io = ui.io();
+                    // Geometric hit test PLUS ImGui's own topmost-window
+                    // hover: a purely geometric test also fires for
+                    // windows obscured by another window, so one click
+                    // could close a behind window whose ✕ happened to
+                    // sit under the cursor.
+                    let hovered = io.mouse_pos[0] >= x0
+                        && io.mouse_pos[0] <= x0 + 20.0
+                        && io.mouse_pos[1] >= y0
+                        && io.mouse_pos[1] <= y0 + 20.0
+                        && ui.is_window_hovered();
+                    // Window list (not foreground) so a behind window's
+                    // ✕ is painted over by windows in front of it; the
+                    // clip is reset to the full window rect because the
+                    // default clip is the content region, which would
+                    // hide title-bar art.
+                    let dl = ui.get_window_draw_list();
+                    dl.with_clip_rect(wp, [wp[0] + ws[0], wp[1] + ws[1]], || {
+                        if hovered {
+                            dl.add_rect([x0, y0], [x0 + 20.0, y0 + 20.0], [0.72, 0.30, 0.25, 0.9])
+                                .rounding(4.0)
+                                .filled(true)
+                                .build();
+                        }
+                        let col = if hovered {
+                            [1.0, 0.85, 0.80, 1.0]
+                        } else {
+                            [0.80, 0.72, 0.55, 0.9]
+                        };
+                        dl.add_line([x0 + 5.0, y0 + 5.0], [x0 + 15.0, y0 + 15.0], col)
+                            .thickness(1.5)
+                            .build();
+                        dl.add_line([x0 + 5.0, y0 + 15.0], [x0 + 15.0, y0 + 5.0], col)
+                            .thickness(1.5)
+                            .build();
+                        for i in 0..3 {
+                            let o = i as f32 * 5.0;
+                            dl.add_line(
+                                [wp[0] + ws[0] - 8.0 - o, wp[1] + ws[1] - 8.0],
+                                [wp[0] + ws[0] - 8.0, wp[1] + ws[1] - 8.0 - o],
+                                [1.0, 1.0, 1.0, 0.35],
+                            )
+                            .thickness(1.5)
+                            .build();
+                        }
+                    });
+                    if hovered && ui.is_mouse_clicked(imgui::MouseButton::Left) {
+                        close_requested = true;
+                    }
+                }
                 let wp = ui.window_pos();
                 let ws = ui.window_size();
                 rect = crate::window_bounds::Rect {
@@ -1141,6 +1237,13 @@ impl App {
                     height: ws[1].round() as i32,
                 };
             });
+        if close_requested {
+            if kind == ViewKind::Detail {
+                self.selected = None;
+            } else {
+                self.set_view_open(kind, false);
+            }
+        }
         self.ui_rects.push((kind, rect));
         // Persist moved/resized windows (debounced, not mid-drag).
         let stored = if kind == ViewKind::Launcher {
@@ -1181,37 +1284,140 @@ impl App {
             ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
             ui.separator();
         }
-        // Toggle buttons for the secondary windows. Teach gets a dot
-        // (not the count, which squeezed at minimum width) when its
-        // inbox has crops.
-        for kind in [
+        // Window toggles as a two-column button grid; open windows
+        // get the accent fill. Teach carries a dot (not the count,
+        // which squeezed at minimum width) when its inbox has crops.
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Windows");
+        let teach_pending = !self.learn.inbox().is_empty();
+        let gap = ui.clone_style().item_spacing[0];
+        let bw = ((ui.content_region_avail()[0] - gap) / 2.0).max(60.0);
+        for (i, kind) in [
             ViewKind::Search,
             ViewKind::Quests,
             ViewKind::Keep,
             ViewKind::Map,
             ViewKind::Teach,
             ViewKind::Settings,
-        ] {
-            let label = if kind == ViewKind::Teach && !self.learn.inbox().is_empty() {
-                "Teach •".to_string()
+        ]
+        .iter()
+        .enumerate()
+        {
+            let open = self.view_open(*kind);
+            let dot = if *kind == ViewKind::Teach && teach_pending {
+                " •"
             } else {
-                kind.title().to_string()
+                ""
             };
-            let mut open = self.view_open(kind);
-            let changed = ui.checkbox(label, &mut open);
-            if changed {
-                self.set_view_open(kind, open);
+            let label = format!("{} {}{}", kind.glyph(), kind.title(), dot);
+            let _c = ui.push_style_color(
+                StyleColor::Button,
+                if open {
+                    [0.20, 0.39, 0.58, 1.0]
+                } else {
+                    [0.13, 0.16, 0.20, 1.0]
+                },
+            );
+            let _c2 = ui.push_style_color(StyleColor::ButtonActive, [0.16, 0.28, 0.44, 1.0]);
+            let _c3 = ui.push_style_color(StyleColor::ButtonHovered, [0.22, 0.24, 0.28, 1.0]);
+            if ui.button_with_size(label, [bw, 34.0]) {
+                self.set_view_open(*kind, !open);
+            }
+            if i % 2 == 0 {
+                ui.same_line_with_spacing(0.0, gap);
             }
         }
         if self.selected.is_some() {
-            ui.separator();
-            ui.text("Detail window is open");
             if ui.small_button("Close detail") {
                 self.selected = None;
             }
         }
         ui.separator();
-        if ui.button("Exit overlay") {
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "Status");
+        // Markers + quick map state, with inline actions.
+        let markers_on = self.prefs.in_game_markers;
+        ui.text_colored(
+            if markers_on {
+                [0.45, 0.85, 0.45, 1.0]
+            } else {
+                [0.65, 0.65, 0.65, 1.0]
+            },
+            if markers_on {
+                "● Markers on"
+            } else {
+                "● Markers off"
+            },
+        );
+        ui.same_line();
+        if ui.small_button(if markers_on { "Turn off" } else { "Turn on" }) {
+            self.toggle_markers_bind();
+        }
+        let qmode = if self.prefs.quick_map_toggle_mode {
+            "toggle"
+        } else {
+            "hold"
+        };
+        let qkey = if self.prefs.quick_map_hold_vk == 0 {
+            "—".to_string()
+        } else {
+            crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
+        };
+        ui.text(format!("Quick map: {qkey} ({qmode})"));
+        let inbox = self.learn.inbox().len();
+        if inbox > 0 {
+            ui.text(format!("Teach inbox: {inbox} waiting"));
+            ui.same_line();
+            if ui.small_button("Open Teach") {
+                self.set_view_open(ViewKind::Teach, true);
+            }
+        }
+        let syncing = matches!(
+            *self
+                .journal_sync_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            JournalSyncUiState::Running
+        );
+        if ui.button(if syncing {
+            "Syncing…"
+        } else {
+            "Sync Journal"
+        }) && !syncing
+        {
+            self.sync_journal();
+        }
+        if let Some(status) = &self.journal_status {
+            ui.text_disabled(status.clone());
+        }
+        // Update status (same states as Settings → Updates).
+        {
+            let state = self
+                .update_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match &state {
+                UpdateUiState::Available(offer) => {
+                    ui.text_colored(
+                        [0.96, 0.79, 0.4, 1.0],
+                        format!("Update v{} available", offer.version),
+                    );
+                    let offer = offer.clone();
+                    if ui.button("Download update") {
+                        self.download_update(&offer);
+                    }
+                }
+                UpdateUiState::Checking => {
+                    ui.text_disabled("Checking for updates…");
+                }
+                UpdateUiState::Failed(error) => {
+                    ui.text_colored([1.0, 0.55, 0.32, 1.0], format!("Update error: {error}"));
+                }
+                _ => {}
+            }
+        }
+        ui.separator();
+        let avail = ui.content_region_avail()[0].max(60.0);
+        if ui.button_with_size("Exit overlay", [avail, 34.0]) {
             self.quit_requested = true;
         }
         ui.text_disabled("(hide/show hotkey toggles all windows)");

@@ -1889,8 +1889,8 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
                 size_pixels: font_px,
                 config: Some(imgui::FontConfig {
                     glyph_ranges: imgui::FontGlyphRanges::from_slice(&[
-                        0x2013, 0x2014, 0x2022, 0x2022, 0x2265, 0x2265, 0x2605, 0x2605, 0x2713,
-                        0x2713, 0,
+                        0x2013, 0x2014, 0x2022, 0x2022, 0x2190, 0x21FF, 0x2265, 0x2265, 0x2300,
+                        0x23FF, 0x25A0, 0x25FF, 0x2600, 0x26FF, 0x2700, 0x27BF, 0,
                     ]),
                     ..Default::default()
                 }),
