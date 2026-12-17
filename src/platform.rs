@@ -126,6 +126,92 @@ pub fn chord_name(modifiers: u32, vk: u32) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformEvent {
     Hotkey(HotkeyEvent),
+    /// Tray icon left-click: toggle overlay visibility.
+    TrayToggle,
+    /// Tray context-menu Exit.
+    TrayExit,
+}
+
+/// RAII handle for the single-instance mutex (0 = none / non-Windows).
+/// Held for the process lifetime; dropping it releases the mutex.
+pub struct SingleInstanceGuard(usize);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            native::close_handle(self.0);
+        }
+    }
+}
+
+/// Try to become the single running instance. `None` means another
+/// instance already holds the mutex (its window has been brought to
+/// the foreground and the caller should exit).
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    native::acquire_single_instance().map(SingleInstanceGuard)
+}
+
+static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Path of the diagnostic log file (set by `init_file_logging`).
+pub fn log_file_path() -> Option<&'static std::path::Path> {
+    LOG_PATH.get().map(|p| p.as_path())
+}
+
+/// Redirect stderr to `<settings dir>/overlay.log` (rotated to
+/// `.old` past 512 KB) and chain a panic hook into it. The binary
+/// is GUI-subsystem, so without this every `eprintln!` diagnostic
+/// (and panic) vanishes. Must run before any other stderr use so
+/// std's cached handle picks up the file. Fail-open: any error
+/// just leaves stderr as-is.
+pub fn init_file_logging() {
+    let settings = crate::data_dir::settings_file();
+    let Some(dir) = settings.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let path = dir.join("overlay.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 512 * 1024 {
+            let old = dir.join("overlay.log.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&path, &old);
+        }
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let handle = file.as_raw_handle();
+        // Keep the File alive for the process lifetime (leaked on
+        // purpose): the OS handle now backs stderr.
+        let ok = native::redirect_stderr(handle as usize);
+        std::mem::forget(file);
+        if !ok {
+            return;
+        }
+    }
+    #[cfg(not(windows))]
+    drop(file);
+    let _ = LOG_PATH.set(path);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("PANIC: {info}");
+        previous(info);
+    }));
+    eprintln!(
+        "--- HUNGER Overlay v{} started ---",
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 /// Restrict platform mouse input to ImGui's five supported button indices.
@@ -172,22 +258,29 @@ mod native {
 
     use raw_window_handle::HasWindowHandle;
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, POINT, SIZE},
+        Foundation::{
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, SIZE,
+        },
         Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
             SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
             BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
         },
-        System::Threading::GetCurrentThreadId,
+        System::{
+            Console::{SetStdHandle, STD_ERROR_HANDLE},
+            Threading::{CreateMutexW, GetCurrentThreadId},
+        },
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
             },
             WindowsAndMessaging::{
-                EnumWindows, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-                IsWindowVisible, PeekMessageW, PostThreadMessageW, SetWindowLongPtrW, SetWindowPos,
-                UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST, MSG, PM_NOREMOVE, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, WM_HOTKEY, WM_QUIT, WM_USER,
+                EnumWindows, FindWindowW, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+                GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, MessageBoxW,
+                PeekMessageW, PostThreadMessageW, SetForegroundWindow, SetWindowLongPtrW,
+                SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST,
+                MB_ICONINFORMATION, MB_OK, MSG, PM_NOREMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, ULW_ALPHA, WM_HOTKEY, WM_QUIT, WM_USER,
                 WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
             },
         },
@@ -794,6 +887,121 @@ mod native {
         }
         search.found
     }
+
+    /// Physical screen rect (x, y, w, h) of the visible window with
+    /// the given whole title (trimmed, case-insensitive), if any.
+    pub fn find_window_rect(title: &str) -> Option<(i32, i32, i32, i32)> {
+        struct Search {
+            title: Vec<u16>,
+            rect: Option<(i32, i32, i32, i32)>,
+        }
+        unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let search = unsafe { &mut *(lparam as *mut Search) };
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            let len = unsafe { GetWindowTextLengthW(hwnd) };
+            if len <= 0 {
+                return 1;
+            }
+            let mut buffer = vec![0u16; len as usize + 1];
+            let got = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+            if got <= 0 {
+                return 1;
+            }
+            buffer.truncate(got as usize);
+            let candidate = OsString::from_wide(&buffer)
+                .to_string_lossy()
+                .trim()
+                .to_lowercase();
+            let wanted = String::from_utf16_lossy(&search.title)
+                .trim()
+                .to_lowercase();
+            if candidate != wanted {
+                return 1;
+            }
+            let mut rect = windows_sys::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+                return 1;
+            }
+            search.rect = Some((
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            ));
+            0
+        }
+        let mut search = Search {
+            title: title.encode_utf16().collect(),
+            rect: None,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(callback), &mut search as *mut Search as LPARAM);
+        }
+        search.rect
+    }
+
+    pub fn close_handle(handle: usize) {
+        if handle != 0 {
+            unsafe {
+                let _ = CloseHandle(handle as HANDLE);
+            }
+        }
+    }
+
+    /// Point stderr at an open file handle. Returns false on failure.
+    pub fn redirect_stderr(handle: usize) -> bool {
+        unsafe { SetStdHandle(STD_ERROR_HANDLE, handle as HANDLE) != 0 }
+    }
+
+    /// Take the single-instance mutex. `Some(handle)` (0 when the OS
+    /// refused creation — fail open) when we are the instance;
+    /// `None` when another instance already holds it (its window is
+    /// foregrounded and the user informed).
+    pub fn acquire_single_instance() -> Option<usize> {
+        let name: Vec<u16> = "Local\\HungerOverlaySingleInstance\0"
+            .encode_utf16()
+            .collect();
+        let handle = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Some(0);
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let title: Vec<u16> = "HUNGER Overlay\0".encode_utf16().collect();
+                let hwnd = FindWindowW(null_mut(), title.as_ptr());
+                if !hwnd.is_null() {
+                    if IsIconic(hwnd) != 0 {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                let text: Vec<u16> = "HUNGER Overlay is already running."
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let caption: Vec<u16> = "HUNGER Overlay"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let _ = MessageBoxW(
+                    null_mut(),
+                    text.as_ptr(),
+                    caption.as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(handle as usize)
+    }
 }
 
 #[cfg(not(windows))]
@@ -868,6 +1076,16 @@ mod native {
     pub fn find_window_title(_title: &str) -> bool {
         false
     }
+
+    pub fn find_window_rect(_title: &str) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
+    pub fn acquire_single_instance() -> Option<usize> {
+        Some(0)
+    }
+
+    pub fn close_handle(_handle: usize) {}
 }
 
 pub use native::{cursor_screen_pos, pressed_vks, Hotkeys};
@@ -919,6 +1137,11 @@ pub fn raise_overlay_hwnd(hwnd: usize) -> Result<(), String> {
 
 pub fn find_window_title(title: &str) -> bool {
     native::find_window_title(title)
+}
+
+/// Physical screen rect (x, y, w, h) of the named window, if found.
+pub fn find_window_rect(title: &str) -> Option<(i32, i32, i32, i32)> {
+    native::find_window_rect(title)
 }
 
 #[cfg(test)]

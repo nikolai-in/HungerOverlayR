@@ -45,6 +45,14 @@ fn set_display_size_for_window(imgui: &mut Context, window: &Window) {
 }
 
 fn main() {
+    // Single instance first (a second launch foregrounds the
+    // existing overlay and exits), then diagnostics to a log file
+    // (the GUI subsystem drops stderr otherwise).
+    let _single_instance = match platform::acquire_single_instance() {
+        Some(guard) => guard,
+        None => return,
+    };
+    platform::init_file_logging();
     let initial_app = App::load();
     let initial_font_scale = initial_app.font_scale();
     let initial_bounds = initial_app.saved_bounds();

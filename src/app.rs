@@ -229,6 +229,33 @@ fn theme_for(accent: &str) -> Theme {
     }
 }
 
+/// Last `max_lines` lines of the log file (reads only the tail).
+fn log_tail(path: &Path, max_lines: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(64 * 1024);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = String::new();
+    if file.read_to_string(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = buf.lines().map(|l| l.to_string()).collect();
+    if start > 0 {
+        // First line is a fragment from mid-file; drop it.
+        if !lines.is_empty() {
+            lines.remove(0);
+        }
+    }
+    let skip = lines.len().saturating_sub(max_lines);
+    lines.drain(..skip);
+    lines
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct NativePrefs {
@@ -3858,6 +3885,32 @@ impl App {
             if let Some(error) = &self.startup_error {
                 ui.text_colored(theme.heading, "Startup error:");
                 ui.text_wrapped(error.clone());
+            }
+        }
+
+        if ui.collapsing_header("Log", TreeNodeFlags::empty()) {
+            match crate::platform::log_file_path() {
+                Some(path) => {
+                    ui.text_wrapped(format!("Log file: {}", path.display()));
+                    if ui.small_button("Open log folder") {
+                        if let Some(parent) = path.parent() {
+                            let _ = crate::platform::hidden_command("explorer")
+                                .arg(parent)
+                                .spawn();
+                        }
+                    }
+                    let lines = log_tail(path, 40);
+                    if lines.is_empty() {
+                        ui.text_disabled("(log is empty)");
+                    } else {
+                        ui.child_window("debug-log").size([0.0, 180.0]).build(|| {
+                            for line in &lines {
+                                ui.text_disabled(line.clone());
+                            }
+                        });
+                    }
+                }
+                None => ui.text_disabled("File logging is unavailable."),
             }
         }
     }
