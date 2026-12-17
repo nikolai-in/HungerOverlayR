@@ -964,6 +964,17 @@ impl App {
         self.live.visible_frame()
     }
 
+    /// Non-empty visible marker frame without cloning it (polled
+    /// every main-loop wake).
+    pub fn live_marker_nonempty(&self) -> bool {
+        self.live.visible_frame_nonempty()
+    }
+
+    /// Marker frame generation (changes only when the frame does).
+    pub fn live_frame_generation(&self) -> u64 {
+        self.live.frame_generation()
+    }
+
     pub fn live_status(&self) -> crate::live_capture::LiveCaptureStatus {
         self.live.status()
     }

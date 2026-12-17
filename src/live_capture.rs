@@ -375,6 +375,7 @@ impl LiveCapture {
                     controller: thread_controller,
                     dbg: DebugStats::default(),
                     debug_tx: thread_debug,
+                    last_debug_publish: None,
                 };
                 supervisor.run(rx, cmd_rx);
             })
@@ -505,6 +506,26 @@ impl LiveCapture {
         }
     }
 
+    /// Whether a visible frame with any content exists, without
+    /// cloning it (the main loop checks this every wake).
+    pub fn visible_frame_nonempty(&self) -> bool {
+        let controller = self.controller.lock().unwrap_or_else(|e| e.into_inner());
+        controller.enabled()
+            && !controller.suppressed()
+            && controller.frame().is_some_and(|f| {
+                !f.badges.is_empty() || !f.quests.is_empty() || f.quick_map.is_some()
+            })
+    }
+
+    /// Generation of the stored marker frame (see
+    /// `MarkerController::generation`).
+    pub fn frame_generation(&self) -> u64 {
+        self.controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation()
+    }
+
     fn set_status(&mut self, running: bool, game_found: bool, message: impl Into<String>) {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         status.running = running;
@@ -613,6 +634,9 @@ struct Supervisor {
     /// Supervisor-owned debug accumulator, published to `debug_tx`.
     dbg: DebugStats,
     debug_tx: Arc<Mutex<DebugStats>>,
+    /// Last timeout-branch debug publish (throttled to 4/s so an
+    /// idle supervisor doesn't clone the cell list 60×/s).
+    last_debug_publish: Option<Instant>,
 }
 
 impl Supervisor {
@@ -634,7 +658,13 @@ impl Supervisor {
                     if self.enabled {
                         self.check_stall();
                     }
-                    self.publish_debug();
+                    if self
+                        .last_debug_publish
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                    {
+                        self.last_debug_publish = Some(Instant::now());
+                        self.publish_debug();
+                    }
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1345,6 +1375,7 @@ impl Supervisor {
         self.process_frame_inner(frame);
         self.dbg.frames_processed += 1;
         self.dbg.last_process_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.last_debug_publish = Some(Instant::now());
         self.publish_debug();
     }
 
@@ -1973,12 +2004,13 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
     ) -> Result<(), Self::Error> {
         use windows_capture::settings::ColorFormat;
 
-        // Forward at most ~20 frames/s, dropping the rest before any
+        // Forward at most ~10 frames/s, dropping the rest before any
         // copying: at 4K a frame is 33 MB, and the supervisor scans at
-        // most every 100 ms anyway (upstream caps its stream at 5 fps).
-        // 50 ms still bounds map-close detection latency well.
+        // most every 100 ms anyway (upstream caps its stream at 5 fps,
+        // and map tracking places fine at 5 fps in the replay probe).
+        // 100 ms bounds map-close detection latency to one scan tick.
         if let Some(last) = self.last_forward {
-            if last.elapsed() < Duration::from_millis(50) {
+            if last.elapsed() < Duration::from_millis(100) {
                 return Ok(());
             }
         }

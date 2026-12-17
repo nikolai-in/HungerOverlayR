@@ -103,9 +103,17 @@ fn main() {
     // redraw event wakes the loop instantly and resets the deadline
     // — that spun the main thread at a full core, ~165 fps).
     let mut last_redraw_at = Instant::now() - Duration::from_millis(16);
+    // Last canvas input event (mouse/key/wheel/resize): while recent
+    // (or a button is held) the canvas redraws at 60 fps, otherwise
+    // at 30 fps — panel content is static when the player is in the
+    // game, and halving the present rate halves that cost.
+    let mut last_input_at = Instant::now() - Duration::from_secs(10);
     // Last marker frame handed to the presenter. Skipping unchanged frames
     // avoids a Mesa render + 14MB readback + GDI present 10x/second.
     let mut last_presented_marker_frame: Option<hunger_overlay_native::markers::MarkerFrame> = None;
+    // Generation of that frame: lets the tick skip cloning the
+    // marker frame entirely when nothing changed.
+    let mut last_presented_generation: Option<u64> = None;
     let mut marker_worker_dead = false;
     if let Err(error) = platform::set_marker_passthrough(&marker_window) {
         eprintln!("Couldn't make marker window transparent and click-through: {error}");
@@ -195,11 +203,23 @@ fn main() {
                     app.toggle_quick_map_bind();
                 }
                 Event::AboutToWait => {
-                    // While the panel is hidden the marker layer may still be
-                    // up, so stay responsive; only idle slowly when neither
-                    // panel nor markers need updates.
-                    let delay = if visible || marker_visible {
+                    // Adaptive canvas rate: 60 fps while interacting
+                    // (recent input or a button held — dragging,
+                    // typing, scrolling), 30 fps when idle. While the
+                    // panel is hidden the marker layer may still be
+                    // up, so stay responsive at the marker cadence;
+                    // only idle slowly when neither needs updates.
+                    let interacting = imgui.io().mouse_down.iter().any(|d| *d)
+                        || last_input_at.elapsed() < Duration::from_millis(750);
+                    let redraw_interval = if interacting {
                         Duration::from_millis(16)
+                    } else {
+                        Duration::from_millis(33)
+                    };
+                    let delay = if visible {
+                        redraw_interval
+                    } else if marker_visible {
+                        Duration::from_millis(100)
                     } else {
                         Duration::from_secs(2)
                     };
@@ -264,9 +284,7 @@ fn main() {
                     apply_scaled_panel_style(&mut imgui, font_scale);
                     // Markers are independent of panel visibility: hiding the
                     // panel (Ctrl+Shift+H) keeps the marker layer drawing.
-                    let desired_marker_visible = app.live_visible_frame().is_some_and(|f| {
-                        !f.badges.is_empty() || !f.quests.is_empty() || f.quick_map.is_some()
-                    });
+                    let desired_marker_visible = app.live_marker_nonempty();
                     if desired_marker_visible != marker_visible {
                         if desired_marker_visible {
                             // Winit may rewrite cached window styles during
@@ -283,19 +301,22 @@ fn main() {
                             }
                         } else {
                             last_presented_marker_frame = None;
+                            last_presented_generation = None;
                         }
                         marker_visible = desired_marker_visible;
                     }
                     if platform.prepare_frame(imgui.io_mut(), &window).is_ok() {
                         set_display_size_for_window(&mut imgui, &window);
-                        // Throttle redraw requests to 16 ms: when a
-                        // request is skipped, the WaitUntil deadline
-                        // set above is what wakes us next, instead of
-                        // the redraw event waking us instantly and
-                        // resetting the deadline forever (busy spin).
-                        if (visible || marker_visible)
-                            && last_redraw_at.elapsed() >= Duration::from_millis(16)
-                        {
+                        // Throttle redraw requests to the adaptive
+                        // interval: when a request is skipped, the
+                        // WaitUntil deadline set above is what wakes
+                        // us next, instead of the redraw event waking
+                        // us instantly and resetting the deadline
+                        // forever (busy spin). Marker-layer presents
+                        // are built below regardless of canvas
+                        // visibility, so a hidden canvas needs no
+                        // redraw requests at all.
+                        if visible && last_redraw_at.elapsed() >= redraw_interval {
                             window.request_redraw();
                             last_redraw_at = Instant::now();
                         }
@@ -305,7 +326,11 @@ fn main() {
                     // same 100ms present cadence as before.
                     if marker_visible && last_marker_render.elapsed() >= Duration::from_millis(100)
                     {
+                        let generation = app.live_frame_generation();
                         let _ = gl_context.make_current(&surface);
+                        // Skip the clone + full-frame compare when the
+                        // generation says the presented frame is current.
+                        if last_presented_generation != Some(generation) {
                         if let Some(frame) = app.live_visible_frame() {
                             if last_presented_marker_frame.as_ref() != Some(&frame) {
                                 last_marker_render = Instant::now();
@@ -337,6 +362,7 @@ fn main() {
                                     match marker_worker_tx.try_send(MarkerWorkerMsg::Draw(job)) {
                                         Ok(()) => {
                                             last_presented_marker_frame = Some(frame.clone());
+                                            last_presented_generation = Some(generation);
                                         }
                                         Err(mpsc::TrySendError::Full(_)) => {
                                             // Worker behind; retry next tick.
@@ -352,6 +378,7 @@ fn main() {
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -397,6 +424,7 @@ fn main() {
                     event: WindowEvent::Resized(size),
                     ..
                 } => {
+                    last_input_at = Instant::now();
                     if let (Some(width), Some(height)) =
                         (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
                     {
@@ -407,8 +435,13 @@ fn main() {
                 Event::WindowEvent {
                     event: WindowEvent::MouseInput { button, .. },
                     ..
-                } if platform::imgui_mouse_button(button).is_none() => {}
-                event => platform.handle_event(imgui.io_mut(), &window, &event),
+                } if platform::imgui_mouse_button(button).is_none() => {
+                    last_input_at = Instant::now();
+                }
+                event => {
+                    last_input_at = Instant::now();
+                    platform.handle_event(imgui.io_mut(), &window, &event);
+                }
             }
         })
         .expect("winit event loop failed");

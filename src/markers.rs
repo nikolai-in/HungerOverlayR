@@ -235,13 +235,17 @@ pub struct MarkerController {
     enabled: bool,
     suppressed: bool,
     frame: Option<MarkerFrame>,
+    /// Bumped whenever the stored frame actually changes (publish of
+    /// a different frame, clear). Lets the presenter skip cloning
+    /// the frame every tick just to check whether it changed.
+    generation: u64,
 }
 
 impl MarkerController {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-        if !enabled {
-            self.frame = None;
+        if !enabled && self.frame.take().is_some() {
+            self.generation += 1;
         }
     }
 
@@ -263,11 +267,19 @@ impl MarkerController {
         // downstream consumers would only rebuild the same markers.
         if self.enabled && !self.suppressed && self.frame.as_ref() != Some(&frame) {
             self.frame = Some(frame);
+            self.generation += 1;
         }
     }
 
     pub fn clear(&mut self) {
-        self.frame = None;
+        if self.frame.take().is_some() {
+            self.generation += 1;
+        }
+    }
+
+    /// Monotonic counter bumped on every actual frame change.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn frame(&self) -> Option<&MarkerFrame> {
