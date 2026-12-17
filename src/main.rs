@@ -281,7 +281,10 @@ fn main() {
                         } else {
                             Duration::from_millis(50)
                         }
-                    } else if marker_visible {
+                    } else if marker_visible || app.quick_map_active_now() {
+                        // Quick-map picture: poll the hold key at
+                        // 10 Hz so press/release feels responsive
+                        // even with the canvas otherwise hidden.
                         Duration::from_millis(100)
                     } else {
                         Duration::from_secs(2)
@@ -322,7 +325,10 @@ fn main() {
                     // no events to re-enable themselves with).
                     // Pinned windows are display-only while hidden:
                     // the whole canvas ignores the mouse then.
-                    let ignore_cursor = if app.click_through_enabled() || app.ui_hidden() {
+                    let ignore_cursor = if app.click_through_enabled()
+                        || app.ui_hidden()
+                        || app.quick_map_active_now()
+                    {
                         true
                     } else {
                         match platform::cursor_screen_pos() {
@@ -1605,131 +1611,6 @@ fn draw_price_digits(
     x
 }
 
-/// Press-and-hold quick map: dimmed backdrop + large centred map
-/// (crop around the last known player position) with quest/pin
-/// markers, so the player can orient without opening the full map.
-fn draw_quick_map(
-    ui: &imgui::Ui,
-    qm: &hunger_overlay_native::markers::QuickMapFrame,
-    display_size: [f32; 2],
-    draw_list: &imgui::DrawListMut<'_>,
-    mo: f32,
-) {
-    let alpha = qm.opacity.clamp(0.05, 1.0) * mo;
-    // Dim the game behind the map so the parchment reads clearly.
-    draw_list
-        .add_rect([0.0, 0.0], display_size, [0.02, 0.02, 0.03, 0.35 * mo])
-        .filled(true)
-        .build();
-    let size = (display_size[1] * 0.62)
-        .min(display_size[0] * 0.56)
-        .max(180.0);
-    let min = [
-        (display_size[0] - size) / 2.0,
-        (display_size[1] - size) / 2.0,
-    ];
-    let max = [min[0] + size, min[1] + size];
-    draw_list
-        .add_rect(min, max, [0.04, 0.04, 0.05, 0.55 * mo])
-        .rounding(8.0)
-        .filled(true)
-        .build();
-    if let Some((rgba, iw, ih)) = &qm.image_rgba {
-        let slot = marker_image_slot(rgba, *iw, *ih);
-        draw_list.with_clip_rect(min, max, || {
-            draw_list
-                .add_image(
-                    imgui::TextureId::new(MARKER_IMAGE_TEXTURE_BASE + slot),
-                    min,
-                    max,
-                )
-                .col([1.0, 1.0, 1.0, alpha])
-                .build();
-        });
-    } else {
-        draw_list.add_text(
-            [min[0] + 12.0, min[1] + 12.0],
-            [0.9, 0.9, 0.9, alpha],
-            "Map image unavailable",
-        );
-    }
-    let to_box = |mx: f64, my: f64| -> Option<[f32; 2]> {
-        if qm.crop_w <= 0.0 || qm.crop_h <= 0.0 {
-            return None;
-        }
-        let px = min[0] + ((mx - qm.crop_x) / qm.crop_w) as f32 * size;
-        let py = min[1] + ((my - qm.crop_y) / qm.crop_h) as f32 * size;
-        (px >= min[0] && px <= max[0] && py >= min[1] && py <= max[1]).then_some([px, py])
-    };
-    let palette = hunger_overlay_native::quest_markers::PALETTE;
-    let radius = (size / 34.0).clamp(7.0, 16.0);
-    for m in &qm.markers {
-        let Some(p) = to_box(m.x, m.y) else { continue };
-        if m.number <= 0 {
-            draw_list
-                .add_circle(p, radius + 1.5, [0.08, 0.08, 0.08, 0.9 * alpha])
-                .filled(true)
-                .build();
-            draw_list
-                .add_circle(p, radius, with_alpha([0.96, 0.79, 0.4, 1.0], alpha))
-                .filled(true)
-                .build();
-            continue;
-        }
-        let (color, a) = if m.dimmed {
-            ([0.52, 0.52, 0.55, 1.0], alpha * 0.45)
-        } else {
-            (
-                palette[(m.number.max(1) as usize - 1) % palette.len()],
-                alpha,
-            )
-        };
-        draw_list
-            .add_circle(p, radius + 1.5, [0.08, 0.08, 0.08, 0.92 * a])
-            .filled(true)
-            .build();
-        draw_list
-            .add_circle(p, radius, with_alpha(color, a))
-            .filled(true)
-            .build();
-        let number = m.number.to_string();
-        let text_size = ui.calc_text_size(&number);
-        let text_pos = [p[0] - text_size[0] / 2.0, p[1] - text_size[1] / 2.0];
-        draw_list.add_text(
-            [text_pos[0] + 1.0, text_pos[1] + 1.0],
-            [0.0, 0.0, 0.0, 0.85 * a],
-            &number,
-        );
-        draw_list.add_text(text_pos, [1.0, 1.0, 1.0, a], &number);
-    }
-    if let Some((px, py)) = qm.player {
-        if let Some(p) = to_box(px, py) {
-            let r = (size / 40.0).clamp(6.0, 13.0);
-            draw_list
-                .add_circle(p, r + 1.5, [0.08, 0.08, 0.08, 0.9 * alpha])
-                .filled(true)
-                .build();
-            draw_list
-                .add_circle(p, r, [1.0, 1.0, 1.0, alpha])
-                .filled(true)
-                .build();
-        }
-    }
-    draw_list
-        .add_rect(min, max, [0.80, 0.62, 0.36, 0.5 * mo])
-        .rounding(8.0)
-        .thickness(1.5)
-        .build();
-    let title_w = ui.calc_text_size(&qm.title)[0];
-    let title_x = min[0] + (size - title_w) / 2.0;
-    draw_list.add_text(
-        [title_x + 1.0, min[1] + 7.0],
-        [0.0, 0.0, 0.0, 0.7 * alpha],
-        &qm.title,
-    );
-    draw_list.add_text([title_x, min[1] + 6.0], [0.96, 0.79, 0.4, alpha], &qm.title);
-}
-
 fn draw_markers_inner(
     ui: &imgui::Ui,
     frame: &hunger_overlay_native::markers::MarkerFrame,
@@ -1740,9 +1621,6 @@ fn draw_markers_inner(
     let sy = display_size[1] / frame.height as f32;
     let mo = effective_marker_opacity(frame);
     MARKER_FRAME_IMAGES.with(|images| images.borrow_mut().clear());
-    if let Some(qm) = &frame.quick_map {
-        draw_quick_map(ui, qm, display_size, draw_list, mo);
-    }
 
     // Slim badge strip along the cell's bottom edge: a chip only as wide
     // as the quest text (bottom-left). The price is drawn as coloured
@@ -2190,6 +2068,10 @@ fn apply_scaled_panel_style(imgui: &mut Context, scale: f32) {
 fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
     let mut imgui = Context::create();
     imgui.set_ini_filename(None);
+    // Windows move by their title bars only. The default (false)
+    // lets a drag on any empty space move the window — which
+    // fought map panning (dragging the map moved its window).
+    imgui.io_mut().config_windows_move_from_title_bar_only = true;
 
     let mut platform = WinitPlatform::new(&mut imgui);
     platform.attach_window(imgui.io_mut(), window, HiDpiMode::Rounded);

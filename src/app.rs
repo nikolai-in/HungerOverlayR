@@ -682,6 +682,9 @@ pub struct App {
     bindings_dirty: bool,
     /// Quick-map toggle state (toggle mode only; runtime, not saved).
     quick_map_on: bool,
+    /// Quick-map active state last frame (rising-edge detection for
+    /// switching the picture to the player's last map).
+    quick_map_was_active: bool,
     /// Canvas window rects from the last frame (cursor pass-through).
     ui_rects: Vec<(ViewKind, crate::window_bounds::Rect)>,
     last_view_save: Option<std::time::Instant>,
@@ -827,6 +830,7 @@ impl App {
             bind_capture: None,
             bindings_dirty: false,
             quick_map_on: false,
+            quick_map_was_active: false,
             ui_rects: Vec::new(),
             last_view_save: None,
             hotkey_failures: Vec::new(),
@@ -1248,7 +1252,6 @@ impl App {
             legend_position: crate::markers::LegendPosition::from_pref(&self.prefs.legend_position),
             quick_map_hold_vk: self.prefs.quick_map_hold_vk,
             quick_map_on: self.quick_map_on,
-            quick_map_opacity: self.prefs.quick_map_opacity,
             show_marker_images: self.prefs.show_marker_images,
             show_item_prices: self.prefs.show_item_prices,
             prices,
@@ -1422,11 +1425,18 @@ impl App {
         self.ui_hidden = !self.ui_hidden;
     }
 
+    /// Quick-map picture active right now: toggle state (toggle
+    /// mode) or the hold key currently down (hold mode, polled —
+    /// the canvas picture replaces the old marker-window crop).
+    pub fn quick_map_active_now(&self) -> bool {
+        self.quick_map_on || crate::live_capture::quick_hold_down(self.prefs.quick_map_hold_vk)
+    }
+
     /// Whether the fullscreen OS canvas should be visible at all:
-    /// shown normally, and while hidden only if a pinned window
-    /// remains to draw.
+    /// shown normally, while hidden if a pinned window remains to
+    /// draw, and whenever the quick-map picture is active.
     pub fn canvas_visible(&self) -> bool {
-        !self.ui_hidden || self.any_pinned_open()
+        !self.ui_hidden || self.any_pinned_open() || self.quick_map_active_now()
     }
 
     pub fn view_bounds(&self, kind: ViewKind) -> Option<crate::window_bounds::Rect> {
@@ -1486,6 +1496,7 @@ impl App {
         if !hidden || self.view_pinned(ViewKind::Launcher) {
             self.view_window(ui, ViewKind::Launcher, gl, images);
         }
+        let mut map_picture_drawn = false;
         for kind in ViewKind::SECONDARY {
             let open = match kind {
                 ViewKind::Detail => self.selected.is_some(),
@@ -1496,12 +1507,30 @@ impl App {
                 // hidden: just the map picture + markers, floating
                 // where the viewport was (still click-through).
                 if hidden && kind == ViewKind::Map {
-                    self.pinned_map(ui, gl, images);
+                    self.pinned_map(ui, gl, images, false);
+                    map_picture_drawn = true;
                 } else {
                     self.view_window(ui, kind, gl, images);
                 }
             }
         }
+        // Quick map (hold/toggle key): the same loose picture,
+        // replacing the old marker-window crop. On the rising
+        // edge, switch to the player's last known map at fit zoom.
+        let quick_active = self.quick_map_active_now();
+        if quick_active && !map_picture_drawn {
+            if !self.quick_map_was_active {
+                if let Some(pos) = &self.prefs.quick_map_last {
+                    if pos.slug != self.map_selected {
+                        self.map_selected = pos.slug.clone();
+                    }
+                    self.map_zoom = 1.0;
+                    self.map_pan = [0.0, 0.0];
+                }
+            }
+            self.pinned_map(ui, gl, images, true);
+        }
+        self.quick_map_was_active = quick_active;
     }
 
     /// Aspect ratio (w/h) of the currently selected map tab map.
@@ -3031,16 +3060,16 @@ impl App {
             drop(combo);
         }
         drop(_iw);
-        self.map_zoom = self.map_zoom.clamp(0.25, 8.0);
+        self.map_zoom = self.map_zoom.clamp(1.0, 8.0);
         ui.same_line();
         if small_btn(ui, "-##map-zoom-out") {
-            self.map_zoom = (self.map_zoom / 1.25).clamp(0.25, 8.0);
+            self.map_zoom = (self.map_zoom / 1.25).clamp(1.0, 8.0);
         }
         ui.same_line();
         ui.text(format!("{:.0}%", self.map_zoom * 100.0));
         ui.same_line();
         if small_btn(ui, "+##map-zoom-in") {
-            self.map_zoom = (self.map_zoom * 1.25).clamp(0.25, 8.0);
+            self.map_zoom = (self.map_zoom * 1.25).clamp(1.0, 8.0);
         }
         ui.same_line();
         if small_btn(ui, "Fit##map-zoom-fit") {
@@ -3122,6 +3151,7 @@ impl App {
                         });
                         self.draw_map_contents(
                             ui, texture, &entries, &entry_tex, map_w, map_h, origin, avail, true,
+                            None,
                         );
                     });
             }
@@ -3224,7 +3254,9 @@ impl App {
     /// Draws the map image + markers into the given rect.
     /// `interactive` enables drag-pan, wheel zoom, and hover
     /// tooltips (Map window); the pinned-map picture passes
-    /// false and just renders the current framing.
+    /// false and just renders the current framing. `player`
+    /// (map coords) draws the white player dot used by the
+    /// quick-map picture.
     #[allow(clippy::too_many_arguments)]
     fn draw_map_contents(
         &mut self,
@@ -3237,6 +3269,7 @@ impl App {
         origin: [f32; 2],
         avail: [f32; 2],
         interactive: bool,
+        player: Option<(f64, f64)>,
     ) {
         let fit_scale = (avail[0] / map_w).min(avail[1] / map_h);
         let fit_size = [map_w * fit_scale, map_h * fit_scale];
@@ -3264,7 +3297,7 @@ impl App {
             let wheel = ui.io().mouse_wheel;
             if wheel != 0.0 {
                 let old_zoom = self.map_zoom;
-                let new_zoom = (old_zoom * 1.15f32.powf(wheel)).clamp(0.25, 8.0);
+                let new_zoom = (old_zoom * 1.15f32.powf(wheel)).clamp(1.0, 8.0);
                 if (new_zoom - old_zoom).abs() > f32::EPSILON {
                     let rel = [mouse_pos[0] - origin[0], mouse_pos[1] - origin[1]];
                     self.map_pan = [
@@ -3356,6 +3389,27 @@ impl App {
                         hover_text = Some(e.label.clone());
                     }
                 }
+                if let Some((px, py)) = player {
+                    let p = [
+                        img_min[0] + px as f32 / map_w * img_size[0],
+                        img_min[1] + py as f32 / map_h * img_size[1],
+                    ];
+                    if p[0] >= origin[0]
+                        && p[0] <= origin[0] + avail[0]
+                        && p[1] >= origin[1]
+                        && p[1] <= origin[1] + avail[1]
+                    {
+                        let r = (img_size[0] / 40.0).clamp(6.0, 13.0);
+                        draw_list
+                            .add_circle(p, r + 1.5, [0.08, 0.08, 0.08, 0.9])
+                            .filled(true)
+                            .build();
+                        draw_list
+                            .add_circle(p, r, [1.0, 1.0, 1.0, 1.0])
+                            .filled(true)
+                            .build();
+                    }
+                }
             });
         }
         if let Some(text) = hover_text {
@@ -3363,17 +3417,18 @@ impl App {
         }
     }
 
-    /// Pinned map while the overlay is hidden: a loose,
-    /// borderless picture of the map + markers at the rect the
+    /// Loose map picture: shown while hidden+pinned (pinned
+    /// opacity via the global alpha) and on quick-map activation
+    /// (hold/toggle key; its own opacity, plus the player dot).
+    /// A borderless picture of the map + markers at the rect the
     /// viewport occupied when the Map window was shown. No
     /// title bar, toolbar, or frame; still click-through (the
-    /// main loop passes input through while hidden) and dimmed
-    /// by the pinned opacity via the global alpha.
-    fn pinned_map(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+    /// main loop passes input through while hidden/quick-active).
+    fn pinned_map(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages, quick: bool) {
         self.ensure_map_markers();
         // Extract owned data, ending the markers borrow before
         // the &mut self draw below.
-        let (texture, entries, entry_tex, map_w, map_h) = {
+        let (texture, entries, entry_tex, map_w, map_h, player) = {
             let Some(markers) = &self.map_markers else {
                 return;
             };
@@ -3411,7 +3466,13 @@ impl App {
                     }
                 })
                 .collect();
-            (texture, entries, entry_tex, map_w, map_h)
+            let player = self
+                .prefs
+                .quick_map_last
+                .as_ref()
+                .filter(|p| p.slug == slug)
+                .map(|p| (p.x, p.y));
+            (texture, entries, entry_tex, map_w, map_h, player)
         };
         let rect = self
             .map_viewport_rect
@@ -3422,6 +3483,11 @@ impl App {
                 width: 520,
                 height: 440,
             });
+        let _alpha = quick.then(|| {
+            ui.push_style_var(StyleVar::Alpha(
+                self.prefs.quick_map_opacity.clamp(0.4, 1.0),
+            ))
+        });
         let _pad = ui.push_style_var(StyleVar::WindowPadding([0.0, 0.0]));
         let _border = ui.push_style_var(StyleVar::WindowBorderSize(0.0));
         ui.window("##pinned-map")
@@ -3442,7 +3508,7 @@ impl App {
                 let origin = ui.cursor_screen_pos();
                 let avail = ui.content_region_avail();
                 self.draw_map_contents(
-                    ui, texture, &entries, &entry_tex, map_w, map_h, origin, avail, false,
+                    ui, texture, &entries, &entry_tex, map_w, map_h, origin, avail, false, player,
                 );
             });
         self.ui_rects.push((ViewKind::Map, rect));
@@ -4051,10 +4117,8 @@ impl App {
                 "Published frame: {} badges · {} quest markers · quick map {}",
                 frame.as_ref().map_or(0, |f| f.badges.len()),
                 frame.as_ref().map_or(0, |f| f.quests.len()),
-                if frame.as_ref().is_some_and(|f| f.quick_map.is_some()) {
+                if self.quick_map_active_now() {
                     "shown"
-                } else if dbg.quick_map_active {
-                    "active (no frame)"
                 } else {
                     "off"
                 }

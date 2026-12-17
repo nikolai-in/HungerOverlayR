@@ -15,10 +15,7 @@ use std::{
 
 use crate::{
     keep::{badge_for, ItemBadge as KeepItemBadge, MarkerKinds},
-    markers::{
-        BadgeKind, ItemBadge, MarkerController, MarkerFrame, QuestMarker, QuickMapFrame,
-        QuickMapMarker,
-    },
+    markers::{BadgeKind, ItemBadge, MarkerController, MarkerFrame, QuestMarker},
     vision::{
         icon_index::{
             augment_learned, fingerprint_png, load_icon_index, Fingerprint, IconIndex, LearnStore,
@@ -48,8 +45,6 @@ pub struct LiveBadgeConfig {
     pub quick_map_hold_vk: u32,
     /// Quick map toggle state (toggle mode): shown while true.
     pub quick_map_on: bool,
-    /// Quick map opacity (0..1).
-    pub quick_map_opacity: f32,
     pub show_marker_images: bool,
     /// Show sell prices on item badges (and price-only chips on every
     /// recognised item); `prices` maps item path → compact price text.
@@ -386,7 +381,6 @@ impl LiveCapture {
                     last_map_view: None,
                     player_candidate: None,
                     last_player_detect: None,
-                    quickmap_cache: Arc::new(Mutex::new(None)),
                     marker_image_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
                     quest_image_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
                     quest_slug_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -564,9 +558,9 @@ impl LiveCapture {
         let controller = self.controller.lock().unwrap_or_else(|e| e.into_inner());
         controller.enabled()
             && !controller.suppressed()
-            && controller.frame().is_some_and(|f| {
-                !f.badges.is_empty() || !f.quests.is_empty() || f.quick_map.is_some()
-            })
+            && controller
+                .frame()
+                .is_some_and(|f| !f.badges.is_empty() || !f.quests.is_empty())
     }
 
     /// Generation of the stored marker frame (see
@@ -670,8 +664,6 @@ struct Supervisor {
     /// Uncorroborated player-marker candidate (slug, x, y).
     player_candidate: Option<(String, f64, f64)>,
     last_player_detect: Option<Instant>,
-    /// Cached quick-map frame by (map, position bucket, config).
-    quickmap_cache: Arc<Mutex<Option<(String, QuickMapFrame)>>>,
     /// Decoded marker thumbnails by site path (also caches failures):
     /// decoding the same item image on every frame was pure waste.
     marker_image_cache: MarkerImageCache,
@@ -1289,15 +1281,6 @@ impl Supervisor {
                 show_marker_images: inputs.6,
                 marker_opacity: *marker_opacity,
                 legend_position: *legend_position,
-                quick_map: self.build_quick_map(
-                    pinned,
-                    tracked,
-                    done,
-                    pins,
-                    *min_chance,
-                    hidden_items,
-                    obj_done,
-                ),
             });
         let message = if self.video_path.is_some() {
             format!("Video replay · map open · {count} quest markers")
@@ -1308,120 +1291,10 @@ impl Supervisor {
         true
     }
 
-    /// Quick-map content while the hold key is down: cropped map
-    /// texture around the last known player position plus quest/pin
-    /// markers inside it. Cached by (map, position bucket, config).
-    #[allow(clippy::too_many_arguments)]
-    fn build_quick_map(
-        &self,
-        pinned: &[String],
-        tracked: &[String],
-        done: &[String],
-        pins: &[String],
-        min_chance: f64,
-        hidden: &[String],
-        obj_done: &[String],
-    ) -> Option<QuickMapFrame> {
-        let config = self.config.as_ref()?;
-        if !config.quick_map_on && !quick_hold_down(config.quick_map_hold_vk) {
-            return None;
-        }
-        let (slug, player_x, player_y) = self.last_map_view.clone()?;
-        let data = self.map_data.as_ref()?;
-        let map = data.maps.iter().find(|m| m.slug == slug)?;
-        let (map_w, map_h) = (map.w, map.h);
-        let (crop_x, crop_y, side) = quick_crop_rect(map_w, map_h, player_x, player_y)?;
-        let key = format!(
-            "{slug}|{}|{}|{pinned:?}|{tracked:?}|{done:?}|{pins:?}|{hidden:?}|{obj_done:?}|{}",
-            (crop_x / 64.0) as i32,
-            (crop_y / 64.0) as i32,
-            min_chance.to_bits()
-        );
-        {
-            let cache = self
-                .quickmap_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((k, frame)) = &*cache {
-                if *k == key {
-                    return Some(frame.clone());
-                }
-            }
-        }
-        let image_rgba = map.image.as_deref().and_then(|site| {
-            let file = crate::image_path::image_file(&self.data_dir.join("images"), site);
-            let img = image::open(&file).ok()?;
-            let (iw, ih) = (img.width() as f64, img.height() as f64);
-            if iw <= 0.0 || ih <= 0.0 {
-                return None;
-            }
-            let x0 = (crop_x / map_w * iw).max(0.0) as u32;
-            let y0 = (crop_y / map_h * ih).max(0.0) as u32;
-            let cw = ((side / map_w * iw) as u32).clamp(1, img.width().saturating_sub(x0));
-            let ch = ((side / map_h * ih) as u32).clamp(1, img.height().saturating_sub(y0));
-            let thumb = img
-                .crop_imm(x0, y0, cw, ch)
-                .thumbnail(1024, 1024)
-                .to_rgba8();
-            let (w, h) = thumb.dimensions();
-            Some((thumb.into_raw(), w, h))
-        });
-        let mut markers = Vec::new();
-        for g in crate::quest_markers::pinned_for(data, &slug, pins, min_chance, 60.0) {
-            if let Some(item_slug) = g.pin.strip_prefix("item:") {
-                if hidden.iter().any(|h| h == item_slug) {
-                    continue;
-                }
-            }
-            markers.push(QuickMapMarker {
-                x: g.x,
-                y: g.y,
-                number: 0,
-                dimmed: false,
-            });
-        }
-        let numbered = crate::quest_markers::active_quests(Some(data), pinned, tracked, done);
-        for g in
-            crate::quest_markers::markers_for(data, &slug, &numbered, min_chance, 120.0, obj_done)
-        {
-            if !hidden.is_empty() {
-                let label = crate::quest_markers::quest_group_label(data, &g);
-                if let Some(item_slug) =
-                    crate::quest_markers::quest_group_item_slug(data, &g, &label)
-                {
-                    if hidden.iter().any(|h| h == &item_slug) {
-                        continue;
-                    }
-                }
-            }
-            markers.push(QuickMapMarker {
-                x: g.x,
-                y: g.y,
-                number: g.n as i32,
-                dimmed: g.dimmed,
-            });
-        }
-        let frame = QuickMapFrame {
-            title: map.name.clone(),
-            image_rgba,
-            crop_x,
-            crop_y,
-            crop_w: side,
-            crop_h: side,
-            player: Some((player_x, player_y)),
-            markers,
-            opacity: config.quick_map_opacity.clamp(0.05, 1.0),
-        };
-        *self
-            .quickmap_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((key, frame.clone()));
-        Some(frame)
-    }
-
-    /// Publish an otherwise-empty frame carrying only the quick map
-    /// (while held), else clear the marker layer.
-    #[allow(clippy::too_many_arguments)]
+    /// Clear the marker layer. (The quick map no longer travels
+    /// through marker frames: it renders as the canvas loose-map
+    /// picture, driven by the hold/toggle state in the UI loop.)
+    #[allow(clippy::too_many_arguments, unused_variables)]
     fn clear_or_quickmap(
         &self,
         width: i32,
@@ -1434,28 +1307,10 @@ impl Supervisor {
         hidden: &[String],
         obj_done: &[String],
     ) {
-        let (opacity, legends, legend_pos) = self
-            .config
-            .as_ref()
-            .map(|c| (c.marker_opacity, c.show_legends, c.legend_position))
-            .unwrap_or((1.0, true, crate::markers::LegendPosition::Default));
-        let quick_map =
-            self.build_quick_map(pinned, tracked, done, pins, min_chance, hidden, obj_done);
-        let mut ctrl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
-        match quick_map {
-            Some(quick_map) => ctrl.publish(MarkerFrame {
-                width,
-                height,
-                badges: Vec::new(),
-                quests: Vec::new(),
-                show_legends: legends,
-                show_marker_images: false,
-                marker_opacity: opacity,
-                legend_position: legend_pos,
-                quick_map: Some(quick_map),
-            }),
-            None => ctrl.clear(),
-        }
+        self.controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn process_frame(&mut self, frame: OwnedFrame) {
@@ -1991,15 +1846,6 @@ impl Supervisor {
             show_marker_images: config.show_marker_images,
             marker_opacity: config.marker_opacity,
             legend_position: config.legend_position,
-            quick_map: self.build_quick_map(
-                &config.pinned_quests,
-                &config.tracked_quests,
-                &config.done_quests,
-                &config.map_pins,
-                config.min_chance,
-                &config.hidden_items,
-                &config.obj_done,
-            ),
         };
         self.dbg.badges_published = badges.len();
         self.controller
@@ -2551,30 +2397,9 @@ fn crop_cell_png(frame: &OwnedFrame, cell: &RecognisedCell) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// Cursor position in frame coordinates (screen cursor − game window
-/// origin), when inside the captured window.
-/// Square quick-map crop (origin x/y + side, map coords) centred on
-/// the player, clamped inside the map. Side is 42% of the smaller
-/// map dimension.
-fn quick_crop_rect(
-    map_w: f64,
-    map_h: f64,
-    player_x: f64,
-    player_y: f64,
-) -> Option<(f64, f64, f64)> {
-    let side_cap = map_w.min(map_h);
-    if side_cap <= 0.0 {
-        return None;
-    }
-    let side = (side_cap * 0.42).clamp(1.0, side_cap);
-    let crop_x = (player_x - side / 2.0).clamp(0.0, (map_w - side).max(0.0));
-    let crop_y = (player_y - side / 2.0).clamp(0.0, (map_h - side).max(0.0));
-    Some((crop_x, crop_y, side))
-}
-
 /// Whether the quick-map hold key is currently down (polled, so it
 /// works as press-and-hold rather than a registered hotkey toggle).
-fn quick_hold_down(vk: u32) -> bool {
+pub(crate) fn quick_hold_down(vk: u32) -> bool {
     #[cfg(windows)]
     {
         return vk != 0
@@ -3444,16 +3269,6 @@ mod tests {
     }
 
     #[test]
-    fn quick_crop_rect_centres_and_clamps() {
-        let (x, y, side) = quick_crop_rect(4096.0, 4096.0, 2048.0, 2048.0).unwrap();
-        assert!((side - 4096.0 * 0.42).abs() < 0.01);
-        assert!((x - (2048.0 - side / 2.0)).abs() < 0.01);
-        let (x, y, _) = quick_crop_rect(4096.0, 4096.0, 0.0, 0.0).unwrap();
-        assert_eq!((x, y), (0.0, 0.0));
-        assert_eq!(quick_crop_rect(0.0, 100.0, 0.0, 0.0), None);
-    }
-
-    #[test]
     fn player_marker_detection_finds_red_triangle() {
         let (w, h) = (1920usize, 1080usize);
         let mut frame = vec![0u8; w * h * 4];
@@ -3600,7 +3415,6 @@ mod tests {
             show_marker_images: false,
             marker_opacity: 1.0,
             legend_position: Default::default(),
-            quick_map: None,
         });
         drop(controller);
         assert!(live.visible_frame().is_some());

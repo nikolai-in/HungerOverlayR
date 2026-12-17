@@ -144,7 +144,6 @@ mod tests {
             show_marker_images: false,
             marker_opacity: 1.0,
             legend_position: Default::default(),
-            quick_map: None,
         };
         let surface = InGameMarkerWindow::new(frame, (0, 0, 1920, 1080));
         assert_eq!(surface.bounds(), (0, 0, 1920, 1080));

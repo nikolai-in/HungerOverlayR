@@ -159,42 +159,6 @@ pub struct MarkerFrame {
     /// Legend anchor corner(s), from Settings.
     #[serde(default)]
     pub legend_position: LegendPosition,
-    /// Hold-key quick map overlay, when active.
-    #[serde(default)]
-    pub quick_map: Option<QuickMapFrame>,
-}
-
-/// One marker on the quick map, in map-image coordinates.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct QuickMapMarker {
-    pub x: f64,
-    pub y: f64,
-    /// Quest number (0 = gold map pin).
-    pub number: i32,
-    /// Upcoming-stage spot: drawn grayed/translucent.
-    pub dimmed: bool,
-}
-
-/// Press-and-hold quick map: a large map view over the game without
-/// opening the in-game map. Built by the supervisor from the last
-/// tracked map view (player position from the red triangle marker,
-/// or the fresh-open centre estimate as fallback).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct QuickMapFrame {
-    pub title: String,
-    /// Cropped map texture (downscaled), if the map image decoded.
-    pub image_rgba: Option<(Vec<u8>, u32, u32)>,
-    /// Crop rect in map-image coordinates.
-    pub crop_x: f64,
-    pub crop_y: f64,
-    pub crop_w: f64,
-    pub crop_h: f64,
-    /// Player position in map-image coordinates, when known.
-    pub player: Option<(f64, f64)>,
-    pub markers: Vec<QuickMapMarker>,
-    /// Quick-map opacity (0..1) from Settings.
-    #[serde(default = "default_one")]
-    pub opacity: f32,
 }
 
 fn default_true() -> bool {
@@ -216,7 +180,6 @@ impl Default for MarkerFrame {
             show_marker_images: false,
             marker_opacity: 1.0,
             legend_position: LegendPosition::Default,
-            quick_map: None,
         }
     }
 }
@@ -371,7 +334,6 @@ mod tests {
             show_marker_images: false,
             marker_opacity: 1.0,
             legend_position: LegendPosition::TopRight,
-            quick_map: None,
         });
         assert_eq!(controller.kind(), MarkerLayerKind::BadgesAndQuests);
         controller.suppress(true);
