@@ -484,6 +484,9 @@ pub struct App {
     bindings_dirty: bool,
     /// Quick-map toggle state (toggle mode only; runtime, not saved).
     quick_map_on: bool,
+    /// Canvas window rects from the last frame (cursor pass-through).
+    ui_rects: Vec<(ViewKind, crate::window_bounds::Rect)>,
+    last_view_save: Option<std::time::Instant>,
     /// Per-bind hotkey registration failures to show in Settings.
     hotkey_failures: Vec<String>,
     /// Teach-tab store (inbox/learned icon crops under data/icons).
@@ -590,6 +593,8 @@ impl App {
             bind_capture: None,
             bindings_dirty: false,
             quick_map_on: false,
+            ui_rects: Vec::new(),
+            last_view_save: None,
             hotkey_failures: Vec::new(),
             learn,
             teach_query: String::new(),
@@ -1051,30 +1056,57 @@ impl App {
         self.selected.is_some()
     }
 
-    /// Draw one OS window's content (fullscreen ImGui window inside
-    /// it). Polling lives in the event loop (AboutToWait), not here.
-    pub fn draw_view(
-        &mut self,
-        kind: ViewKind,
-        ui: &Ui,
-        gl: &glow::Context,
-        images: &mut UiImages,
-    ) {
-        let display_size = ui.io().display_size;
+    /// Draw the whole overlay canvas for this frame: the launcher
+    /// plus every open secondary window as floating ImGui windows
+    /// inside the single fullscreen OS window. Positions/sizes
+    /// persist per view (launcher uses the legacy panel bounds).
+    /// Polls live in the event loop (AboutToWait), not here.
+    pub fn draw_canvas(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         let _alpha = ui.push_style_var(StyleVar::Alpha(self.opacity()));
+        self.ui_rects.clear();
+        self.view_window(ui, ViewKind::Launcher, gl, images);
+        for kind in ViewKind::SECONDARY {
+            let open = match kind {
+                ViewKind::Detail => self.selected.is_some(),
+                k => self.view_open(k),
+            };
+            if open {
+                self.view_window(ui, kind, gl, images);
+            }
+        }
+    }
+
+    fn view_window(&mut self, ui: &Ui, kind: ViewKind, gl: &glow::Context, images: &mut UiImages) {
+        let saved = if kind == ViewKind::Launcher {
+            self.prefs.bounds
+        } else {
+            self.view_bounds(kind)
+        };
+        let (dw, dh) = kind.default_size();
+        let idx = ViewKind::SECONDARY
+            .iter()
+            .position(|k| *k == kind)
+            .unwrap_or(0) as f32;
+        let (pos, size) = match saved {
+            Some(r) => (
+                [r.x as f32, r.y as f32],
+                [r.width.max(1) as f32, r.height.max(1) as f32],
+            ),
+            None => (
+                [24.0 + idx * 36.0, 24.0 + idx * 36.0],
+                [dw as f32, dh as f32],
+            ),
+        };
+        let mut rect = crate::window_bounds::Rect {
+            x: pos[0] as i32,
+            y: pos[1] as i32,
+            width: size[0] as i32,
+            height: size[1] as i32,
+        };
         ui.window(kind.title())
-            .position([0.0, 0.0], Condition::Always)
-            .size(
-                [display_size[0].max(1.0), display_size[1].max(1.0)],
-                Condition::Always,
-            )
-            .flags(
-                WindowFlags::NO_TITLE_BAR
-                    | WindowFlags::NO_RESIZE
-                    | WindowFlags::NO_MOVE
-                    | WindowFlags::NO_COLLAPSE
-                    | WindowFlags::NO_SAVED_SETTINGS,
-            )
+            .position(pos, Condition::FirstUseEver)
+            .size(size, Condition::FirstUseEver)
+            .flags(WindowFlags::NO_SAVED_SETTINGS)
             .build(|| {
                 match kind {
                     ViewKind::Launcher => self.launcher_content(ui, gl, images),
@@ -1085,20 +1117,61 @@ impl App {
                     ViewKind::Teach => self.teach(ui, gl, images),
                     ViewKind::Settings => self.settings(ui, gl, images),
                     ViewKind::Detail => match self.selected {
-                        Some(index) => self.detail(ui, index, gl, images),
-                        None => ui.text_disabled("Nothing selected."),
+                        Some(index) => {
+                            if ui.small_button("Close") {
+                                self.selected = None;
+                            }
+                            self.detail(ui, index, gl, images)
+                        }
+                        None => {
+                            ui.text_disabled("Nothing selected.");
+                        }
                     },
                 }
-                if kind != ViewKind::Launcher {
-                    if let Some(message) = &self.dirty_message {
-                        ui.separator();
-                        ui.text_disabled(message);
-                    }
+                if let Some(message) = &self.dirty_message {
+                    ui.separator();
+                    ui.text_disabled(message);
                 }
-                if kind == ViewKind::Launcher {
-                    self.draw_resize_grip(ui);
-                }
+                let wp = ui.window_pos();
+                let ws = ui.window_size();
+                rect = crate::window_bounds::Rect {
+                    x: wp[0].round() as i32,
+                    y: wp[1].round() as i32,
+                    width: ws[0].round() as i32,
+                    height: ws[1].round() as i32,
+                };
             });
+        self.ui_rects.push((kind, rect));
+        // Persist moved/resized windows (debounced, not mid-drag).
+        let stored = if kind == ViewKind::Launcher {
+            self.prefs.bounds
+        } else {
+            self.view_bounds(kind)
+        };
+        if stored != Some(rect)
+            && !ui.io().mouse_down[0]
+            && self
+                .last_view_save
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250))
+        {
+            self.last_view_save = Some(std::time::Instant::now());
+            if kind == ViewKind::Launcher {
+                self.save_bounds(rect);
+            } else {
+                self.save_view_bounds(kind, rect);
+            }
+        }
+    }
+
+    /// Whether the logical canvas point is inside any drawn window
+    /// (drives OS cursor pass-through for the fullscreen canvas).
+    pub fn cursor_in_ui(&self, x: f32, y: f32) -> bool {
+        self.ui_rects.iter().any(|(_, r)| {
+            x >= r.x as f32
+                && x < (r.x + r.width) as f32
+                && y >= r.y as f32
+                && y < (r.y + r.height) as f32
+        })
     }
 
     fn launcher_content(&mut self, ui: &Ui, _gl: &glow::Context, _images: &mut UiImages) {
@@ -1125,7 +1198,8 @@ impl App {
                 kind.title().to_string()
             };
             let mut open = self.view_open(kind);
-            if ui.checkbox(label, &mut open) {
+            let changed = ui.checkbox(label, &mut open);
+            if changed {
                 self.set_view_open(kind, open);
             }
         }
@@ -1141,25 +1215,6 @@ impl App {
             self.quit_requested = true;
         }
         ui.text_disabled("(hide/show hotkey toggles all windows)");
-    }
-
-    /// Visible resize affordance in the bottom-right corner (the panel is
-    /// borderless; resizing works from any edge/corner — see main.rs).
-    fn draw_resize_grip(&self, ui: &Ui) {
-        let [w, h] = ui.window_size();
-        if w < 48.0 || h < 48.0 {
-            return;
-        }
-        let draw_list = ui.get_window_draw_list();
-        for i in 0..3 {
-            let o = i as f32 * 5.0;
-            let bx = w - 8.0;
-            let by = h - 8.0;
-            draw_list
-                .add_line([bx - o, by], [bx, by - o], [1.0, 1.0, 1.0, 0.35])
-                .thickness(1.5)
-                .build();
-        }
     }
 
     fn header(&mut self, ui: &Ui) {

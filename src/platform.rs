@@ -295,6 +295,17 @@ mod native {
             .collect()
     }
 
+    /// Global cursor position in physical screen coordinates.
+    pub fn cursor_screen_pos() -> Option<(i32, i32)> {
+        use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            None
+        } else {
+            Some((pt.x, pt.y))
+        }
+    }
+
     fn register_binds(binds: &[KeyBind], failures: &Arc<Mutex<Vec<String>>>) -> Vec<i32> {
         let mut registered = Vec::new();
         let mut errs = Vec::new();
@@ -810,6 +821,10 @@ mod native {
         Vec::new()
     }
 
+    pub fn cursor_screen_pos() -> Option<(i32, i32)> {
+        None
+    }
+
     pub fn set_click_through(_window: &Window, _enabled: bool) -> Result<(), String> {
         Err("mouse click-through is only supported on Windows".to_string())
     }
@@ -855,7 +870,7 @@ mod native {
     }
 }
 
-pub use native::{pressed_vks, Hotkeys};
+pub use native::{cursor_screen_pos, pressed_vks, Hotkeys};
 
 pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
     native::set_click_through(window, enabled)
