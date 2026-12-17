@@ -330,10 +330,26 @@ struct NativePrefs {
     /// Chrome accent: "brass" (default), "blue" or "green".
     #[serde(default = "default_accent")]
     accent: String,
+    /// Canvas redraw rate: "auto" (60 fps interacting / 30 idle,
+    /// default), "60" or "30" (fixed). See `canvas_redraw_ms`.
+    #[serde(default = "default_canvas_fps_mode")]
+    canvas_fps_mode: String,
+    /// Capture forward rate in fps (frames handed to the
+    /// recogniser per second; default 10).
+    #[serde(default = "default_capture_fps")]
+    capture_fps: u32,
 }
 
 fn default_accent() -> String {
     "brass".to_string()
+}
+
+fn default_canvas_fps_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_capture_fps() -> u32 {
+    10
 }
 
 impl Default for NativePrefs {
@@ -383,11 +399,31 @@ impl Default for NativePrefs {
             hover_ocr_teach: false,
             pinned_views: Vec::new(),
             accent: "brass".to_string(),
+            canvas_fps_mode: "auto".to_string(),
+            capture_fps: 10,
         }
     }
 }
 
 impl NativePrefs {
+    /// Canvas redraw interval in ms for the Settings → Canvas
+    /// frame rate choice. "60"/"30" pin the rate; anything else
+    /// (incl. the "auto" default) is 16 ms while interacting and
+    /// 33 ms when idle.
+    fn canvas_redraw_ms(&self, interacting: bool) -> u64 {
+        match self.canvas_fps_mode.as_str() {
+            "60" => 16,
+            "30" => 33,
+            _ => {
+                if interacting {
+                    16
+                } else {
+                    33
+                }
+            }
+        }
+    }
+
     fn keep_tab(&self) -> KeepTab {
         match self.keep_tab.as_str() {
             "pinned" => KeepTab::Pinned,
@@ -697,6 +733,7 @@ impl App {
             ui_hidden: false,
         };
         app.ensure_character();
+        app.live.set_capture_fps(app.prefs.capture_fps);
         if app.prefs.in_game_markers {
             app.live.enable();
         }
@@ -1141,6 +1178,12 @@ impl App {
     /// Current chrome palette (Settings → Accent).
     fn theme(&self) -> Theme {
         theme_for(&self.prefs.accent)
+    }
+
+    /// Canvas redraw interval (ms) for the main loop; see
+    /// `NativePrefs::canvas_redraw_ms`.
+    pub fn canvas_redraw_ms(&self, interacting: bool) -> u64 {
+        self.prefs.canvas_redraw_ms(interacting)
     }
 
     /// Whether this window stays visible when the overlay is hidden
@@ -3760,6 +3803,15 @@ impl App {
                 io.delta_time * 1000.0
             ));
             ui.text(format!(
+                "Canvas rate: {} · capture forward: {} fps",
+                match self.prefs.canvas_fps_mode.as_str() {
+                    "60" => "fixed 60",
+                    "30" => "fixed 30",
+                    _ => "auto",
+                },
+                self.live.capture_fps()
+            ));
+            ui.text(format!(
                 "Overlay hidden: {} · canvas visible: {}",
                 if self.ui_hidden { "yes" } else { "no" },
                 if self.canvas_visible() { "yes" } else { "no" }
@@ -3853,6 +3905,66 @@ impl App {
                         }
                     }
                     drop(combo);
+                }
+            }
+            {
+                let current = match self.prefs.canvas_fps_mode.as_str() {
+                    "60" => "Fixed 60 fps",
+                    "30" => "Fixed 30 fps",
+                    _ => "Automatic (60 interacting / 30 idle)",
+                };
+                if let Some(combo) = ui.begin_combo("Canvas frame rate", current) {
+                    for (label, value) in [
+                        ("Automatic (60 interacting / 30 idle)", "auto"),
+                        ("Fixed 60 fps", "60"),
+                        ("Fixed 30 fps", "30"),
+                    ] {
+                        if ui
+                            .selectable_config(label)
+                            .selected(self.prefs.canvas_fps_mode == value)
+                            .build()
+                        {
+                            if self.prefs.canvas_fps_mode != value {
+                                self.prefs.canvas_fps_mode = value.to_string();
+                                self.save_prefs();
+                            }
+                        }
+                    }
+                    drop(combo);
+                }
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(
+                        "How often the overlay canvas repaints. Automatic drops to 30 fps when you have not touched the overlay recently; fixed rates hold that pace all the time.",
+                    );
+                }
+            }
+            {
+                let fps = self.prefs.capture_fps;
+                let current = format!("{fps} fps{}", if fps == 10 { " (recommended)" } else { "" });
+                if let Some(combo) = ui.begin_combo("Capture rate", &current) {
+                    for value in [10u32, 20, 5] {
+                        let label = format!(
+                            "{value} fps{}",
+                            if value == 10 { " (recommended)" } else { "" }
+                        );
+                        if ui
+                            .selectable_config(label)
+                            .selected(self.prefs.capture_fps == value)
+                            .build()
+                        {
+                            if self.prefs.capture_fps != value {
+                                self.prefs.capture_fps = value;
+                                self.live.set_capture_fps(value);
+                                self.save_prefs();
+                            }
+                        }
+                    }
+                    drop(combo);
+                }
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(
+                        "How many captured game frames per second reach the recogniser. 10 fps matches the scan rate and is cheapest; 20 fps reacts a little sooner on the map; 5 fps is the most frugal and still tracks fine.",
+                    );
                 }
             }
             if ui.checkbox(
@@ -4414,6 +4526,25 @@ mod tests {
         let prefs = NativePrefs::default();
         assert_eq!(prefs.min_chance, 0.1);
         assert_eq!(prefs.keep_tab(), KeepTab::All);
+    }
+
+    #[test]
+    fn canvas_rate_modes_and_capture_defaults() {
+        let mut prefs: NativePrefs = serde_json::from_str("{}").expect("empty prefs object");
+        assert_eq!(prefs.canvas_fps_mode, "auto");
+        assert_eq!(prefs.capture_fps, 10);
+        // auto: fast while interacting, slow when idle.
+        assert_eq!(prefs.canvas_redraw_ms(true), 16);
+        assert_eq!(prefs.canvas_redraw_ms(false), 33);
+        // Fixed modes pin the rate either way.
+        prefs.canvas_fps_mode = "60".to_string();
+        assert_eq!(prefs.canvas_redraw_ms(false), 16);
+        prefs.canvas_fps_mode = "30".to_string();
+        assert_eq!(prefs.canvas_redraw_ms(true), 33);
+        // Unknown values fall back to auto behaviour.
+        prefs.canvas_fps_mode = "bogus".to_string();
+        assert_eq!(prefs.canvas_redraw_ms(true), 16);
+        assert_eq!(prefs.canvas_redraw_ms(false), 33);
     }
 
     #[test]

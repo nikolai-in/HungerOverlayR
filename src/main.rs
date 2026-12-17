@@ -211,11 +211,8 @@ fn main() {
                     // only idle slowly when neither needs updates.
                     let interacting = imgui.io().mouse_down.iter().any(|d| *d)
                         || last_input_at.elapsed() < Duration::from_millis(750);
-                    let redraw_interval = if interacting {
-                        Duration::from_millis(16)
-                    } else {
-                        Duration::from_millis(33)
-                    };
+                    let redraw_interval =
+                        Duration::from_millis(app.canvas_redraw_ms(interacting));
                     let delay = if visible {
                         redraw_interval
                     } else if marker_visible {

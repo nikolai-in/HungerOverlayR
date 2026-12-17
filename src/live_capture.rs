@@ -6,7 +6,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -284,9 +284,23 @@ pub struct LiveCapture {
     preview: Arc<Mutex<Option<PreviewSnapshot>>>,
     video_control: Arc<Mutex<VideoControlInner>>,
     debug: Arc<Mutex<DebugStats>>,
+    /// Shared with the capture handler (Settings → Capture rate).
+    forward_interval_ms: Arc<AtomicU64>,
 }
 
 impl LiveCapture {
+    /// Set how often captured frames are forwarded to the
+    /// supervisor (fps, clamped 1..30). Takes effect immediately,
+    /// including mid-capture. Default 10 fps.
+    pub fn set_capture_fps(&self, fps: u32) {
+        let ms = 1000 / u64::from(fps.clamp(1, 30));
+        self.forward_interval_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Current capture forward rate in fps.
+    pub fn capture_fps(&self) -> u32 {
+        (1000 / self.forward_interval_ms.load(Ordering::Relaxed).max(1)) as u32
+    }
     pub fn start(window_title: String, data_dir: PathBuf) -> Self {
         Self::start_inner(window_title, data_dir, None)
     }
@@ -312,6 +326,8 @@ impl LiveCapture {
         let thread_debug = Arc::clone(&debug);
         let preview = Arc::new(Mutex::new(None));
         let thread_preview = Arc::clone(&preview);
+        let forward_interval_ms = Arc::new(AtomicU64::new(100));
+        let thread_forward_interval = Arc::clone(&forward_interval_ms);
         let video_control = Arc::new(Mutex::new(VideoControlInner {
             paused: false,
             loop_it: std::env::var("HUNGER_VIDEO_LOOP").map_or(true, |value| value != "0"),
@@ -376,6 +392,7 @@ impl LiveCapture {
                     dbg: DebugStats::default(),
                     debug_tx: thread_debug,
                     last_debug_publish: None,
+                    forward_interval_ms: thread_forward_interval,
                 };
                 supervisor.run(rx, cmd_rx);
             })
@@ -387,6 +404,7 @@ impl LiveCapture {
             preview,
             video_control,
             debug,
+            forward_interval_ms,
         }
     }
 
@@ -637,6 +655,9 @@ struct Supervisor {
     /// Last timeout-branch debug publish (throttled to 4/s so an
     /// idle supervisor doesn't clone the cell list 60×/s).
     last_debug_publish: Option<Instant>,
+    /// Capture forward interval shared with the frame handler
+    /// (Settings → Capture rate; live-changeable).
+    forward_interval_ms: Arc<AtomicU64>,
 }
 
 impl Supervisor {
@@ -780,7 +801,7 @@ impl Supervisor {
             self.start_video_source();
             return;
         }
-        match start_window_capture(&self.title, &self.tx) {
+        match start_window_capture(&self.title, &self.tx, &self.forward_interval_ms) {
             Some((control, window)) => {
                 self.capture_control = Some(control);
                 self.game_window = Some(window);
@@ -1979,20 +2000,31 @@ impl Supervisor {
     }
 }
 
+/// Flags handed to the capture handler: the frame channel plus the
+/// live forward interval (Settings → Capture rate), shared so the
+/// rate can change without restarting capture.
+#[cfg(windows)]
+struct FrameFlags {
+    sender: mpsc::SyncSender<LiveMessage>,
+    interval_ms: Arc<AtomicU64>,
+}
+
 #[cfg(windows)]
 struct LiveFrameHandler {
     sender: mpsc::SyncSender<LiveMessage>,
+    interval_ms: Arc<AtomicU64>,
     last_forward: Option<Instant>,
 }
 
 #[cfg(windows)]
 impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
-    type Flags = mpsc::SyncSender<LiveMessage>;
+    type Flags = FrameFlags;
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: windows_capture::capture::Context<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Self {
-            sender: ctx.flags,
+            sender: ctx.flags.sender,
+            interval_ms: ctx.flags.interval_ms,
             last_forward: None,
         })
     }
@@ -2004,13 +2036,14 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for LiveFrameHandler {
     ) -> Result<(), Self::Error> {
         use windows_capture::settings::ColorFormat;
 
-        // Forward at most ~10 frames/s, dropping the rest before any
-        // copying: at 4K a frame is 33 MB, and the supervisor scans at
-        // most every 100 ms anyway (upstream caps its stream at 5 fps,
-        // and map tracking places fine at 5 fps in the replay probe).
-        // 100 ms bounds map-close detection latency to one scan tick.
+        // Forward at the configured rate (default 10 fps), dropping
+        // the rest before any copying: at 4K a frame is 33 MB, and
+        // the supervisor scans at most every 100 ms anyway (upstream
+        // caps its stream at 5 fps, and map tracking places fine at
+        // 5 fps in the replay probe).
+        let interval = Duration::from_millis(self.interval_ms.load(Ordering::Relaxed).max(10));
         if let Some(last) = self.last_forward {
-            if last.elapsed() < Duration::from_millis(100) {
+            if last.elapsed() < interval {
                 return Ok(());
             }
         }
@@ -3111,6 +3144,7 @@ fn run_video_replay(
 fn start_window_capture(
     title: &str,
     tx: &mpsc::SyncSender<LiveMessage>,
+    interval_ms: &Arc<AtomicU64>,
 ) -> Option<(CaptureHandle, GameWindow)> {
     use windows_capture::{
         capture::GraphicsCaptureApiHandler,
@@ -3139,7 +3173,10 @@ fn start_window_capture(
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        tx.clone(),
+        FrameFlags {
+            sender: tx.clone(),
+            interval_ms: Arc::clone(interval_ms),
+        },
     );
     let control = LiveFrameHandler::start_free_threaded(settings).ok()?;
     Some((control, capture_window))
@@ -3149,6 +3186,7 @@ fn start_window_capture(
 fn start_window_capture(
     _title: &str,
     _tx: &mpsc::SyncSender<LiveMessage>,
+    _interval_ms: &Arc<AtomicU64>,
 ) -> Option<(CaptureHandle, GameWindow)> {
     None
 }
@@ -3313,6 +3351,20 @@ mod tests {
         live.disable();
         assert!(!live.status().running);
         assert!(!live.controller_snapshot().enabled());
+    }
+
+    #[test]
+    fn capture_fps_roundtrips_and_clamps() {
+        let live = LiveCapture::start("HUNGER".to_string(), std::env::temp_dir());
+        assert_eq!(live.capture_fps(), 10);
+        live.set_capture_fps(20);
+        assert_eq!(live.capture_fps(), 20);
+        live.set_capture_fps(5);
+        assert_eq!(live.capture_fps(), 5);
+        live.set_capture_fps(0);
+        assert_eq!(live.capture_fps(), 1);
+        live.set_capture_fps(999);
+        assert_eq!(live.capture_fps(), 30);
     }
 
     #[test]
