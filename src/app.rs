@@ -104,7 +104,7 @@ impl ViewKind {
     /// Default logical size for a fresh secondary window.
     pub fn default_size(&self) -> (f64, f64) {
         match self {
-            Self::Launcher => (360.0, 480.0),
+            Self::Launcher => (360.0, 235.0),
             Self::Search => (420.0, 600.0),
             Self::Quests => (420.0, 640.0),
             Self::Keep => (480.0, 640.0),
@@ -115,6 +115,21 @@ impl ViewKind {
             Self::Debug => (560.0, 640.0),
         }
     }
+}
+
+/// Small button with an explicit height and centred text.
+/// `Ui::small_button` sizes to the frame padding and its text
+/// renders noticeably low in the frame (font ascent vs. reported
+/// text size), so size explicitly and centre-align instead.
+fn small_btn(ui: &Ui, label: impl AsRef<str>) -> bool {
+    let label = label.as_ref();
+    let fs = ui.current_font_size();
+    let visible = label.split("##").next().unwrap_or(label);
+    let tw = ui.calc_text_size(visible)[0];
+    let h = (fs * 1.75).max(22.0);
+    let w = tw + fs * 1.4;
+    let _align = ui.push_style_var(StyleVar::ButtonTextAlign([0.5, 0.42]));
+    ui.button_with_size(label, [w, h])
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -695,6 +710,11 @@ pub struct App {
     settings_jump: Option<String>,
     /// Last Map window size (aspect-lock width source).
     map_last_size: [f32; 2],
+    /// Last launcher size/measured content height: the launcher
+    /// auto-fits its height to its content every frame (it is a
+    /// compact menu, never a resizable canvas).
+    launcher_last_size: [f32; 2],
+    launcher_content_h: f32,
     /// Map viewport drag in progress (pan continues outside the
     /// viewport once started inside it).
     map_dragging: bool,
@@ -815,6 +835,8 @@ impl App {
             thread_cpu_rows: Vec::new(),
             settings_jump: None,
             map_last_size: [0.0, 0.0],
+            launcher_last_size: [0.0, 0.0],
+            launcher_content_h: 0.0,
             map_dragging: false,
         };
         app.ensure_character();
@@ -1498,9 +1520,12 @@ impl App {
         // resize constraint below. Floors scale with font scale.
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let window_min = match kind {
-            ViewKind::Launcher => Some([300.0 * fs, 410.0 * fs]),
+            // Launcher height is auto-fit to content below, so its
+            // constraint floor stays low; width keeps a floor.
+            ViewKind::Launcher => Some([300.0 * fs, 150.0 * fs]),
             ViewKind::Map => Some([520.0 * fs, 460.0 * fs]),
-            _ => None,
+            ViewKind::Detail => Some([340.0 * fs, 280.0 * fs]),
+            _ => Some([300.0 * fs, 220.0 * fs]),
         };
         let size = match window_min {
             Some(min) => [size[0].max(min[0]), size[1].max(min[1])],
@@ -1508,15 +1533,31 @@ impl App {
         };
         // The Map window locks to the selected map's aspect ratio
         // (width from last frame's actual size, height derived),
-        // applied every frame so drags resize width-only.
-        let (size, size_cond) = if kind == ViewKind::Map {
+        // applied every frame so drags resize width-only. The
+        // launcher locks its height to the measured content height
+        // (width stays user-resizable via last frame's width).
+        let (size, size_cond) = if kind == ViewKind::Launcher {
+            let w = if self.launcher_last_size[0] > 0.0 {
+                self.launcher_last_size[0].max(300.0 * fs)
+            } else {
+                size[0]
+            };
+            if self.launcher_content_h > 0.0 {
+                ([w, self.launcher_content_h], Condition::Always)
+            } else {
+                // First frame: estimate so no tall empty menu shows.
+                ([w, size[1].min(250.0 * fs)], Condition::FirstUseEver)
+            }
+        } else if kind == ViewKind::Map {
             match self.map_aspect() {
                 Some(aspect) => {
                     let w = if self.map_last_size[0] > 0.0 {
                         self.map_last_size[0]
                     } else {
                         size[0]
-                    };
+                    }
+                    .max(520.0 * fs)
+                    .max(460.0 * fs * aspect);
                     ([w, w / aspect], Condition::Always)
                 }
                 None => (size, Condition::FirstUseEver),
@@ -1573,6 +1614,10 @@ impl App {
             None => window,
         };
         window.build(|| {
+            // Title-bar height (content top minus padding), used to
+            // vertically centre the manual title glyph below.
+            let title_h =
+                ui.cursor_screen_pos()[1] - ui.window_pos()[1] - ui.clone_style().window_padding[1];
             match kind {
                 ViewKind::Launcher => self.launcher_content(ui, gl, images),
                 ViewKind::Search => self.search(ui, gl, images),
@@ -1584,7 +1629,7 @@ impl App {
                 ViewKind::Debug => self.debug(ui, gl, images),
                 ViewKind::Detail => match self.selected {
                     Some(index) => {
-                        if ui.small_button("Close") {
+                        if small_btn(ui, "Close") {
                             self.selected = None;
                         }
                         self.detail(ui, index, gl, images)
@@ -1597,6 +1642,14 @@ impl App {
             if let Some(message) = &self.dirty_message {
                 ui.separator();
                 ui.text_disabled(message);
+            }
+            if kind == ViewKind::Launcher {
+                // Measure the content's bottom edge for next frame's
+                // auto-fit height (plus a little slack).
+                let wp = ui.window_pos();
+                let cur = ui.cursor_screen_pos();
+                let pad = ui.clone_style().window_padding[1];
+                self.launcher_content_h = (cur[1] - wp[1] + pad + 2.0).max(120.0);
             }
             // Title-bar buttons (manual: ImGui's title bar has no
             // buttons of ours): a pin toggle on every window
@@ -1644,8 +1697,17 @@ impl App {
                     } else {
                         [0.75, 0.72, 0.65, 0.85]
                     };
-                    ui.set_window_font_scale(1.4);
-                    dl.add_text([wp[0] + 28.0, wp[1] + 1.0], glyph_col, kind.glyph());
+                    // Centred in the reserved slot (the five leading
+                    // spaces in the title) and in the title bar.
+                    let fs = ui.current_font_size();
+                    let scale = 1.15;
+                    let slot_w = ui.calc_text_size("     ")[0];
+                    let gw = ui.calc_text_size(kind.glyph())[0] * scale;
+                    let gx =
+                        wp[0] + ui.clone_style().window_padding[0] + ((slot_w - gw) / 2.0).max(0.0);
+                    let gy = wp[1] + ((title_h - fs * scale) / 2.0).max(0.0);
+                    ui.set_window_font_scale(scale);
+                    dl.add_text([gx, gy], glyph_col, kind.glyph());
                     ui.set_window_font_scale(1.0);
                     // Font Awesome thumbtack (U+F08D), accent-filled
                     // when pinned. (No pin on the launcher.)
@@ -1667,8 +1729,13 @@ impl App {
                         } else {
                             [0.85, 0.85, 0.85, 0.7]
                         };
-                        ui.set_window_font_scale(1.25);
-                        dl.add_text([px0 + 1.5, py0], pin_col, "\u{f08d}");
+                        let fs = ui.current_font_size();
+                        let pscale = 1.15;
+                        let gw = ui.calc_text_size("\u{f08d}")[0] * pscale;
+                        let px = px0 + ((20.0 - gw) / 2.0).max(0.0);
+                        let py = py0 + ((20.0 - fs * pscale) / 2.0).max(0.0);
+                        ui.set_window_font_scale(pscale);
+                        dl.add_text([px, py], pin_col, "\u{f08d}");
                         ui.set_window_font_scale(1.0);
                     }
                     if hovered {
@@ -1732,6 +1799,9 @@ impl App {
         if kind == ViewKind::Map {
             self.map_last_size = [rect.width as f32, rect.height as f32];
         }
+        if kind == ViewKind::Launcher {
+            self.launcher_last_size = [rect.width as f32, rect.height as f32];
+        }
         // Persist moved/resized windows (debounced, not mid-drag).
         let stored = if kind == ViewKind::Launcher {
             self.prefs.bounds
@@ -1773,7 +1843,6 @@ impl App {
         // get the accent fill. Teach carries its inbox count.
         // (Debug lives on the smaller row with Exit below.)
         let theme = self.theme();
-        ui.text_colored(theme.heading, "Windows");
         let teach_count = self.learn.inbox().len();
         let gap = ui.clone_style().item_spacing[0];
         let bw = ((ui.content_region_avail()[0] - gap) / 2.0).max(60.0);
@@ -1803,7 +1872,8 @@ impl App {
             );
             let _c2 = ui.push_style_color(StyleColor::ButtonActive, theme.button_active);
             let _c3 = ui.push_style_color(StyleColor::ButtonHovered, theme.button_hovered);
-            if ui.button_with_size(label, [bw, 34.0]) {
+            let _align = ui.push_style_var(StyleVar::ButtonTextAlign([0.08, 0.5]));
+            if ui.button_with_size(label, [bw, 30.0]) {
                 self.set_view_open(*kind, !open);
             }
             if i % 2 == 0 && i + 1 < grid_kinds.len() {
@@ -1811,7 +1881,7 @@ impl App {
             }
         }
         if self.selected.is_some() {
-            if ui.small_button("Close detail") {
+            if small_btn(ui, "Close detail") {
                 self.selected = None;
             }
         }
@@ -1828,6 +1898,7 @@ impl App {
             );
             let _c2 = ui.push_style_color(StyleColor::ButtonActive, theme.button_active);
             let _c3 = ui.push_style_color(StyleColor::ButtonHovered, theme.button_hovered);
+            let _align = ui.push_style_var(StyleVar::ButtonTextAlign([0.08, 0.5]));
             if ui.button_with_size(format!("{} Debug", ViewKind::Debug.glyph()), [bw, 26.0]) {
                 self.toggle_view(ViewKind::Debug);
             }
@@ -1837,15 +1908,26 @@ impl App {
                 self.quit_requested = true;
             }
         }
+        let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let tw = ui.calc_text_size(&ver)[0];
+        // Right-align the version (cursor coords are window-local,
+        // content starts after the window padding).
+        let pad_x = ui.clone_style().window_padding[0];
+        let avail = ui.content_region_avail()[0];
+        let cur_y = ui.cursor_pos()[1];
+        ui.set_cursor_pos([(pad_x + avail - tw).max(pad_x), cur_y]);
+        ui.text_disabled(ver);
     }
 
     fn search(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+        ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
         ui.input_text("##search-query", &mut self.query)
             .hint("Items, creatures, NPCs, quests...")
             .build();
 
         if let Some(db) = &self.db {
             let current = self.active_section.as_deref().unwrap_or("All categories");
+            ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
             if let Some(combo) = ui.begin_combo("##category", current) {
                 if ui
                     .selectable_config("All categories")
@@ -2087,7 +2169,7 @@ impl App {
                         if let Some((target, _)) =
                             self.db.as_ref().and_then(|d| d.record_by_path(href))
                         {
-                            if ui.small_button(format!("{label}##best-{i}")) {
+                            if small_btn(ui, format!("{label}##best-{i}")) {
                                 navigate_to = Some(target);
                             }
                             ui.same_line();
@@ -2126,7 +2208,7 @@ impl App {
                     } else {
                         "Pin item"
                     };
-                    if ui.small_button(format!("{pin_label}##obj-pin-{i}-{slug}")) {
+                    if small_btn(ui, format!("{pin_label}##obj-pin-{i}-{slug}")) {
                         self.toggle_map_pin(&pin);
                     }
                     if ui.is_item_hovered() {
@@ -2135,7 +2217,7 @@ impl App {
                     ui.same_line();
                     let hidden = self.map_hidden(slug);
                     let hide_label = if hidden { "Show pins" } else { "Hide pins" };
-                    if ui.small_button(format!("{hide_label}##obj-hide-{i}-{slug}")) {
+                    if small_btn(ui, format!("{hide_label}##obj-hide-{i}-{slug}")) {
                         self.toggle_map_hidden(slug);
                     }
                     if ui.is_item_hovered() {
@@ -2170,7 +2252,7 @@ impl App {
                 if let Some(href) = &row.href {
                     if let Some((target, _)) = self.db.as_ref().and_then(|d| d.record_by_path(href))
                     {
-                        if ui.small_button(format!("{label}##reward-{i}")) {
+                        if small_btn(ui, format!("{label}##reward-{i}")) {
                             navigate_to = Some(target);
                         }
                     } else {
@@ -2208,7 +2290,7 @@ impl App {
                 });
                 match target {
                     Some(target) => {
-                        if ui.small_button(format!("{label}##ess-row-{bi}-{ri}")) {
+                        if small_btn(ui, format!("{label}##ess-row-{bi}-{ri}")) {
                             navigate_to = Some(target);
                         }
                     }
@@ -2226,7 +2308,7 @@ impl App {
                 if let Some(href) = &link.href {
                     if let Some((target, _)) = self.db.as_ref().and_then(|d| d.record_by_path(href))
                     {
-                        if ui.small_button(format!("{label}##ess-link-{bi}-{li}")) {
+                        if small_btn(ui, format!("{label}##ess-link-{bi}-{li}")) {
                             navigate_to = Some(target);
                         }
                         continue;
@@ -2263,7 +2345,7 @@ impl App {
                         if let Some((target, _)) =
                             self.db.as_ref().and_then(|d| d.record_by_path(href))
                         {
-                            if ui.small_button(format!("{label}##{tab}-{group}-{i}")) {
+                            if small_btn(ui, format!("{label}##{tab}-{group}-{i}")) {
                                 navigate_to = Some(target);
                             }
                         } else {
@@ -2528,7 +2610,7 @@ impl App {
                 ui.text_disabled(meta);
             }
             ui.same_line();
-            if ui.small_button(format!("Done##done-{}", q.id)) {
+            if small_btn(ui, format!("Done##done-{}", q.id)) {
                 actions.push(QuestAction::MarkDone(idx));
                 row_clicked = false;
             }
@@ -2538,7 +2620,7 @@ impl App {
             } else {
                 "Pin"
             };
-            if ui.small_button(format!("{pin_label}##pin-{}", q.id)) {
+            if small_btn(ui, format!("{pin_label}##pin-{}", q.id)) {
                 actions.push(QuestAction::TogglePin(idx));
                 row_clicked = false;
             }
@@ -2603,6 +2685,7 @@ impl App {
             ui.same_line();
         }
         ui.new_line();
+        ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
         ui.input_text("##keep-filter", &mut self.keep_query)
             .hint("Filter by item name...")
             .build();
@@ -2699,7 +2782,7 @@ impl App {
         let badge_text = if left == 0 {
             "✓".to_string()
         } else if row.quests.iter().any(|q| q.pinned) {
-            format!("★ {left}")
+            format!("\u{f005} {left}")
         } else if row.quests.iter().any(|q| q.group == "story") {
             left.to_string()
         } else {
@@ -2727,17 +2810,17 @@ impl App {
             ui.text_disabled(format!("[{badge_text}]"));
         }
         ui.same_line();
-        if ui.small_button(format!("-##stock-down-{}", row.path)) {
+        if small_btn(ui, format!("-##stock-down-{}", row.path)) {
             updates.push((row.path.clone(), have.saturating_sub(1)));
         }
         ui.same_line();
         ui.text(format!("{have}/{}", row.need));
         ui.same_line();
-        if ui.small_button(format!("+##stock-up-{}", row.path)) {
+        if small_btn(ui, format!("+##stock-up-{}", row.path)) {
             updates.push((row.path.clone(), have.saturating_add(1)));
         }
         ui.same_line();
-        if ui.small_button(format!("Open##item-detail-{}", row.path)) {
+        if small_btn(ui, format!("Open##item-detail-{}", row.path)) {
             if let Some((index, _)) = db.record_by_path(&row.path) {
                 *selected = Some(index);
             }
@@ -2925,23 +3008,23 @@ impl App {
         drop(_iw);
         self.map_zoom = self.map_zoom.clamp(0.25, 8.0);
         ui.same_line();
-        if ui.small_button("-##map-zoom-out") {
+        if small_btn(ui, "-##map-zoom-out") {
             self.map_zoom = (self.map_zoom / 1.25).clamp(0.25, 8.0);
         }
         ui.same_line();
         ui.text(format!("{:.0}%", self.map_zoom * 100.0));
         ui.same_line();
-        if ui.small_button("+##map-zoom-in") {
+        if small_btn(ui, "+##map-zoom-in") {
             self.map_zoom = (self.map_zoom * 1.25).clamp(0.25, 8.0);
         }
         ui.same_line();
-        if ui.small_button("Fit##map-zoom-fit") {
+        if small_btn(ui, "Fit##map-zoom-fit") {
             self.map_zoom = 1.0;
             self.map_pan = [0.0, 0.0];
         }
         ui.same_line();
         let mut anchor_clicked = false;
-        if ui.small_button("⚙ Map settings##map-settings-anchor") {
+        if small_btn(ui, "\u{f013} Map settings##map-settings-anchor") {
             anchor_clicked = true;
         }
         if ui.is_item_hovered() {
@@ -3436,14 +3519,14 @@ impl App {
             if capturing {
                 ui.text_disabled("press keys... (Esc cancels)");
             } else {
-                if ui.small_button(format!("Set bind##bind-{}", action.id())) {
+                if small_btn(ui, format!("Set bind##bind-{}", action.id())) {
                     let snapshot: std::collections::HashSet<u16> =
                         crate::platform::pressed_vks().into_iter().collect();
                     self.bind_capture = Some((action, snapshot));
                 }
                 if vk != 0 {
                     ui.same_line();
-                    if ui.small_button(format!("Clear##bind-{}", action.id())) {
+                    if small_btn(ui, format!("Clear##bind-{}", action.id())) {
                         self.set_bind(action, 0, 0);
                     }
                 }
@@ -3490,6 +3573,7 @@ impl App {
         ui.text_wrapped(
             "Unrecognised icons land here automatically — pick a crop and name it to teach it (unnamed crops expire after 5 minutes).",
         );
+        ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
         ui.input_text("##teach-query", &mut self.teach_query)
             .hint("Search items to learn an icon as...")
             .build();
@@ -3634,7 +3718,7 @@ impl App {
             let dupes = self.learn.learned_duplicate_count();
             if dupes > 0 {
                 ui.same_line();
-                if ui.small_button(format!("Clean up {dupes} duplicates##teach-dedup")) {
+                if small_btn(ui, format!("Clean up {dupes} duplicates##teach-dedup")) {
                     if self.learn.dedup_learned() > 0 {
                         self.live.reload_index();
                     }
@@ -3719,7 +3803,7 @@ impl App {
                 },
             );
             ui.same_line();
-            if ui.small_button(if markers_on { "Turn off" } else { "Turn on" }) {
+            if small_btn(ui, if markers_on { "Turn off" } else { "Turn on" }) {
                 self.toggle_markers_bind();
             }
             let qmode = if self.prefs.quick_map_toggle_mode {
@@ -3736,7 +3820,7 @@ impl App {
             if inbox_count > 0 {
                 ui.text(format!("Teach inbox: {inbox_count} waiting"));
                 ui.same_line();
-                if ui.small_button("Open Teach") {
+                if small_btn(ui, "Open Teach") {
                     self.set_view_open(ViewKind::Teach, true);
                 }
             }
@@ -3898,7 +3982,7 @@ impl App {
                 dbg.hover_attempted
             ));
             if inbox_count > 0 {
-                if ui.small_button("Open Teach") {
+                if small_btn(ui, "Open Teach") {
                     self.set_view_open(ViewKind::Teach, true);
                 }
             }
@@ -4105,7 +4189,7 @@ impl App {
             match crate::platform::log_file_path() {
                 Some(path) => {
                     ui.text_wrapped(format!("Log file: {}", path.display()));
-                    if ui.small_button("Open log folder") {
+                    if small_btn(ui, "Open log folder") {
                         if let Some(parent) = path.parent() {
                             let _ = crate::platform::hidden_command("explorer")
                                 .arg(parent)
@@ -4296,7 +4380,7 @@ impl App {
             }
             if self.prefs.in_game_markers {
                 let mut pinned = self.prefs.marker_pinned;
-                if ui.checkbox("★ pinned badges", &mut pinned) {
+                if ui.checkbox("\u{f005} pinned badges", &mut pinned) {
                     self.prefs.marker_pinned = pinned;
                     self.live_badges_dirty = true;
                     self.save_prefs();
@@ -4404,13 +4488,13 @@ impl App {
                         }
                     ));
                     ui.same_line();
-                    if ui.small_button("Set hold key##quick-hold-set") {
+                    if small_btn(ui, "Set hold key##quick-hold-set") {
                         let snapshot: std::collections::HashSet<u16> =
                             crate::platform::pressed_vks().into_iter().collect();
                         self.bind_capture = Some((action, snapshot));
                     }
                     ui.same_line();
-                    if ui.small_button("Clear##quick-hold-clear") {
+                    if small_btn(ui, "Clear##quick-hold-clear") {
                         self.prefs.quick_map_hold_vk = 0;
                         self.live_badges_dirty = true;
                         self.save_prefs();
@@ -4627,6 +4711,7 @@ impl App {
             .character
             .as_deref()
             .unwrap_or(progress::LOCAL_CHARACTER);
+        ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
         if let Some(combo) = ui.begin_combo("##character", current) {
             let mut selected = None;
             for name in &chars {
