@@ -98,6 +98,11 @@ fn main() {
     );
     let mut marker_size = (marker_bounds.2, marker_bounds.3);
     let mut last_marker_render = Instant::now() - Duration::from_secs(1);
+    // Last canvas redraw request (throttles the AboutToWait loop to
+    // ~60 fps; requesting every wake defeats WaitUntil because the
+    // redraw event wakes the loop instantly and resets the deadline
+    // — that spun the main thread at a full core, ~165 fps).
+    let mut last_redraw_at = Instant::now() - Duration::from_millis(16);
     // Last marker frame handed to the presenter. Skipping unchanged frames
     // avoids a Mesa render + 14MB readback + GDI present 10x/second.
     let mut last_presented_marker_frame: Option<hunger_overlay_native::markers::MarkerFrame> = None;
@@ -283,8 +288,16 @@ fn main() {
                     }
                     if platform.prepare_frame(imgui.io_mut(), &window).is_ok() {
                         set_display_size_for_window(&mut imgui, &window);
-                        if visible || marker_visible {
+                        // Throttle redraw requests to 16 ms: when a
+                        // request is skipped, the WaitUntil deadline
+                        // set above is what wakes us next, instead of
+                        // the redraw event waking us instantly and
+                        // resetting the deadline forever (busy spin).
+                        if (visible || marker_visible)
+                            && last_redraw_at.elapsed() >= Duration::from_millis(16)
+                        {
                             window.request_redraw();
+                            last_redraw_at = Instant::now();
                         }
                     }
                     // Marker jobs are built here on the launcher
