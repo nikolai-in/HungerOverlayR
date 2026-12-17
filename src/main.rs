@@ -90,6 +90,14 @@ fn main() {
             })
         })
         .unwrap_or((0, 0, 1920, 1080));
+    // Same 1px inset as the canvas (avoid exact-fullscreen
+    // detection by the game/DWM).
+    let marker_bounds = (
+        marker_bounds.0 + 1,
+        marker_bounds.1 + 1,
+        marker_bounds.2.saturating_sub(2).max(1),
+        marker_bounds.3.saturating_sub(2).max(1),
+    );
     let (marker_window, marker_surface, marker_context) =
         hunger_overlay_native::in_game_window::create_marker_surface(&event_loop, marker_bounds);
     let marker_window_id = marker_window.id();
@@ -821,25 +829,40 @@ fn game_monitor_rect(
     window: &Window,
     game_title: &str,
 ) -> hunger_overlay_native::window_bounds::Rect {
+    // Inset by 1px per side: a borderless topmost window exactly
+    // covering the monitor reads as exclusive fullscreen to the
+    // game/DWM (flip-model conflicts, black screens); 2px smaller
+    // avoids exact-cover detection at no visual cost.
+    fn inset1(
+        mut r: hunger_overlay_native::window_bounds::Rect,
+    ) -> hunger_overlay_native::window_bounds::Rect {
+        r.x += 1;
+        r.y += 1;
+        r.width = (r.width - 2).max(1);
+        r.height = (r.height - 2).max(1);
+        r
+    }
     if let Some((gx, gy, gw, gh)) = platform::find_window_rect(game_title) {
         let (cx, cy) = (gx + gw / 2, gy + gh / 2);
         for monitor in window.available_monitors() {
             let p = monitor.position();
             let s = monitor.size();
             if cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32 {
-                return logical_monitor_rect(&monitor);
+                return inset1(logical_monitor_rect(&monitor));
             }
         }
     }
-    window
-        .primary_monitor()
-        .map(|monitor| logical_monitor_rect(&monitor))
-        .unwrap_or(hunger_overlay_native::window_bounds::Rect {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-        })
+    inset1(
+        window
+            .primary_monitor()
+            .map(|monitor| logical_monitor_rect(&monitor))
+            .unwrap_or(hunger_overlay_native::window_bounds::Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }),
+    )
 }
 
 fn logical_monitor_rect(monitor: &MonitorHandle) -> hunger_overlay_native::window_bounds::Rect {
@@ -2205,6 +2228,22 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
             });
         }
     }
+    // Font Awesome Free 6.7.2 solid icons (bundled, OFL -
+    // fontawesome.com/license/free) for view/pin glyphs, which
+    // read far better than the small Segoe UI Symbol shapes.
+    static FA_SOLID: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let fa = FA_SOLID.get_or_init(|| include_bytes!("../assets/fa-solid-900.ttf").to_vec());
+    font_sources.push(FontSource::TtfData {
+        data: fa,
+        size_pixels: font_px,
+        config: Some(imgui::FontConfig {
+            glyph_ranges: imgui::FontGlyphRanges::from_slice(&[
+                0xF002, 0xF002, 0xF005, 0xF005, 0xF013, 0xF013, 0xF024, 0xF024, 0xF05B, 0xF05B,
+                0xF08D, 0xF08D, 0xF188, 0xF188, 0xF304, 0xF304, 0xF3A5, 0xF3A5, 0,
+            ]),
+            ..Default::default()
+        }),
+    });
     if font_sources.is_empty() {
         font_sources.push(FontSource::DefaultFontData { config: None });
     }

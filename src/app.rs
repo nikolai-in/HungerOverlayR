@@ -80,19 +80,20 @@ impl ViewKind {
         }
     }
 
-    /// Title-bar glyph (Segoe UI Symbol ranges registered in
-    /// initialize_imgui cover these blocks).
+    /// Title-bar/button glyph: Font Awesome Free solid icon
+    /// (bundled font, see initialize_imgui). Detail keeps a
+    /// simple triangle (no FA equivalent needed).
     pub fn glyph(&self) -> &'static str {
         match self {
-            Self::Launcher => "◆",
-            Self::Search => "⌕",
-            Self::Quests => "★",
-            Self::Keep => "⚑",
-            Self::Map => "⌖",
-            Self::Teach => "✎",
-            Self::Settings => "⚙",
+            Self::Launcher => "\u{f3a5}",
+            Self::Search => "\u{f002}",
+            Self::Quests => "\u{f005}",
+            Self::Keep => "\u{f024}",
+            Self::Map => "\u{f05b}",
+            Self::Teach => "\u{f304}",
+            Self::Settings => "\u{f013}",
             Self::Detail => "▸",
-            Self::Debug => "⚒",
+            Self::Debug => "\u{f188}",
         }
     }
 
@@ -694,6 +695,9 @@ pub struct App {
     settings_jump: Option<String>,
     /// Last Map window size (aspect-lock width source).
     map_last_size: [f32; 2],
+    /// Map viewport drag in progress (pan continues outside the
+    /// viewport once started inside it).
+    map_dragging: bool,
 }
 
 impl App {
@@ -811,6 +815,7 @@ impl App {
             thread_cpu_rows: Vec::new(),
             settings_jump: None,
             map_last_size: [0.0, 0.0],
+            map_dragging: false,
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
@@ -1621,7 +1626,9 @@ impl App {
                         && window_hovered
                 };
                 let hovered = kind != ViewKind::Launcher && in_rect(x0, y0);
-                let pin_hovered = in_rect(px0, py0);
+                // No pin on the launcher: pinning it would keep the
+                // menu up when hidden, which makes no sense.
+                let pin_hovered = kind != ViewKind::Launcher && in_rect(px0, py0);
                 let pinned = self.view_pinned(kind);
                 // Window list (not foreground) so a behind window's
                 // ✕ is painted over by windows in front of it; the
@@ -1640,30 +1647,30 @@ impl App {
                     ui.set_window_font_scale(1.4);
                     dl.add_text([wp[0] + 28.0, wp[1] + 1.0], glyph_col, kind.glyph());
                     ui.set_window_font_scale(1.0);
-                    // Pushpin: round head, collar bar, diagonal
-                    // needle. Filled accent when pinned, outline
-                    // otherwise.
-                    if pin_hovered {
-                        dl.add_rect([px0, py0], [px0 + 20.0, py0 + 20.0], [1.0, 1.0, 1.0, 0.18])
+                    // Font Awesome thumbtack (U+F08D), accent-filled
+                    // when pinned. (No pin on the launcher.)
+                    if kind != ViewKind::Launcher {
+                        if pin_hovered {
+                            dl.add_rect(
+                                [px0, py0],
+                                [px0 + 20.0, py0 + 20.0],
+                                [1.0, 1.0, 1.0, 0.18],
+                            )
                             .rounding(4.0)
                             .filled(true)
                             .build();
+                        }
+                        let pin_col = if pinned {
+                            theme.heading
+                        } else if pin_hovered {
+                            [1.0, 1.0, 1.0, 1.0]
+                        } else {
+                            [0.85, 0.85, 0.85, 0.7]
+                        };
+                        ui.set_window_font_scale(1.25);
+                        dl.add_text([px0 + 1.5, py0], pin_col, "\u{f08d}");
+                        ui.set_window_font_scale(1.0);
                     }
-                    let pin_col = if pinned {
-                        theme.heading
-                    } else if pin_hovered {
-                        [1.0, 1.0, 1.0, 1.0]
-                    } else {
-                        [0.85, 0.85, 0.85, 0.7]
-                    };
-                    let (hx, hy) = (px0 + 13.0, py0 + 7.0);
-                    dl.add_circle([hx, hy], 3.6, pin_col).filled(pinned).build();
-                    dl.add_line([px0 + 7.0, py0 + 11.5], [px0 + 19.0, py0 + 11.5], pin_col)
-                        .thickness(2.0)
-                        .build();
-                    dl.add_line([px0 + 12.0, py0 + 11.0], [px0 + 5.5, py0 + 17.5], pin_col)
-                        .thickness(1.6)
-                        .build();
                     if hovered {
                         dl.add_rect([x0, y0], [x0 + 20.0, y0 + 20.0], [0.72, 0.30, 0.25, 0.9])
                             .rounding(4.0)
@@ -1758,8 +1765,6 @@ impl App {
     }
 
     fn launcher_content(&mut self, ui: &Ui, _gl: &glow::Context, _images: &mut UiImages) {
-        self.header(ui);
-        ui.separator();
         if let Some(error) = &self.startup_error {
             ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
             ui.separator();
@@ -1832,121 +1837,16 @@ impl App {
                 self.quit_requested = true;
             }
         }
-        ui.separator();
-        if ui.collapsing_header("Status", TreeNodeFlags::DEFAULT_OPEN) {
-            // Game window + capture pipeline state (the supervisor and
-            // the window-title poll in main.rs agree here when healthy).
-            {
-                let found = self.game_window_found || self.live_status().game_found;
-                ui.text_colored(
-                    if found {
-                        [0.45, 0.85, 0.45, 1.0]
-                    } else {
-                        [0.85, 0.55, 0.45, 1.0]
-                    },
-                    if found {
-                        format!("● Game window: \"{}\" found", self.prefs.window_title)
-                    } else {
-                        format!("● Game window: \"{}\" not found", self.prefs.window_title)
-                    },
-                );
-            }
-            // Markers + quick map state, with inline actions.
-            let markers_on = self.prefs.in_game_markers;
-            ui.text_colored(
-                if markers_on {
-                    [0.45, 0.85, 0.45, 1.0]
-                } else {
-                    [0.65, 0.65, 0.65, 1.0]
-                },
-                if markers_on {
-                    "● Markers on"
-                } else {
-                    "● Markers off"
-                },
-            );
-            ui.same_line();
-            if ui.small_button(if markers_on { "Turn off" } else { "Turn on" }) {
-                self.toggle_markers_bind();
-            }
-            let qmode = if self.prefs.quick_map_toggle_mode {
-                "toggle"
-            } else {
-                "hold"
-            };
-            let qkey = if self.prefs.quick_map_hold_vk == 0 {
-                "—".to_string()
-            } else {
-                crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
-            };
-            ui.text(format!("Quick map: {qkey} ({qmode})"));
-            if teach_count > 0 {
-                ui.text(format!("Teach inbox: {teach_count} waiting"));
-            }
-            let syncing = matches!(
-                *self
-                    .journal_sync_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-                JournalSyncUiState::Running
-            );
-            if ui.button(if syncing {
-                "Syncing…"
-            } else {
-                "Sync Journal"
-            }) && !syncing
-            {
-                self.sync_journal();
-            }
-            if let Some(status) = &self.journal_status {
-                ui.text_disabled(status.clone());
-            }
-            // Update status (same states as Settings → Updates).
-            {
-                let state = self
-                    .update_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                match &state {
-                    UpdateUiState::Available(offer) => {
-                        ui.text_colored(
-                            theme.heading,
-                            format!("Update v{} available", offer.version),
-                        );
-                        let offer = offer.clone();
-                        if ui.button("Download update") {
-                            self.download_update(&offer);
-                        }
-                    }
-                    UpdateUiState::Checking => {
-                        ui.text_disabled("Checking for updates…");
-                    }
-                    UpdateUiState::Failed(error) => {
-                        ui.text_colored([1.0, 0.55, 0.32, 1.0], format!("Update error: {error}"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    fn header(&mut self, ui: &Ui) {
-        ui.text_colored([0.93, 0.88, 0.77, 1.0], "HUNGER");
-        ui.same_line();
-        ui.text_colored(self.theme().heading, "Overlay");
-        ui.same_line();
-        ui.text_disabled(format!("v{}", env!("CARGO_PKG_VERSION")));
     }
 
     fn search(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        ui.input_text("Search##query", &mut self.query)
+        ui.input_text("##search-query", &mut self.query)
             .hint("Items, creatures, NPCs, quests...")
             .build();
 
         if let Some(db) = &self.db {
             let current = self.active_section.as_deref().unwrap_or("All categories");
-            if let Some(combo) = ui.begin_combo("Category", current) {
+            if let Some(combo) = ui.begin_combo("##category", current) {
                 if ui
                     .selectable_config("All categories")
                     .selected(self.active_section.is_none())
@@ -2703,7 +2603,7 @@ impl App {
             ui.same_line();
         }
         ui.new_line();
-        ui.input_text("Filter items", &mut self.keep_query)
+        ui.input_text("##keep-filter", &mut self.keep_query)
             .hint("Filter by item name...")
             .build();
         ui.same_line();
@@ -3008,7 +2908,7 @@ impl App {
             .unwrap_or("No map selected");
         // Toolbar: switcher, zoom controls, settings anchor.
         let _iw = ui.push_item_width(170.0);
-        if let Some(combo) = ui.begin_combo("Map##map-select", map_name) {
+        if let Some(combo) = ui.begin_combo("##map-select", map_name) {
             for map in &markers.maps {
                 if ui
                     .selectable_config(&map.name)
@@ -3182,19 +3082,36 @@ impl App {
         let avail = ui.content_region_avail();
         match texture {
             Some(texture) => {
-                let fit_scale = (avail[0] / map_w).min(avail[1] / map_h);
-                let fit_size = [map_w * fit_scale, map_h * fit_scale];
                 ui.child_window("map-viewport")
                     .size([avail[0], avail[1]])
                     .scroll_bar(false)
                     .scrollable(false)
                     .build(|| {
+                        // Metrics from INSIDE the child (its actual
+                        // content rect), not the pre-child estimate:
+                        // hover/clip/pan must match the child window
+                        // exactly or dragging grabs the parent window
+                        // edges instead of panning the map.
+                        let avail = ui.content_region_avail();
+                        let fit_scale = (avail[0] / map_w).min(avail[1] / map_h);
+                        let fit_size = [map_w * fit_scale, map_h * fit_scale];
                         let origin = ui.cursor_screen_pos();
                         let mouse_pos = ui.io().mouse_pos;
                         let hovered = mouse_pos[0] >= origin[0]
                             && mouse_pos[0] <= origin[0] + avail[0]
                             && mouse_pos[1] >= origin[1]
                             && mouse_pos[1] <= origin[1] + avail[1];
+                        if hovered && ui.io().mouse_down[0] {
+                            self.map_dragging = true;
+                        }
+                        if ui.io().mouse_down[0] && self.map_dragging {
+                            let delta = ui.io().mouse_delta;
+                            self.map_pan[0] += delta[0];
+                            self.map_pan[1] += delta[1];
+                        }
+                        if !ui.io().mouse_down[0] {
+                            self.map_dragging = false;
+                        }
                         if hovered {
                             let wheel = ui.io().mouse_wheel;
                             if wheel != 0.0 {
@@ -3208,11 +3125,6 @@ impl App {
                                     ];
                                     self.map_zoom = new_zoom;
                                 }
-                            }
-                            if ui.io().mouse_down[0] {
-                                let delta = ui.io().mouse_delta;
-                                self.map_pan[0] += delta[0];
-                                self.map_pan[1] += delta[1];
                             }
                         }
                         let img_size = [fit_size[0] * self.map_zoom, fit_size[1] * self.map_zoom];
@@ -3578,7 +3490,7 @@ impl App {
         ui.text_wrapped(
             "Unrecognised icons land here automatically — pick a crop and name it to teach it (unnamed crops expire after 5 minutes).",
         );
-        ui.input_text("Item name##teach-query", &mut self.teach_query)
+        ui.input_text("##teach-query", &mut self.teach_query)
             .hint("Search items to learn an icon as...")
             .build();
         if !self.teach_query.is_empty() {
@@ -3777,6 +3689,102 @@ impl App {
         let learned_count = self.learn.learned().len();
         let frame = self.live_visible_frame();
         let theme = self.theme();
+
+        if ui.collapsing_header("Status & actions", TreeNodeFlags::DEFAULT_OPEN) {
+            // Moved from the launcher Status section.
+            let found = self.game_window_found || status.game_found;
+            ui.text_colored(
+                if found {
+                    [0.45, 0.85, 0.45, 1.0]
+                } else {
+                    [0.85, 0.55, 0.45, 1.0]
+                },
+                if found {
+                    format!("● Game window: \"{}\" found", self.prefs.window_title)
+                } else {
+                    format!("● Game window: \"{}\" not found", self.prefs.window_title)
+                },
+            );
+            let markers_on = self.prefs.in_game_markers;
+            ui.text_colored(
+                if markers_on {
+                    [0.45, 0.85, 0.45, 1.0]
+                } else {
+                    [0.65, 0.65, 0.65, 1.0]
+                },
+                if markers_on {
+                    "● Markers on"
+                } else {
+                    "● Markers off"
+                },
+            );
+            ui.same_line();
+            if ui.small_button(if markers_on { "Turn off" } else { "Turn on" }) {
+                self.toggle_markers_bind();
+            }
+            let qmode = if self.prefs.quick_map_toggle_mode {
+                "toggle"
+            } else {
+                "hold"
+            };
+            let qkey = if self.prefs.quick_map_hold_vk == 0 {
+                "—".to_string()
+            } else {
+                crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
+            };
+            ui.text(format!("Quick map: {qkey} ({qmode})"));
+            if inbox_count > 0 {
+                ui.text(format!("Teach inbox: {inbox_count} waiting"));
+                ui.same_line();
+                if ui.small_button("Open Teach") {
+                    self.set_view_open(ViewKind::Teach, true);
+                }
+            }
+            let syncing = matches!(
+                *self
+                    .journal_sync_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+                JournalSyncUiState::Running
+            );
+            if ui.button(if syncing {
+                "Syncing…"
+            } else {
+                "Sync Journal"
+            }) && !syncing
+            {
+                self.sync_journal();
+            }
+            if let Some(jstatus) = &self.journal_status {
+                ui.text_disabled(jstatus.clone());
+            }
+            {
+                let state = self
+                    .update_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match &state {
+                    UpdateUiState::Available(offer) => {
+                        ui.text_colored(
+                            theme.heading,
+                            format!("Update v{} available", offer.version),
+                        );
+                        let offer = offer.clone();
+                        if ui.button("Download update") {
+                            self.download_update(&offer);
+                        }
+                    }
+                    UpdateUiState::Checking => {
+                        ui.text_disabled("Checking for updates…");
+                    }
+                    UpdateUiState::Failed(error) => {
+                        ui.text_colored([1.0, 0.55, 0.32, 1.0], format!("Update error: {error}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         if ui.collapsing_header("Pipeline", TreeNodeFlags::DEFAULT_OPEN) {
             ui.text_wrapped(format!("Status: {}", status.message));
@@ -4619,7 +4627,7 @@ impl App {
             .character
             .as_deref()
             .unwrap_or(progress::LOCAL_CHARACTER);
-        if let Some(combo) = ui.begin_combo("Character", current) {
+        if let Some(combo) = ui.begin_combo("##character", current) {
             let mut selected = None;
             for name in &chars {
                 let summary = self
