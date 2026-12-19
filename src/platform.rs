@@ -328,10 +328,10 @@ mod native {
                 SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow,
                 GWLP_USERDATA, GWL_EXSTYLE, HWND_MESSAGE, HWND_TOPMOST, IDI_APPLICATION,
                 MB_ICONINFORMATION, MB_OK, MF_STRING, MSG, PM_NOREMOVE, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, TPM_NONOTIFY, TPM_RETURNCMD,
-                TPM_RIGHTBUTTON, ULW_ALPHA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_QUIT,
-                WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TRANSPARENT,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOW,
+                SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
+                WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_USER,
+                WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
             },
         },
     };
@@ -575,6 +575,38 @@ mod native {
                     std::io::Error::last_os_error()
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Show/hide the canvas window. With `activate=false` the show
+    /// uses SW_SHOWNOACTIVATE: display-only states (hidden overlay
+    /// with pinned windows, or the quick-map picture) must appear
+    /// without stealing focus from the game. (winit's set_visible
+    /// activates the window, and WS_EX_NOACTIVATE is only applied
+    /// afterwards by the click-through toggle — too late.)
+    pub fn set_window_visible(
+        window: &Window,
+        visible: bool,
+        activate: bool,
+    ) -> Result<(), String> {
+        let raw = window
+            .window_handle()
+            .map_err(|e| format!("couldn't get overlay HWND: {e}"))?
+            .as_raw();
+        let hwnd = match raw {
+            raw_window_handle::RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
+            _ => return Err("overlay doesn't have a Win32 window handle".to_string()),
+        };
+        let cmd = if !visible {
+            SW_HIDE
+        } else if activate {
+            SW_SHOW
+        } else {
+            SW_SHOWNOACTIVATE
+        };
+        unsafe {
+            ShowWindow(hwnd, cmd);
         }
         Ok(())
     }
@@ -1312,6 +1344,14 @@ mod native {
         Err("mouse click-through is only supported on Windows".to_string())
     }
 
+    pub fn set_window_visible(
+        _window: &Window,
+        _visible: bool,
+        _activate: bool,
+    ) -> Result<(), String> {
+        Err("window visibility control is only supported on Windows".to_string())
+    }
+
     pub fn set_marker_passthrough(_window: &Window) -> Result<(), String> {
         Err("marker click-through is only supported on Windows".to_string())
     }
@@ -1379,6 +1419,10 @@ pub use native::{cursor_screen_pos, pressed_vks, Hotkeys};
 
 pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
     native::set_click_through(window, enabled)
+}
+
+pub fn set_window_visible(window: &Window, visible: bool, activate: bool) -> Result<(), String> {
+    native::set_window_visible(window, visible, activate)
 }
 
 pub fn set_marker_passthrough(window: &Window) -> Result<(), String> {

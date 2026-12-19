@@ -311,7 +311,15 @@ fn main() {
                     visible = app.canvas_visible();
                     prev_visible = visible;
                     if window.is_visible() != Some(visible) {
-                        window.set_visible(visible);
+                        // Display-only states (overlay hidden with
+                        // pinned/quick-map picture) must appear
+                        // without activating: focus stays in the game.
+                        let activate = !app.ui_hidden() && !app.quick_map_active_now();
+                        if let Err(error) =
+                            platform::set_window_visible(&window, visible, activate)
+                        {
+                            eprintln!("Couldn't toggle canvas visibility: {error}");
+                        }
                     }
                     if app.take_bindings_changed() {
                         if let Some(hotkeys) = &hotkeys {

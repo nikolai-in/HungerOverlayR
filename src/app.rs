@@ -736,6 +736,12 @@ pub struct App {
     /// the pinned-map picture (shown while hidden) reuses it so
     /// the picture sits exactly where the viewport was.
     map_viewport_rect: Option<crate::window_bounds::Rect>,
+    /// Measured Map-window chrome (outer size minus viewport
+    /// size), so the frame can fit the map aspect exactly:
+    /// window height = viewport height at the map's aspect plus
+    /// this chrome, leaving no letterbox margins in the viewport.
+    map_chrome_w: f32,
+    map_chrome_h: f32,
 }
 
 impl App {
@@ -858,6 +864,8 @@ impl App {
             launcher_content_h: 0.0,
             map_dragging: false,
             map_viewport_rect: None,
+            map_chrome_w: 0.0,
+            map_chrome_h: 0.0,
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
@@ -1583,8 +1591,11 @@ impl App {
             Some(min) => [size[0].max(min[0]), size[1].max(min[1])],
             None => size,
         };
-        // The Map window locks to the selected map's aspect ratio
-        // (width from last frame's actual size, height derived),
+        // The Map window frame fits the map: height is derived so
+        // the *viewport* (outer size minus the measured chrome:
+        // title bar, toolbar, legend, padding) has exactly the
+        // map's aspect — the image fills it with no letterbox
+        // margins. Width comes from last frame's actual size,
         // applied every frame so drags resize width-only. The
         // launcher locks its height to the measured content height
         // (width stays user-resizable via last frame's width).
@@ -1609,8 +1620,11 @@ impl App {
                         size[0]
                     }
                     .max(520.0 * fs)
-                    .max(460.0 * fs * aspect);
-                    ([w, w / aspect], Condition::Always)
+                    // Keep the total height >= the 460px floor:
+                    // viewport height = (w - chrome_w) / aspect.
+                    .max(((460.0 * fs - self.map_chrome_h).max(0.0) * aspect) + self.map_chrome_w);
+                    let h = ((w - self.map_chrome_w).max(1.0) / aspect) + self.map_chrome_h;
+                    ([w, h], Condition::Always)
                 }
                 None => (size, Condition::FirstUseEver),
             }
@@ -3149,8 +3163,26 @@ impl App {
                             width: avail[0].round() as i32,
                             height: avail[1].round() as i32,
                         });
+                        // Chrome = last frame's outer window size
+                        // minus this viewport: lets the frame-fit
+                        // sizing above converge next frame.
+                        if self.map_last_size[0] > 0.0 && self.map_last_size[1] > 0.0 {
+                            self.map_chrome_w =
+                                (self.map_last_size[0] - avail[0]).clamp(0.0, 200.0);
+                            self.map_chrome_h =
+                                (self.map_last_size[1] - avail[1]).clamp(0.0, 400.0);
+                        }
                         self.draw_map_contents(
-                            ui, texture, &entries, &entry_tex, map_w, map_h, origin, avail, true,
+                            ui,
+                            texture,
+                            &entries,
+                            &entry_tex,
+                            map_w,
+                            map_h,
+                            origin,
+                            avail,
+                            true,
+                            self.opacity(),
                             None,
                         );
                     });
@@ -3256,7 +3288,11 @@ impl App {
     /// tooltips (Map window); the pinned-map picture passes
     /// false and just renders the current framing. `player`
     /// (map coords) draws the white player dot used by the
-    /// quick-map picture.
+    /// quick-map picture. `alpha` is applied explicitly to the
+    /// image and every marker colour: ImGui's style alpha only
+    /// affects widget/style colours, never explicit draw-list
+    /// colours, so without this the picture ignores all opacity
+    /// settings.
     #[allow(clippy::too_many_arguments)]
     fn draw_map_contents(
         &mut self,
@@ -3269,6 +3305,7 @@ impl App {
         origin: [f32; 2],
         avail: [f32; 2],
         interactive: bool,
+        alpha: f32,
         player: Option<(f64, f64)>,
     ) {
         let fit_scale = (avail[0] / map_w).min(avail[1] / map_h);
@@ -3327,6 +3364,7 @@ impl App {
                         img_min,
                         [img_min[0] + img_size[0], img_min[1] + img_size[1]],
                     )
+                    .col([1.0, 1.0, 1.0, alpha])
                     .build();
                 for (e, tex) in entries.iter().zip(entry_tex.iter()) {
                     let p = [
@@ -3335,15 +3373,15 @@ impl App {
                     ];
                     if e.pin {
                         draw_list
-                            .add_circle(p, 8.0, [0.08, 0.08, 0.08, 0.9])
+                            .add_circle(p, 8.0, [0.08, 0.08, 0.08, 0.9 * alpha])
                             .filled(true)
                             .build();
                         draw_list
-                            .add_circle(p, 6.0, [0.96, 0.79, 0.4, 1.0])
+                            .add_circle(p, 6.0, [0.96, 0.79, 0.4, alpha])
                             .filled(true)
                             .build();
                         draw_list
-                            .add_circle(p, 2.5, [0.1, 0.1, 0.1, 1.0])
+                            .add_circle(p, 2.5, [0.1, 0.1, 0.1, alpha])
                             .filled(true)
                             .build();
                     } else {
@@ -3357,32 +3395,36 @@ impl App {
                             )
                         };
                         draw_list
-                            .add_circle(p, 11.5, [0.08, 0.08, 0.08, outline_a])
+                            .add_circle(p, 11.5, [0.08, 0.08, 0.08, outline_a * alpha])
                             .filled(true)
                             .build();
-                        draw_list.add_circle(p, 9.0, color).filled(true).build();
+                        draw_list
+                            .add_circle(p, 9.0, [color[0], color[1], color[2], color[3] * alpha])
+                            .filled(true)
+                            .build();
                         let number = e.n.to_string();
                         let text_size = ui.calc_text_size(&number);
                         let text_pos = [p[0] - text_size[0] / 2.0, p[1] - text_size[1] / 2.0];
                         draw_list.add_text(
                             [text_pos[0] + 1.0, text_pos[1] + 1.0],
-                            [0.0, 0.0, 0.0, 0.85],
+                            [0.0, 0.0, 0.0, 0.85 * alpha],
                             &number,
                         );
-                        draw_list.add_text(text_pos, [1.0, 1.0, 1.0, 1.0], &number);
+                        draw_list.add_text(text_pos, [1.0, 1.0, 1.0, alpha], &number);
                     }
                     if let Some(tex) = tex {
                         draw_list
                             .add_rect(
                                 [p[0] + 9.0, p[1] - 14.0],
                                 [p[0] + 38.0, p[1] + 15.0],
-                                [0.08, 0.08, 0.08, 0.85],
+                                [0.08, 0.08, 0.08, 0.85 * alpha],
                             )
                             .rounding(4.0)
                             .filled(true)
                             .build();
                         draw_list
                             .add_image(*tex, [p[0] + 10.5, p[1] - 12.5], [p[0] + 36.5, p[1] + 13.5])
+                            .col([1.0, 1.0, 1.0, alpha])
                             .build();
                     }
                     if hovered && (mouse_pos[0] - p[0]).hypot(mouse_pos[1] - p[1]) < 14.0 {
@@ -3401,11 +3443,11 @@ impl App {
                     {
                         let r = (img_size[0] / 40.0).clamp(6.0, 13.0);
                         draw_list
-                            .add_circle(p, r + 1.5, [0.08, 0.08, 0.08, 0.9])
+                            .add_circle(p, r + 1.5, [0.08, 0.08, 0.08, 0.9 * alpha])
                             .filled(true)
                             .build();
                         draw_list
-                            .add_circle(p, r, [1.0, 1.0, 1.0, 1.0])
+                            .add_circle(p, r, [1.0, 1.0, 1.0, alpha])
                             .filled(true)
                             .build();
                     }
@@ -3483,11 +3525,14 @@ impl App {
                 width: 520,
                 height: 440,
             });
-        let _alpha = quick.then(|| {
-            ui.push_style_var(StyleVar::Alpha(
-                self.prefs.quick_map_opacity.clamp(0.4, 1.0),
-            ))
-        });
+        // Explicit alpha for the image/markers (style alpha does
+        // not reach draw-list colours): quick-map opacity when
+        // key-activated, pinned opacity while hidden+pinned.
+        let alpha = if quick {
+            self.prefs.quick_map_opacity.clamp(0.4, 1.0)
+        } else {
+            self.prefs.pinned_opacity.clamp(0.3, 1.0)
+        };
         let _pad = ui.push_style_var(StyleVar::WindowPadding([0.0, 0.0]));
         let _border = ui.push_style_var(StyleVar::WindowBorderSize(0.0));
         ui.window("##pinned-map")
@@ -3508,7 +3553,8 @@ impl App {
                 let origin = ui.cursor_screen_pos();
                 let avail = ui.content_region_avail();
                 self.draw_map_contents(
-                    ui, texture, &entries, &entry_tex, map_w, map_h, origin, avail, false, player,
+                    ui, texture, &entries, &entry_tex, map_w, map_h, origin, avail, false, alpha,
+                    player,
                 );
             });
         self.ui_rects.push((ViewKind::Map, rect));
