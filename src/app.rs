@@ -1938,6 +1938,15 @@ impl App {
                         dl.add_text([px, py], pin_col, "\u{f08d}");
                         ui.set_window_font_scale(1.0);
                     }
+                    // Version in the launcher header (top-right,
+                    // vertically centred in the title bar).
+                    if kind == ViewKind::Launcher {
+                        let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+                        let ts = ui.calc_text_size(&ver);
+                        let vx = wp[0] + ws[0] - ts[0] - 10.0;
+                        let vy = wp[1] + ((title_h - ts[1]) / 2.0).max(0.0);
+                        dl.add_text([vx, vy], glyph_col, &ver);
+                    }
                     if hovered {
                         dl.add_rect([x0, y0], [x0 + 20.0, y0 + 20.0], [0.72, 0.30, 0.25, 0.9])
                             .rounding(4.0)
@@ -2123,15 +2132,7 @@ impl App {
                 self.quit_requested = true;
             }
         }
-        let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
-        let tw = ui.calc_text_size(&ver)[0];
-        // Right-align the version (cursor coords are window-local,
-        // content starts after the window padding).
-        let pad_x = ui.clone_style().window_padding[0];
-        let avail = ui.content_region_avail()[0];
-        let cur_y = ui.cursor_pos()[1];
-        ui.set_cursor_pos([(pad_x + avail - tw).max(pad_x), cur_y]);
-        ui.text_disabled(ver);
+        // (Version lives in the title bar, drawn in view_window.)
     }
 
     fn search(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
