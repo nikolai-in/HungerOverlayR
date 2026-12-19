@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.9.0] - 2026-12-19
+
+### Features
+
+- Move version text into the launcher header ([`ecf4849`](https://github.com/nikolai-in/HungerOverlayR/commit/ecf48497093a25f877a43c748389ee7989b07a07))
+
+
+### Chores
+
+- ci: drop git-cliff GitHub metadata fetch that 403s in Actions ([`a14bb85`](https://github.com/nikolai-in/HungerOverlayR/commit/a14bb855198190ec47044f38ec738e670e95c02e))
+
+
+### Other
+
+- Release v0.9.0: version bump ([`fa2ab63`](https://github.com/nikolai-in/HungerOverlayR/commit/fa2ab6375144441e2592aa569bc5e25628f7154d))
+
+- Store game data in %APPDATA% with download; fix multi-monitor pass-through ([`a6d8a92`](https://github.com/nikolai-in/HungerOverlayR/commit/a6d8a92f0effa6e2b31d81f1a529e4cb7f7af14e))
+
 ## [v0.8.1] - 2026-12-19
 
 ### Features
