@@ -1994,7 +1994,7 @@ impl App {
             }
             ui.same_line_with_spacing(0.0, gap);
             let _c4 = ui.push_style_color(StyleColor::ButtonHovered, [0.45, 0.18, 0.15, 1.0]);
-            if ui.button_with_size("Exit overlay", [bw, 26.0]) {
+            if ui.button_with_size(format!("\u{f2f5} Exit overlay"), [bw, 26.0]) {
                 self.quit_requested = true;
             }
         }
@@ -4464,7 +4464,7 @@ impl App {
 
     fn settings(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
         if ui.collapsing_header("Panel & display", TreeNodeFlags::DEFAULT_OPEN) {
-            if ui.button("Exit overlay") {
+            if ui.button("\u{f2f5} Exit overlay") {
                 self.quit_requested = true;
             }
             ui.same_line();
