@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.8.1] - 2026-12-19
+
+### Features
+
+- Add FA exit icon to Exit buttons ([`a905623`](https://github.com/nikolai-in/HungerOverlayR/commit/a90562395c1eef86c10a804446f8d56d1b7aa79e))
+
+
+### Bug Fixes
+
+- Fix map opacity, quick-show focus steal, and map frame fit ([`41cbbdf`](https://github.com/nikolai-in/HungerOverlayR/commit/41cbbdf88db05f7199b7264df02f4de3faf00744))
+
+
+### Other
+
+- Release v0.8.1: version bump ([`c15ed91`](https://github.com/nikolai-in/HungerOverlayR/commit/c15ed91edf7ffbfff531e8785310c15d06068996))
+
+- Stop map frame-fit oscillation ([`7034f66`](https://github.com/nikolai-in/HungerOverlayR/commit/7034f66acb67fa485481f018d12d7873b4e37942))
+
 ## [v0.8.0] - 2026-12-17
 
 ### Features
@@ -23,7 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- Release v0.8.0: README screenshots, version bump ([`be15c0b`](https://github.com/nikolai-in/HungerOverlayR/commit/be15c0b03fbfda14503d003bc2b1f4640b7a680f))
+- Release v0.8.0: README screenshots, version bump ([`13ca213`](https://github.com/nikolai-in/HungerOverlayR/commit/13ca21377246a4dd706ef5f3901ee09935a07351))
 
 - Quick map uses the loose picture; title-bar-only dragging; zoom floor 100% ([`f9b0fb2`](https://github.com/nikolai-in/HungerOverlayR/commit/f9b0fb2e77b6355019acac67cad42acc96808c04))
 
