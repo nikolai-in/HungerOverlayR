@@ -153,6 +153,10 @@ pub enum LiveCaptureCommand {
     /// Seed the last-known player position (persisted quick-map
     /// position from a previous session) before any map is opened.
     SeedMapView(Option<(String, f64, f64)>),
+    /// Point the supervisor at a different data folder (after a
+    /// game-data download into %APPDATA%): caches are dropped and
+    /// the icon index/maps reload from the new folder.
+    SetDataDir(PathBuf),
 }
 
 /// Frame-channel messages (commands travel on their own unbounded channel
@@ -449,6 +453,12 @@ impl LiveCapture {
     /// previous session); real detections override it as usual.
     pub fn seed_map_view(&self, pos: Option<(String, f64, f64)>) {
         let _ = self.cmd_tx.send(LiveCaptureCommand::SeedMapView(pos));
+    }
+
+    /// Repoint the supervisor at a new data folder (after a
+    /// game-data download); index/maps reload from there.
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        let _ = self.cmd_tx.send(LiveCaptureCommand::SetDataDir(dir));
     }
 
     /// Last known player position (slug, x, y, map currently open),
@@ -824,6 +834,36 @@ impl Supervisor {
             LiveCaptureCommand::SeedMapView(pos) => {
                 self.last_map_view = pos;
                 self.player_candidate = None;
+            }
+            LiveCaptureCommand::SetDataDir(dir) => {
+                self.data_dir = dir.clone();
+                self.learn = LearnStore::new(&dir);
+                self.index = None;
+                self.recogniser = None;
+                self.map_data = None;
+                self.map_prepared = None;
+                self.map_load_rx = None;
+                self.map_load_done = false;
+                self.item_titles = None;
+                self.marker_image_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                self.quest_image_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                self.quest_slug_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                if self.enabled {
+                    self.ensure_maps();
+                    self.ensure_index();
+                    if self.index.is_some() {
+                        self.recogniser.get_or_insert_with(|| Recogniser::new(600));
+                    }
+                }
             }
         }
     }

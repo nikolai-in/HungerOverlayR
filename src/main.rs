@@ -341,17 +341,21 @@ fn main() {
                     } else {
                         match platform::cursor_screen_pos() {
                             Some((px, py)) => {
+                                // Hit-test in physical pixels: the
+                                // cursor may be on a monitor with a
+                                // different DPI scale than the canvas
+                                // monitor (dividing by the canvas
+                                // scale misplaced it there).
                                 let scale = window.scale_factor().max(0.01) as f32;
-                                // Canvas-local logical coords: screen
-                                // coords minus the canvas origin (the
-                                // canvas may sit on a secondary monitor).
-                                let origin = window
+                                let origin_px = window
                                     .outer_position()
-                                    .map(|p| (p.x as f32 / scale, p.y as f32 / scale))
+                                    .map(|p| (p.x as f32, p.y as f32))
                                     .unwrap_or((0.0, 0.0));
-                                !app.cursor_in_ui(
-                                    px as f32 / scale - origin.0,
-                                    py as f32 / scale - origin.1,
+                                !app.cursor_in_ui_physical(
+                                    px as f32,
+                                    py as f32,
+                                    origin_px,
+                                    scale,
                                 )
                             }
                             None => false,

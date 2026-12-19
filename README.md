@@ -62,6 +62,13 @@ Requires a recent stable Rust toolchain and a working graphics driver:
 cargo run
 ```
 
+Game data (`db.json`, images, map data) lives in `%APPDATA%\hunger-overlay\data` by
+default. A release zip's bundled `data/` is copied there on first run (and refreshed on
+version bump); with no data found anywhere, the app downloads it from the upstream
+HungerOverlay repo in the background — or use **Settings → Game data → Download game
+data** anytime to refresh it (your progress/teach files are kept). `HUNGER_OVERLAY_DATA`
+still overrides the location for development.
+
 ### Virtual machines and software rendering
 
 The ImGui renderer needs OpenGL 3.0 or newer (3.3 core preferred; 3.0 compatibility is

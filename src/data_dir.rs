@@ -1,9 +1,18 @@
 // Where the overlay keeps data/ and settings.
-// In development / portable layout it looks for:
-// 1. HUNGER_OVERLAY_DATA env var if set
-// 2. ./data
-// 3. ../HungerOverlay/data (sibling repo data in workspace)
-// 4. %APPDATA%/hunger-overlay/data
+//
+// Resolution order (resolve_data_dir):
+// 1. HUNGER_OVERLAY_DATA env var if set (and it exists)
+// 2. %APPDATA%/hunger-overlay/data, once populated (seeded from
+//    the bundled release data or downloaded — see below); this is
+//    the long-term home so data survives exe replacement/self-update
+// 3. Development layouts: ./data, ../HungerOverlay/data (sibling
+//    repo), exe-relative equivalents — used directly, never seeded
+// 4. Bundled release data next to the exe (<exe>/data)
+// 5. The %APPDATA% path (empty; the Settings download fills it)
+//
+// resolve_with_seed additionally copies a bundled release data/
+// into %APPDATA% on first run (see seed_data), so a release zip's
+// data outlives the folder the zip was extracted to.
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -11,31 +20,89 @@ use std::{
 
 const STAMP: &str = ".seed-version";
 
-pub fn resolve_data_dir() -> PathBuf {
-    if let Ok(custom) = env::var("HUNGER_OVERLAY_DATA") {
-        let p = PathBuf::from(custom);
-        if p.exists() {
-            return p;
-        }
-    }
-    for candidate in ["data", "../HungerOverlay/data", "../../HungerOverlay/data"] {
-        let p = PathBuf::from(candidate);
-        if p.join("db.json").exists() {
-            return p;
-        }
-    }
-    if let Some(exe) = env::current_exe()
+/// The long-term per-user data folder: %APPDATA%/hunger-overlay/data.
+pub fn appdata_data_dir() -> PathBuf {
+    user_data_dir().join("data")
+}
+
+fn has_db(dir: &Path) -> bool {
+    dir.join("db.json").exists()
+}
+
+fn env_data_dir() -> Option<PathBuf> {
+    env::var_os("HUNGER_OVERLAY_DATA")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-    {
-        for rel in ["data", "../data", "../../HungerOverlay/data"] {
-            let p = exe.join(rel);
-            if p.join("db.json").exists() {
-                return p;
-            }
+}
+
+/// Development layouts (workspace-relative), used directly.
+fn dev_data_dir() -> Option<PathBuf> {
+    for candidate in ["data", "../HungerOverlay/data", "../../HungerOverlay/data"] {
+        let p = PathBuf::from(candidate);
+        if has_db(&p) {
+            return Some(p);
         }
     }
-    user_data_dir().join("data")
+    let exe = exe_dir()?;
+    for rel in ["../data", "../../HungerOverlay/data"] {
+        let p = exe.join(rel);
+        if has_db(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Game data bundled next to the exe in the release zip.
+pub fn bundled_data_dir() -> Option<PathBuf> {
+    let p = exe_dir()?.join("data");
+    has_db(&p).then_some(p)
+}
+
+pub fn resolve_data_dir() -> PathBuf {
+    if let Some(p) = env_data_dir() {
+        return p;
+    }
+    let appdata = appdata_data_dir();
+    if has_db(&appdata) {
+        return appdata;
+    }
+    if let Some(dev) = dev_data_dir() {
+        return dev;
+    }
+    if let Some(bundled) = bundled_data_dir() {
+        return bundled;
+    }
+    appdata
+}
+
+/// Like resolve_data_dir, but a bundled release data/ is first
+/// seeded into %APPDATA% (once per app version) and the seeded
+/// copy is used from then on.
+pub fn resolve_with_seed() -> PathBuf {
+    if let Some(p) = env_data_dir() {
+        return p;
+    }
+    let appdata = appdata_data_dir();
+    if has_db(&appdata) {
+        return appdata;
+    }
+    if let Some(dev) = dev_data_dir() {
+        return dev;
+    }
+    if let Some(bundled) = bundled_data_dir() {
+        return match seed_data(&bundled, &appdata, env!("CARGO_PKG_VERSION")) {
+            Ok(_) => appdata,
+            Err(_) => bundled,
+        };
+    }
+    appdata
 }
 
 pub fn user_data_dir() -> PathBuf {
@@ -79,6 +146,126 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
             fs::copy(entry.path(), dst_path)?;
         }
     }
+    Ok(())
+}
+
+/// Upstream Electron repo archive (its data/ is the game data).
+pub const GAME_DATA_URL: &str =
+    "https://codeload.github.com/CrimsonMods/HungerOverlay/zip/refs/heads/main";
+
+/// Files that are user state, never overwritten by a download:
+/// local/journal progress and anything the Teach pipeline writes.
+fn is_user_file(rel: &Path) -> bool {
+    let s = rel.to_string_lossy().replace('\\', "/");
+    s == "journal-progress.json"
+        || s == "progress.json"
+        || s == "icons/suggestions.json"
+        || s.starts_with("icons/learned/")
+        || s.starts_with("icons/inbox/")
+        || s.starts_with("icons/ignored/")
+}
+
+fn copy_download_tree(src: &Path, dst: &Path, rel: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let child_rel = rel.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_download_tree(&entry.path(), &dst.join(entry.file_name()), &child_rel)?;
+        } else if !is_user_file(&child_rel) {
+            fs::copy(entry.path(), dst.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Download the upstream game data zip and install its data/
+/// folder into `dest` (%APPDATA% data dir), preserving user
+/// files (see is_user_file). Synchronous; call from a thread.
+pub fn download_game_data(dest: &Path) -> Result<(), String> {
+    let base = user_data_dir();
+    fs::create_dir_all(&base).map_err(|e| format!("couldn't create {}: {e}", base.display()))?;
+    fs::create_dir_all(dest).map_err(|e| format!("couldn't create {}: {e}", dest.display()))?;
+    let zip = base.join("game-data-download.zip");
+    // HUNGER_DATA_URL overrides the source (mirror/local testing).
+    let url = env::var("HUNGER_DATA_URL").unwrap_or_else(|_| GAME_DATA_URL.to_string());
+    // Resume a partial download when one is already on disk; if
+    // the server can't resume, drop the partial file and retry fresh.
+    let mut downloaded = false;
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let resume = attempt == 0
+            && fs::metadata(&zip).map(|m| m.len() > 0).unwrap_or(false);
+        let mut cmd = crate::platform::hidden_command("curl.exe");
+        cmd.args(["-sSL", "--fail", "--retry", "3", "--connect-timeout", "30"]);
+        if resume {
+            cmd.arg("-C").arg("-");
+        }
+        match cmd.arg("-o").arg(&zip).arg(&url).status() {
+            Ok(status) if status.success() => {
+                downloaded = true;
+                break;
+            }
+            Ok(status) => {
+                last_err = format!("game data download failed ({status})");
+                if resume {
+                    let _ = fs::remove_file(&zip);
+                }
+            }
+            Err(e) => {
+                last_err = format!("couldn't run curl: {e}");
+                break;
+            }
+        }
+    }
+    if !downloaded {
+        return Err(last_err);
+    }
+    let tmp = base.join("game-data-extract");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("couldn't create {}: {e}", tmp.display()))?;
+    let cmd = format!(
+        "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+        ps_single_quote(&zip.to_string_lossy()),
+        ps_single_quote(&tmp.to_string_lossy())
+    );
+    let status = crate::platform::hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+        .status()
+        .map_err(|e| format!("couldn't run powershell: {e}"))?;
+    let _ = fs::remove_file(&zip);
+    if !status.success() {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("extracting game data failed ({status})"));
+    }
+    // The archive extracts to a single <repo>-<branch>/ folder.
+    let root = fs::read_dir(&tmp)
+        .map_err(|e| format!("couldn't read extracted archive: {e}"))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.is_dir());
+    let result = match root {
+        Some(root) => {
+            let src = root.join("data");
+            if !has_db(&src) {
+                Err("downloaded archive has no data/db.json".to_string())
+            } else {
+                copy_download_tree(&src, dest, Path::new(""))
+                    .map_err(|e| format!("installing game data failed: {e}"))
+            }
+        }
+        None => Err("downloaded archive was empty".to_string()),
+    };
+    let _ = fs::remove_dir_all(&tmp);
+    result?;
+    let _ = fs::write(
+        dest.join(STAMP),
+        format!("downloaded-{}", env!("CARGO_PKG_VERSION")),
+    );
     Ok(())
 }
 

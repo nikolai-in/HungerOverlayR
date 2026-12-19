@@ -626,6 +626,15 @@ enum JournalSyncUiState {
     Done(crate::capture::JournalSyncResult),
 }
 
+/// Game-data download flow state, shared between UI and thread.
+#[derive(Clone, Debug)]
+enum DataDownloadUiState {
+    Idle,
+    Running,
+    Done,
+    Failed(String),
+}
+
 /// Self-update flow state, shared between the UI and background threads.
 #[derive(Clone, Debug)]
 enum UpdateUiState {
@@ -677,6 +686,7 @@ pub struct App {
     video_seek_drag: Option<f64>,
     update_state: Arc<Mutex<UpdateUiState>>,
     journal_sync_state: Arc<Mutex<JournalSyncUiState>>,
+    data_download_state: Arc<Mutex<DataDownloadUiState>>,
     /// Bind capture in progress (action, keys-down snapshot at arm time).
     bind_capture: Option<(BindAction, std::collections::HashSet<u16>)>,
     bindings_dirty: bool,
@@ -751,7 +761,7 @@ pub struct App {
 
 impl App {
     pub fn load() -> Self {
-        let data_dir = data_dir::resolve_data_dir();
+        let data_dir = data_dir::resolve_with_seed();
         let prefs_path = data_dir::settings_file();
         let local_progress_path = data_dir.join("journal-progress.json");
         let mut prefs: NativePrefs = read_json(&prefs_path).unwrap_or_default();
@@ -838,6 +848,7 @@ impl App {
             video_seek_drag: None,
             update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
             journal_sync_state: Arc::new(Mutex::new(JournalSyncUiState::Idle)),
+            data_download_state: Arc::new(Mutex::new(DataDownloadUiState::Idle)),
             bind_capture: None,
             bindings_dirty: false,
             quick_map_on: false,
@@ -885,6 +896,11 @@ impl App {
         }
         app.keep_tab = app.prefs.keep_tab();
         app.keep_hide_complete = app.prefs.keep_hide_complete;
+        // No game data anywhere: fetch it into %APPDATA% in the
+        // background (Settings → Game data shows progress).
+        if app.db.is_none() && app.data_dir == data_dir::appdata_data_dir() {
+            app.start_data_download();
+        }
         app
     }
 
@@ -1149,7 +1165,101 @@ impl App {
         }
     }
 
+    /// Download the upstream game data into %APPDATA% on a
+    /// background thread (curl + Expand-Archive; ~270 MB).
+    /// Completion is picked up by poll_live.
+    pub fn start_data_download(&mut self) {
+        {
+            let mut state = self
+                .data_download_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, DataDownloadUiState::Running) {
+                return;
+            }
+            *state = DataDownloadUiState::Running;
+        }
+        let state = Arc::clone(&self.data_download_state);
+        let spawned = thread::Builder::new()
+            .name("hunger-overlay-data-download".to_string())
+            .spawn(move || {
+                crate::platform::register_thread_name("data download");
+                let result =
+                    crate::data_dir::download_game_data(&crate::data_dir::appdata_data_dir());
+                *state.lock().unwrap_or_else(|e| e.into_inner()) = match result {
+                    Ok(()) => DataDownloadUiState::Done,
+                    Err(e) => DataDownloadUiState::Failed(e),
+                };
+            });
+        if let Err(e) = spawned {
+            *self
+                .data_download_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                DataDownloadUiState::Failed(format!("couldn't start download thread: {e}"));
+        }
+    }
+
+    /// Switch everything to the freshly downloaded %APPDATA% data:
+    /// reload DB/progress, drop caches, repoint the supervisor.
+    fn apply_downloaded_data(&mut self) {
+        let dest = data_dir::appdata_data_dir();
+        self.data_dir = dest.clone();
+        self.local_progress_path = dest.join("journal-progress.json");
+        self.db = Database::load_from_file(&dest.join("db.json")).map(Arc::new);
+        match &self.db {
+            Some(db) => {
+                self.quest_records = db.quests().cloned().collect();
+                self.item_records = db.items().cloned().collect();
+                self.startup_error = None;
+            }
+            None => {
+                self.quest_records.clear();
+                self.item_records.clear();
+            }
+        }
+        self.keep_cache = None;
+        self.price_map = None;
+        let raw_imported: Option<RawProgressFile> = read_json(&dest.join("progress.json"));
+        self.imported = crate::progress::decode_progress(raw_imported.as_ref());
+        self.local = read_json(&self.local_progress_path).unwrap_or_default();
+        let raw_quests: Option<RawQuestsFile> = read_json(
+            &dest
+                .join("maps")
+                .join("raw")
+                .join("expedition")
+                .join("quests.en.json"),
+        );
+        let saves = crate::game_saves::read_game_saves(&crate::game_saves::default_saved_dir());
+        self.game = crate::game_saves::game_progress(&saves, raw_quests.as_ref());
+        self.progress = crate::progress::merge_progress(
+            self.imported.as_ref(),
+            Some(&self.local),
+            Some(&self.game),
+        );
+        self.ensure_character();
+        self.map_markers = None;
+        self.learn = crate::vision::icon_index::LearnStore::new(&dest);
+        self.selected = None;
+        self.live.set_data_dir(dest);
+        self.live_badges_dirty = true;
+        self.refresh_live_badges();
+        self.ui_dirty = true;
+    }
+
     pub fn poll_live(&mut self) {
+        // Game-data download finished: switch to the new data.
+        {
+            let mut state = self
+                .data_download_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, DataDownloadUiState::Done) {
+                *state = DataDownloadUiState::Idle;
+                drop(state);
+                self.apply_downloaded_data();
+            }
+        }
         if self.prefs.in_game_markers && self.live_badges_dirty {
             self.refresh_live_badges();
         }
@@ -1913,14 +2023,29 @@ impl App {
         }
     }
 
-    /// Whether the logical canvas point is inside any drawn window
-    /// (drives OS cursor pass-through for the fullscreen canvas).
-    pub fn cursor_in_ui(&self, x: f32, y: f32) -> bool {
+    /// Whether the physical screen point is inside any drawn
+    /// window (drives OS cursor pass-through for the fullscreen
+    /// canvas). Window rects are canvas-logical; they are mapped
+    /// to physical pixels via the canvas origin + scale. Testing
+    /// in physical space is required on multi-monitor setups:
+    /// dividing the cursor's physical position by the *canvas*
+    /// monitor's scale gives wrong logical coords on a monitor
+    /// with a different DPI scale (e.g. 4K secondary), which
+    /// left pass-through stuck off there.
+    pub fn cursor_in_ui_physical(
+        &self,
+        px: f32,
+        py: f32,
+        origin_px: (f32, f32),
+        scale: f32,
+    ) -> bool {
         self.ui_rects.iter().any(|(_, r)| {
-            x >= r.x as f32
-                && x < (r.x + r.width) as f32
-                && y >= r.y as f32
-                && y < (r.y + r.height) as f32
+            let x0 = origin_px.0 + r.x as f32 * scale;
+            let y0 = origin_px.1 + r.y as f32 * scale;
+            px >= x0
+                && px < x0 + r.width as f32 * scale
+                && py >= y0
+                && py < y0 + r.height as f32 * scale
         })
     }
 
@@ -4463,6 +4588,45 @@ impl App {
     }
 
     fn settings(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+        if ui.collapsing_header("Game data", TreeNodeFlags::DEFAULT_OPEN) {
+            ui.text_disabled(format!("Data folder: {}", self.data_dir.display()));
+            if self.db.is_none() {
+                ui.text_colored(
+                    [1.0, 0.55, 0.32, 1.0],
+                    "No game data (db.json) found in this folder.",
+                );
+            }
+            let dl_state = self
+                .data_download_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let running = matches!(dl_state, DataDownloadUiState::Running);
+            let _disabled = ui.begin_disabled(running);
+            if ui.button(if running {
+                "Downloading game data…"
+            } else {
+                "Download game data"
+            }) {
+                self.start_data_download();
+            }
+            drop(_disabled);
+            if ui.is_item_hovered() {
+                ui.tooltip_text(
+                    "Downloads the HungerOverlay game data (~270 MB) from GitHub into %APPDATA%\\hunger-overlay\\data. Your progress and taught icons are kept.",
+                );
+            }
+            match &dl_state {
+                DataDownloadUiState::Running => {
+                    ui.text_disabled("Downloading…");
+                }
+                DataDownloadUiState::Failed(e) => {
+                    ui.text_colored([1.0, 0.55, 0.32, 1.0], e.clone());
+                }
+                _ => {}
+            }
+        }
+
         if ui.collapsing_header("Panel & display", TreeNodeFlags::DEFAULT_OPEN) {
             if ui.button("\u{f2f5} Exit overlay") {
                 self.quit_requested = true;

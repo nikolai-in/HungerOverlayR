@@ -46,7 +46,15 @@ impl UiImages {
         max_size: u32,
     ) -> Option<TextureId> {
         let file = image_file(&data_dir.join("images"), site_path);
-        self.get_file(gl, &file, max_size, &format!("{site_path}#{max_size}"))
+        // The data dir is part of the key: after a game-data
+        // download switches folders, same-path images must not
+        // keep serving the previous folder's textures.
+        self.get_file(
+            gl,
+            &file,
+            max_size,
+            &format!("{}|{site_path}#{max_size}", data_dir.display()),
+        )
     }
 
     /// Texture for an arbitrary local image file (e.g. Teach inbox/learned
