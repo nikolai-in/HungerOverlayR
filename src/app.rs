@@ -742,6 +742,11 @@ pub struct App {
     /// this chrome, leaving no letterbox margins in the viewport.
     map_chrome_w: f32,
     map_chrome_h: f32,
+    /// Slug + chrome the current derived window size was fitted
+    /// for. Fitting is event-driven (on slug/chrome change only)
+    /// so manual resizes are never fought frame-to-frame.
+    map_fit_slug: Option<String>,
+    map_fit_chrome: [f32; 2],
 }
 
 impl App {
@@ -866,6 +871,8 @@ impl App {
             map_viewport_rect: None,
             map_chrome_w: 0.0,
             map_chrome_h: 0.0,
+            map_fit_slug: None,
+            map_fit_chrome: [0.0, 0.0],
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
@@ -1595,9 +1602,9 @@ impl App {
         // the *viewport* (outer size minus the measured chrome:
         // title bar, toolbar, legend, padding) has exactly the
         // map's aspect — the image fills it with no letterbox
-        // margins. Width comes from last frame's actual size,
-        // applied every frame so drags resize width-only. The
-        // launcher locks its height to the measured content height
+        // margins. Applied only on fit events (map switch / first
+        // chrome measurement), never frame-to-frame. The launcher
+        // locks its height to the measured content height
         // (width stays user-resizable via last frame's width).
         let (size, size_cond) = if kind == ViewKind::Launcher {
             let w = if self.launcher_last_size[0] > 0.0 {
@@ -1614,17 +1621,32 @@ impl App {
         } else if kind == ViewKind::Map {
             match self.map_aspect() {
                 Some(aspect) => {
-                    let w = if self.map_last_size[0] > 0.0 {
-                        self.map_last_size[0]
+                    // Event-driven fit only: when the selected map
+                    // or the measured chrome changed since the last
+                    // fit. Otherwise leave sizing alone entirely —
+                    // forcing a derived size every frame fights
+                    // manual resizes (the window kept snapping back).
+                    let needs_fit = self.map_fit_slug.as_deref()
+                        != Some(self.map_selected.as_str())
+                        || (self.map_chrome_h > 0.0
+                            && ((self.map_chrome_w - self.map_fit_chrome[0]).abs() > 4.0
+                                || (self.map_chrome_h - self.map_fit_chrome[1]).abs() > 4.0));
+                    if needs_fit {
+                        let w = size[0]
+                            .max(520.0 * fs)
+                            // Keep the total height >= the 460px floor:
+                            // viewport height = (w - chrome_w) / aspect.
+                            .max(
+                                ((460.0 * fs - self.map_chrome_h).max(0.0) * aspect)
+                                    + self.map_chrome_w,
+                            );
+                        let h = ((w - self.map_chrome_w).max(1.0) / aspect) + self.map_chrome_h;
+                        self.map_fit_slug = Some(self.map_selected.clone());
+                        self.map_fit_chrome = [self.map_chrome_w, self.map_chrome_h];
+                        ([w, h], Condition::Always)
                     } else {
-                        size[0]
+                        (size, Condition::FirstUseEver)
                     }
-                    .max(520.0 * fs)
-                    // Keep the total height >= the 460px floor:
-                    // viewport height = (w - chrome_w) / aspect.
-                    .max(((460.0 * fs - self.map_chrome_h).max(0.0) * aspect) + self.map_chrome_w);
-                    let h = ((w - self.map_chrome_w).max(1.0) / aspect) + self.map_chrome_h;
-                    ([w, h], Condition::Always)
                 }
                 None => (size, Condition::FirstUseEver),
             }
@@ -3148,6 +3170,10 @@ impl App {
         }
 
         let avail = ui.content_region_avail();
+        // Current outer window size (before entering the child):
+        // chrome must be measured against THIS frame's size, not
+        // last frame's, or the fit alternates between two sizes.
+        let parent_size = ui.window_size();
         match texture {
             Some(texture) => {
                 ui.child_window("map-viewport")
@@ -3163,14 +3189,11 @@ impl App {
                             width: avail[0].round() as i32,
                             height: avail[1].round() as i32,
                         });
-                        // Chrome = last frame's outer window size
-                        // minus this viewport: lets the frame-fit
-                        // sizing above converge next frame.
-                        if self.map_last_size[0] > 0.0 && self.map_last_size[1] > 0.0 {
-                            self.map_chrome_w =
-                                (self.map_last_size[0] - avail[0]).clamp(0.0, 200.0);
-                            self.map_chrome_h =
-                                (self.map_last_size[1] - avail[1]).clamp(0.0, 400.0);
+                        // Chrome = this frame's outer window size
+                        // minus this viewport.
+                        if parent_size[0] > 0.0 && parent_size[1] > 0.0 {
+                            self.map_chrome_w = (parent_size[0] - avail[0]).clamp(0.0, 200.0);
+                            self.map_chrome_h = (parent_size[1] - avail[1]).clamp(0.0, 400.0);
                         }
                         self.draw_map_contents(
                             ui,
