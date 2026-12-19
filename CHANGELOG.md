@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- Release v0.8.1: version bump ([`c15ed91`](https://github.com/nikolai-in/HungerOverlayR/commit/c15ed91edf7ffbfff531e8785310c15d06068996))
+- Release v0.8.1: version bump ([`95cae8b`](https://github.com/nikolai-in/HungerOverlayR/commit/95cae8b96c5997d965a55c604b5d8884fb7ce023))
 
 - Stop map frame-fit oscillation ([`7034f66`](https://github.com/nikolai-in/HungerOverlayR/commit/7034f66acb67fa485481f018d12d7873b4e37942))
 

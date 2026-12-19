@@ -23,7 +23,7 @@ body = """\
 {% for entry in commits | commit_groups(groups=commit_parsers_groups) %}
 ### {{ entry.group }}
 {% for commit in entry.commits %}
-- {{ commit.message | split(pat="\n") | first }} ([`{{ commit.id | truncate(length=7, end="") }}`](https://github.com/{{ remote.github.owner }}/{{ remote.github.repo }}/commit/{{ commit.id }}))
+- {{ commit.message | split(pat="\n") | first }} ([`{{ commit.id | truncate(length=7, end="") }}`](https://github.com/nikolai-in/HungerOverlayR/commit/{{ commit.id }}))
 {% endfor %}
 {% endfor %}"""
 footer = """
@@ -47,6 +47,8 @@ commit_parsers = [
     { message = ".*", group = "Other" },
 ]
 
-[remote.github]
-owner = "nikolai-in"
-repo = "HungerOverlayR"
+# No [remote.github] section on purpose: the template above only
+# needs commit ids/messages (the repo URL is hardcoded), and the
+# section makes git-cliff call the GitHub API for metadata —
+# unauthenticated from CI runners that dies with a 403
+# (rate-limited shared IPs), killing the release workflow.
