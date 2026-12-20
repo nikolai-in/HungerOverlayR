@@ -31,9 +31,15 @@ jobs:
         shell: pwsh
         run: |
           git-cliff --config cliff.toml --tag "${{ github.ref_name }}" --output release-notes.md
+          # Only this release's section: from its `## [vX.Y.Z]` heading
+          # up to (but excluding) the next release's heading. Slicing
+          # to EOF attached the entire changelog history to every
+          # release.
           $lines = Get-Content release-notes.md
-          $start = ($lines | Select-String '^## \[' | Select-Object -First 1).LineNumber - 1
-          $notes = ($lines[$start..($lines.Count - 1)] -join "`n").Trim()
+          $hits = @($lines | Select-String '^## \[')
+          $start = $hits[0].LineNumber - 1
+          $end = if ($hits.Count -gt 1) { $hits[1].LineNumber - 2 } else { $lines.Count - 1 }
+          $notes = ($lines[$start..$end] -join "`n").Trim()
           $intro = "Native Rust port of HUNGER Overlay (Windows x64).`n`n## Changelog`n"
           $outro = @'
 
