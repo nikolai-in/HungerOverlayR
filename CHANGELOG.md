@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.9.1] - 2026-12-20
+
+### Bug Fixes
+
+- Fix AMD black overlay background: present canvas as layered window ([`7d4df65`](https://github.com/nikolai-in/HungerOverlayR/commit/7d4df6598d41b5821e28236c49a3e74ac042a5e9))
+
 ## [v0.9.0] - 2026-12-19
 
 ### Features
@@ -19,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- Release v0.9.0: version bump ([`fa2ab63`](https://github.com/nikolai-in/HungerOverlayR/commit/fa2ab6375144441e2592aa569bc5e25628f7154d))
+- Release v0.9.0: version bump ([`e5225b6`](https://github.com/nikolai-in/HungerOverlayR/commit/e5225b6c1ce8c6df6ea309a6488788b14d5810f2))
 
 - Store game data in %APPDATA% with download; fix multi-monitor pass-through ([`a6d8a92`](https://github.com/nikolai-in/HungerOverlayR/commit/a6d8a92f0effa6e2b31d81f1a529e4cb7f7af14e))
 
