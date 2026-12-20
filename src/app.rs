@@ -132,6 +132,20 @@ fn small_btn(ui: &Ui, label: impl AsRef<str>) -> bool {
     ui.button_with_size(label, [w, h])
 }
 
+/// Scale a colour's alpha by `factor`. Explicit draw-list colours
+/// ignore `StyleVar::Alpha` (it only reaches style/widget colours),
+/// so manually drawn art — the title-bar glyphs in `view_window` —
+/// must apply the canvas opacity itself or it stays fully opaque
+/// whatever the Opacity slider says (cf. `draw_map_contents`).
+fn scaled_alpha(color: [f32; 4], factor: f32) -> [f32; 4] {
+    [
+        color[0],
+        color[1],
+        color[2],
+        (color[3] * factor).clamp(0.0, 1.0),
+    ]
+}
+
 /// One drawable marker in map coordinates (quest step or pin).
 struct MapEntry {
     x: f64,
@@ -1890,13 +1904,22 @@ impl App {
                 // hide title-bar art.
                 let dl = ui.get_window_draw_list();
                 dl.with_clip_rect(wp, [wp[0] + ws[0], wp[1] + ws[1]], || {
+                    // Every colour below is an explicit draw-list
+                    // colour, which `StyleVar::Alpha` never reaches:
+                    // scale by the canvas alpha (global opacity, or
+                    // pinned opacity while hidden) pushed in
+                    // `draw_canvas`, or the header icons stay opaque.
+                    let alpha = ui.clone_style().alpha;
                     // Enlarged view glyph in the reserved title
                     // space (built-in title glyphs read too small).
-                    let glyph_col = if ui.is_window_focused() {
-                        theme.heading
-                    } else {
-                        [0.75, 0.72, 0.65, 0.85]
-                    };
+                    let glyph_col = scaled_alpha(
+                        if ui.is_window_focused() {
+                            theme.heading
+                        } else {
+                            [0.75, 0.72, 0.65, 0.85]
+                        },
+                        alpha,
+                    );
                     // Centred in the reserved slot (the eight leading
                     // spaces in the title) and in the title bar.
                     let fs = ui.current_font_size();
@@ -1916,19 +1939,22 @@ impl App {
                             dl.add_rect(
                                 [px0, py0],
                                 [px0 + 20.0, py0 + 20.0],
-                                [1.0, 1.0, 1.0, 0.18],
+                                scaled_alpha([1.0, 1.0, 1.0, 0.18], alpha),
                             )
                             .rounding(4.0)
                             .filled(true)
                             .build();
                         }
-                        let pin_col = if pinned {
-                            theme.heading
-                        } else if pin_hovered {
-                            [1.0, 1.0, 1.0, 1.0]
-                        } else {
-                            [0.85, 0.85, 0.85, 0.7]
-                        };
+                        let pin_col = scaled_alpha(
+                            if pinned {
+                                theme.heading
+                            } else if pin_hovered {
+                                [1.0, 1.0, 1.0, 1.0]
+                            } else {
+                                [0.85, 0.85, 0.85, 0.7]
+                            },
+                            alpha,
+                        );
                         let fs = ui.current_font_size();
                         let pscale = 1.15;
                         let gw = ui.calc_text_size("\u{f08d}")[0] * pscale;
@@ -1948,16 +1974,23 @@ impl App {
                         dl.add_text([vx, vy], glyph_col, &ver);
                     }
                     if hovered {
-                        dl.add_rect([x0, y0], [x0 + 20.0, y0 + 20.0], [0.72, 0.30, 0.25, 0.9])
+                        dl.add_rect(
+                            [x0, y0],
+                            [x0 + 20.0, y0 + 20.0],
+                            scaled_alpha([0.72, 0.30, 0.25, 0.9], alpha),
+                        )
                             .rounding(4.0)
                             .filled(true)
                             .build();
                     }
-                    let col = if hovered {
-                        [1.0, 0.85, 0.80, 1.0]
-                    } else {
-                        [0.80, 0.72, 0.55, 0.9]
-                    };
+                    let col = scaled_alpha(
+                        if hovered {
+                            [1.0, 0.85, 0.80, 1.0]
+                        } else {
+                            [0.80, 0.72, 0.55, 0.9]
+                        },
+                        alpha,
+                    );
                     if kind != ViewKind::Launcher {
                         dl.add_line([x0 + 5.0, y0 + 5.0], [x0 + 15.0, y0 + 15.0], col)
                             .thickness(1.5)
@@ -1971,7 +2004,7 @@ impl App {
                         dl.add_line(
                             [wp[0] + ws[0] - 8.0 - o, wp[1] + ws[1] - 8.0],
                             [wp[0] + ws[0] - 8.0, wp[1] + ws[1] - 8.0 - o],
-                            [1.0, 1.0, 1.0, 0.35],
+                            scaled_alpha([1.0, 1.0, 1.0, 0.35], alpha),
                         )
                         .thickness(1.5)
                         .build();
@@ -4198,7 +4231,11 @@ impl App {
             if inbox_count > 0 {
                 ui.text(format!("Teach inbox: {inbox_count} waiting"));
                 ui.same_line();
-                if small_btn(ui, "Open Teach") {
+                // Distinct ##id: the same label in the Item
+                // recognition section below would otherwise share
+                // this button's ImGui ID (collapsing headers do not
+                // push a new ID scope for their contents).
+                if small_btn(ui, "Open Teach##open-teach-status") {
                     self.set_view_open(ViewKind::Teach, true);
                 }
             }
@@ -4358,7 +4395,7 @@ impl App {
                 dbg.hover_attempted
             ));
             if inbox_count > 0 {
-                if small_btn(ui, "Open Teach") {
+                if small_btn(ui, "Open Teach##open-teach-recognition") {
                     self.set_view_open(ViewKind::Teach, true);
                 }
             }
@@ -5326,6 +5363,19 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()
 mod tests {
     use super::*;
     use crate::data_dir::user_data_dir;
+
+    #[test]
+    fn scaled_alpha_multiplies_and_clamps() {
+        // Title-bar icons are explicit draw-list colours: the canvas
+        // opacity must reach them via scaled_alpha, not StyleVar.
+        assert_eq!(
+            scaled_alpha([0.8, 0.7, 0.6, 0.85], 0.5),
+            [0.8, 0.7, 0.6, 0.425]
+        );
+        assert_eq!(scaled_alpha([1.0, 1.0, 1.0, 1.0], 1.0), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(scaled_alpha([1.0, 1.0, 1.0, 0.9], 1.5), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(scaled_alpha([1.0, 1.0, 1.0, 0.9], 0.0), [1.0, 1.0, 1.0, 0.0]);
+    }
 
     #[test]
     fn default_preferences_have_safe_drop_filter_and_empty_progress() {
