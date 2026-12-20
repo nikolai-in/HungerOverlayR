@@ -5,11 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.9.2] - 2026-12-20
+
+### Bug Fixes
+
+- Fix title-bar icons ignoring opacity and duplicate Debug Open Teach IDs ([`8585e7a`](https://github.com/nikolai-in/HungerOverlayR/commit/8585e7ab55be2a12eb100c1c9c372c1b03c4443c))
+
 ## [v0.9.1] - 2026-12-20
 
 ### Bug Fixes
 
 - Fix AMD black overlay background: present canvas as layered window ([`7d4df65`](https://github.com/nikolai-in/HungerOverlayR/commit/7d4df6598d41b5821e28236c49a3e74ac042a5e9))
+
+
+### Other
+
+- Release v0.9.1: version bump ([`04be935`](https://github.com/nikolai-in/HungerOverlayR/commit/04be93550faa9577e3cab2e82ec54a26d0e475a0))
 
 ## [v0.9.0] - 2026-12-19
 
