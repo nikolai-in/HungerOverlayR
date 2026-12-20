@@ -109,6 +109,31 @@ where
     }
 }
 
+/// Whether the canvas must bypass the OpenGL swap chain and be
+/// presented as a layered window instead.
+///
+/// Consumer AMD Radeon drivers (Adrenalin 23.10+) force their
+/// DXGI-backed swap chain opaque: a cleared pixel with alpha 0 comes
+/// back as opaque black, so a `transparent(true)` WGL window shows a
+/// black fullscreen background behind the panels. AMD confirms
+/// `WGL_TRANSPARENT_ARB` formats are only offered on workstation
+/// cards (GPUOpen-Drivers/AMD-Gfx-Drivers#29), and `wglChoosePixelFormatARB`
+/// ignores that attribute anyway, so no pixel-format choice fixes it.
+/// The marker layer already avoids the swap chain entirely (readback
+/// + `UpdateLayeredWindow` per-pixel alpha) and works on AMD; the
+/// canvas uses the same present path when this returns true. Other
+/// vendors composite the WGL framebuffer alpha correctly and keep
+/// the fast swap-present.
+pub fn needs_layered_present(vendor: &str, renderer: &str) -> bool {
+    let vendor = vendor.to_ascii_lowercase();
+    let renderer = renderer.to_ascii_lowercase();
+    vendor.contains("amd")
+        || vendor.contains("ati technologies")
+        || vendor.contains("advanced micro devices")
+        || renderer.contains("amd")
+        || renderer.contains("radeon")
+}
+
 pub fn unsupported_message(detected: Option<&GlVersion>) -> String {
     let found = detected
         .map(|version| version.to_string())
@@ -210,6 +235,26 @@ mod tests {
     #[test]
     fn probe_returns_none_without_gl_get_string() {
         assert!(probe_version(|_| std::ptr::null()).is_none());
+    }
+
+    #[test]
+    fn layered_present_is_for_amd_vendors_only() {
+        // Consumer Radeon on Windows: vendor "ATI Technologies Inc.",
+        // renderer "AMD Radeon RX 7900 XT" (also newer "Radeon ...").
+        assert!(needs_layered_present(
+            "ATI Technologies Inc.",
+            "AMD Radeon RX 7900 XT"
+        ));
+        assert!(needs_layered_present("", "Radeon RX 5700 XT"));
+        assert!(needs_layered_present("amd", ""));
+        // Vendors whose WGL swap chain composites alpha correctly.
+        assert!(!needs_layered_present(
+            "NVIDIA Corporation",
+            "NVIDIA GeForce RTX 4060"
+        ));
+        assert!(!needs_layered_present("Intel", "Intel(R) UHD Graphics"));
+        assert!(!needs_layered_present("Mesa", "llvmpipe"));
+        assert!(!needs_layered_present("", ""));
     }
 
     #[test]

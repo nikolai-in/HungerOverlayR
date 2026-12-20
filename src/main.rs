@@ -72,6 +72,22 @@ fn main() {
     let mut renderer =
         AutoRenderer::new(gl, &mut imgui).expect("failed to initialize ImGui renderer");
     let gl_for_ui = renderer.gl_context().clone();
+    // AMD consumer drivers force the WGL swap chain opaque (cleared
+    // alpha-0 pixels present as black), so on AMD the canvas bypasses
+    // `swap_buffers` and is presented like the marker layer instead:
+    // render, read back, `UpdateLayeredWindow` with per-pixel alpha.
+    // See `gl_context::needs_layered_present`.
+    let (gl_vendor, gl_renderer) = unsafe {
+        (
+            gl_for_ui.get_parameter_string(glow::VENDOR),
+            gl_for_ui.get_parameter_string(glow::RENDERER),
+        )
+    };
+    let mut use_layered_canvas = cfg!(windows)
+        && hunger_overlay_native::gl_context::needs_layered_present(&gl_vendor, &gl_renderer);
+    eprintln!(
+        "OpenGL vendor: {gl_vendor} renderer: {gl_renderer} layered canvas present: {use_layered_canvas}"
+    );
     let mut images = hunger_overlay_native::ui_images::UiImages::default();
     let mut app = initial_app;
     imgui.io_mut().font_global_scale = (1.0 / platform.hidpi_factor()) as f32 * initial_font_scale;
@@ -172,6 +188,9 @@ fn main() {
         }
     }
     let mut visible = true;
+    // Reused BGRA readback buffer for layered canvas presents (AMD).
+    let mut canvas_pixels: Vec<u8> = Vec::new();
+    let mut canvas_layer_logged = false;
     let mut last_ignore_cursor = false;
     let mut last_frame = Instant::now();
     let mut last_game_window_check = Instant::now() - Duration::from_secs(3);
@@ -545,7 +564,64 @@ fn main() {
                         target.exit();
                         return;
                     }
-                    if let Err(error) = surface.swap_buffers(&gl_context) {
+                    if use_layered_canvas && inner.width > 0 && inner.height > 0 {
+                        // AMD: the swap chain would present the cleared
+                        // (0,0,0,0) background as opaque black. Read the
+                        // premultiplied framebuffer back (the ImGui
+                        // renderer blends SRC_ALPHA over a transparent
+                        // clear, so the result is premultiplied alpha,
+                        // which is what `UpdateLayeredWindow` expects)
+                        // and present it as a layered window instead of
+                        // swapping. See `needs_layered_present`.
+                        let needed = inner.width as usize * inner.height as usize * 4;
+                        if canvas_pixels.len() < needed {
+                            canvas_pixels.resize(needed, 0);
+                        }
+                        unsafe {
+                            renderer
+                                .gl_context()
+                                .pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+                            renderer.gl_context().read_pixels(
+                                0,
+                                0,
+                                inner.width as i32,
+                                inner.height as i32,
+                                glow::BGRA,
+                                glow::UNSIGNED_BYTE,
+                                glow::PixelPackData::Slice(Some(&mut canvas_pixels[..needed])),
+                            );
+                        }
+                        match platform::present_canvas_layer(
+                            &window,
+                            &canvas_pixels[..needed],
+                            inner.width,
+                            inner.height,
+                        ) {
+                            Ok(()) => {
+                                if !canvas_layer_logged {
+                                    canvas_layer_logged = true;
+                                    let transparent = canvas_pixels[..needed]
+                                        .chunks_exact(4)
+                                        .filter(|px| px[3] == 0)
+                                        .count();
+                                    eprintln!(
+                                        "Canvas layered present ok: {}x{} ({transparent} transparent pixels)",
+                                        inner.width, inner.height
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "Canvas layered present failed ({error}); falling back to GL swap"
+                                );
+                                use_layered_canvas = false;
+                                if let Err(error) = surface.swap_buffers(&gl_context) {
+                                    eprintln!("OpenGL buffer swap failed: {error}");
+                                    target.exit();
+                                }
+                            }
+                        }
+                    } else if let Err(error) = surface.swap_buffers(&gl_context) {
                         eprintln!("OpenGL buffer swap failed: {error}");
                         target.exit();
                     }

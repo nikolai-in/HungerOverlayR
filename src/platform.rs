@@ -793,6 +793,7 @@ mod native {
             height,
             dest_x,
             dest_y,
+            WS_EX_LAYERED as isize | WS_EX_TRANSPARENT as isize | WS_EX_NOACTIVATE as isize,
         )
     }
 
@@ -832,7 +833,44 @@ mod native {
         let position = window
             .outer_position()
             .map_err(|error| format!("couldn't get marker position: {error}"))?;
-        present_hwnd(hwnd, rgba, width, height, position.x, position.y)
+        present_hwnd(
+            hwnd,
+            rgba,
+            width,
+            height,
+            position.x,
+            position.y,
+            WS_EX_LAYERED as isize | WS_EX_TRANSPARENT as isize | WS_EX_NOACTIVATE as isize,
+        )
+    }
+
+    /// Present the canvas (interactive panels) as a layered window.
+    /// Same `UpdateLayeredWindow` path as the marker layer, but only
+    /// `WS_EX_LAYERED` is enforced: the canvas toggles
+    /// `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` itself for click-through
+    /// (`set_click_through`), and forcing them here would make the
+    /// panels permanently non-interactive. Used on AMD, where the GL
+    /// swap chain is forced opaque (see `needs_layered_present`).
+    pub fn present_canvas_layer(
+        window: &Window,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let hwnd = hwnd_of(window)
+            .ok_or_else(|| "overlay window doesn't have a Win32 handle".to_string())?;
+        let position = window
+            .outer_position()
+            .map_err(|error| format!("couldn't get overlay position: {error}"))?;
+        present_hwnd(
+            hwnd,
+            bgra,
+            width,
+            height,
+            position.x,
+            position.y,
+            WS_EX_LAYERED as isize,
+        )
     }
 
     fn present_hwnd(
@@ -842,19 +880,18 @@ mod native {
         height: u32,
         dest_x: i32,
         dest_y: i32,
+        required_style: isize,
     ) -> Result<(), String> {
         let required = width as usize * height as usize * 4;
         if width == 0 || height == 0 || rgba.len() < required {
-            return Err("invalid marker framebuffer dimensions".to_string());
+            return Err("invalid layered framebuffer dimensions".to_string());
         }
 
         unsafe {
             // Winit may rewrite its cached HWND styles during show/resize
-            // operations, so enforce the layered passthrough styles at the
+            // operations, so enforce the required layered styles at the
             // moment the native alpha surface is presented as well.
             let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let required_style =
-                WS_EX_LAYERED as isize | WS_EX_TRANSPARENT as isize | WS_EX_NOACTIVATE as isize;
             if current & required_style != required_style {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current | required_style);
                 SetWindowPos(
@@ -891,7 +928,7 @@ mod native {
             let screen_dc = GetDC(std::ptr::null_mut());
             if screen_dc.is_null() {
                 return Err(format!(
-                    "couldn't get screen DC for marker layer: {}",
+                    "couldn't get screen DC for layered window: {}",
                     std::io::Error::last_os_error()
                 ));
             }
@@ -920,7 +957,7 @@ mod native {
             ReleaseDC(std::ptr::null_mut(), screen_dc);
             // The memory DC/DIB stay cached for the next present.
             if let Some(error) = update_error {
-                return Err(format!("couldn't present marker layer: {error}"));
+                return Err(format!("couldn't present layered window: {error}"));
             }
         }
         Ok(())
@@ -1369,6 +1406,15 @@ mod native {
         Err("marker layers are only supported on Windows".to_string())
     }
 
+    pub fn present_canvas_layer(
+        _window: &Window,
+        _bgra: &[u8],
+        _width: u32,
+        _height: u32,
+    ) -> Result<(), String> {
+        Err("layered windows are only supported on Windows".to_string())
+    }
+
     pub fn window_hwnd(_window: &Window) -> Option<usize> {
         None
     }
@@ -1440,6 +1486,18 @@ pub fn present_marker_layer(
     height: u32,
 ) -> Result<(), String> {
     native::present_marker_layer(window, rgba, width, height)
+}
+
+/// Present BGRA canvas pixels onto the overlay window as a layered
+/// window (see `present_marker_layer`). Only used where the GL swap
+/// chain cannot composite alpha (AMD consumer drivers).
+pub fn present_canvas_layer(
+    window: &Window,
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    native::present_canvas_layer(window, bgra, width, height)
 }
 
 /// Raw HWND of a window as `usize` (0/`None` when unavailable), for handing
