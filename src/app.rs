@@ -3576,7 +3576,7 @@ impl App {
         let texture = map
             .image
             .as_deref()
-            .and_then(|path| images.get(gl, &self.data_dir, path, 2048));
+            .and_then(|path| images.get(gl, &self.data_dir, path, 4096));
         let image_path = map.image.clone();
         let entries = self.build_map_entries(markers, &slug);
         // Item thumbnails next to markers at high zoom (when the
@@ -3638,7 +3638,7 @@ impl App {
             }
             None if image_path
                 .as_deref()
-                .is_some_and(|path| images.is_pending(&self.data_dir, path, 2048)) =>
+                .is_some_and(|path| images.is_pending(&self.data_dir, path, 4096)) =>
             {
                 // Loading spinner: eight dots pulsing around a circle
                 // (this imgui version has no arc primitive), with a
