@@ -943,6 +943,9 @@ impl App {
         if app.db.is_none() && app.data_dir == data_dir::appdata_data_dir() {
             app.start_data_download();
         }
+        // Check for a newer release in the background; the launcher
+        // header shows an update button when one is available.
+        app.check_for_update();
         app
     }
 
