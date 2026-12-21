@@ -86,7 +86,30 @@ fn signal_running_instance() {
     );
 }
 
+fn git_output(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
 fn main() {
+    // Dev builds (cargo run) show the commit in the version label:
+    // GIT_COMMIT_HASH (short) + GIT_COMMIT_DIRTY=1 when the tree has
+    // uncommitted or untracked changes. Absent outside a git checkout.
+    // No rerun-if-changed for .git either (see below): the hash rides
+    // the default rerun-on-any-package-change and refreshes on the
+    // next build after a commit/edit.
+    if let Some(hash) = git_output(&["rev-parse", "--short=8", "HEAD"]) {
+        println!("cargo:rustc-env=GIT_COMMIT_HASH={hash}");
+        let dirty = git_output(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty());
+        println!(
+            "cargo:rustc-env=GIT_COMMIT_DIRTY={}",
+            if dirty { "1" } else { "0" }
+        );
+    }
     // No rerun-if-changed directives on purpose: the default
     // (rerun when any package file changes) makes the icon compile
     // run before most links, which is also when

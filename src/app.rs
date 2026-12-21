@@ -207,6 +207,29 @@ fn default_click_through_vk() -> u32 {
     0x4C // VK_L
 }
 
+/// Version label for the header/Settings. Dev builds (cargo run)
+/// append the short commit hash (from build.rs) plus `+dirty` when
+/// the tree has uncommitted or untracked changes, e.g.
+/// `v0.9.2-1a2b3c4d+dirty`. Release builds show just the version.
+fn version_label() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    if cfg!(debug_assertions) {
+        match option_env!("GIT_COMMIT_HASH") {
+            Some(hash) => {
+                let dirty = if option_env!("GIT_COMMIT_DIRTY") == Some("1") {
+                    "+dirty"
+                } else {
+                    ""
+                };
+                format!("v{version}-{hash}{dirty}")
+            }
+            None => format!("v{version}-dev"),
+        }
+    } else {
+        format!("v{version}")
+    }
+}
+
 fn default_quick_map_hold_vk() -> u32 {
     0x05 // VK_XBUTTON1 (Mouse 4)
 }
@@ -2031,7 +2054,7 @@ impl App {
                     // Version in the launcher header (top-right,
                     // vertically centred in the title bar).
                     if kind == ViewKind::Launcher {
-                        let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+                        let ver = version_label();
                         let ts = ui.calc_text_size(&ver);
                         let vx = wp[0] + ws[0] - ts[0] - 10.0;
                         let vy = wp[1] + ((title_h - ts[1]) / 2.0).max(0.0);
@@ -5208,7 +5231,7 @@ impl App {
         }
 
         if ui.collapsing_header("Updates", TreeNodeFlags::empty()) {
-            ui.text(format!("Version {}", env!("CARGO_PKG_VERSION")));
+            ui.text(format!("Version {}", version_label()));
             {
                 let state = self
                     .update_state
