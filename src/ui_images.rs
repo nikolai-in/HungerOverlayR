@@ -3,7 +3,7 @@
 // gallery of icons synchronously on the UI thread froze the overlay for
 // seconds on first visit to a tab (measured ~9s for 88 icons in debug).
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
     thread,
@@ -32,6 +32,9 @@ pub struct UiImages {
     failed: HashSet<String>,
     load_tx: Option<mpsc::Sender<ThumbnailJob>>,
     loaded_rx: Option<mpsc::Receiver<ThumbnailResult>>,
+    /// Finished decode results not yet uploaded (drained from
+    /// `loaded_rx` by `poll_results`, uploaded by `drain_loaded`).
+    ready: VecDeque<ThumbnailResult>,
 }
 
 impl UiImages {
@@ -89,8 +92,38 @@ impl UiImages {
 
     /// Whether a thumbnail for this image is still being decoded in the
     /// background (vs. failed/missing), for loading placeholders.
-    pub fn is_pending(&self, site_path: &str, max_size: u32) -> bool {
-        self.loading.contains(&format!("{site_path}#{max_size}"))
+    /// The key must match the one `get` builds (data-dir prefixed).
+    pub fn is_pending(&self, data_dir: &Path, site_path: &str, max_size: u32) -> bool {
+        self.loading
+            .contains(&format!("{}|{site_path}#{max_size}", data_dir.display()))
+    }
+
+    /// Drain finished decode results into the ready queue; returns how
+    /// many arrived. Called from the main loop between frames so a
+    /// completed load wakes a repaint (damage tracking would
+    /// otherwise sit idle until the next input).
+    pub fn poll_results(&mut self) -> usize {
+        let Some(rx) = &self.loaded_rx else {
+            return 0;
+        };
+        let mut n = 0;
+        loop {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.ready.push_back(result);
+                    n += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        n
+    }
+
+    /// Whether any thumbnail load is in flight or awaiting upload.
+    /// Keeps the canvas repainting (spinner/placeholders) until the
+    /// results are consumed by a draw.
+    pub fn has_inflight(&self) -> bool {
+        !self.loading.is_empty() || !self.ready.is_empty()
     }
 
     fn spawn_loaders(&mut self) {
@@ -132,12 +165,10 @@ impl UiImages {
 
     /// Upload any finished thumbnails and retire their loading markers.
     fn drain_loaded(&mut self, gl: &glow::Context) {
-        let Some(rx) = &self.loaded_rx else {
-            return;
-        };
-        loop {
-            match rx.try_recv() {
-                Ok((key, Some((rgba, width, height)))) => {
+        self.poll_results();
+        while let Some((key, result)) = self.ready.pop_front() {
+            match result {
+                Some((rgba, width, height)) => {
                     self.loading.remove(&key);
                     let texture = unsafe { gl.create_texture().ok() };
                     if let Some(texture) = texture {
@@ -183,11 +214,10 @@ impl UiImages {
                         self.textures.push(texture);
                     }
                 }
-                Ok((key, None)) => {
+                None => {
                     self.loading.remove(&key);
                     self.failed.insert(key);
                 }
-                Err(_) => break,
             }
         }
     }

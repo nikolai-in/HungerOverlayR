@@ -722,6 +722,8 @@ pub struct App {
     /// Teach-tab store (inbox/learned icon crops under data/icons).
     learn: crate::vision::icon_index::LearnStore,
     teach_query: String,
+    /// Accumulated clock for the map-loading spinner animation.
+    map_spinner_t: f32,
     teach_selected_file: Option<String>,
     teach_pick: Option<(String, String)>, // (item path, title)
     map_zoom: f32,
@@ -877,6 +879,7 @@ impl App {
             hotkey_failures: Vec::new(),
             learn,
             teach_query: String::new(),
+            map_spinner_t: 0.0,
             teach_selected_file: None,
             teach_pick: None,
             map_zoom: 1.0,
@@ -3376,9 +3379,34 @@ impl App {
             }
             None if image_path
                 .as_deref()
-                .is_some_and(|path| images.is_pending(path, 2048)) =>
+                .is_some_and(|path| images.is_pending(&self.data_dir, path, 2048)) =>
             {
-                ui.text_disabled("Loading map image...");
+                // Loading spinner: eight dots pulsing around a circle
+                // (this imgui version has no arc primitive), with a
+                // label beneath.
+                let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+                let origin = ui.cursor_screen_pos();
+                let center = [origin[0] + avail[0] / 2.0, origin[1] + avail[1] / 2.0];
+                let radius = 13.0 * fs;
+                self.map_spinner_t += ui.io().delta_time;
+                let t = self.map_spinner_t;
+                let dl = ui.get_window_draw_list();
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                    let pulse = 0.5 + 0.5 * (t * 4.0 - a).cos();
+                    let alpha = 0.15 + 0.85 * pulse;
+                    let p = [center[0] + a.cos() * radius, center[1] + a.sin() * radius];
+                    dl.add_circle(p, 2.4 * fs, [0.85, 0.85, 0.85, alpha])
+                        .filled(true)
+                        .build();
+                }
+                let label = "Loading map…";
+                let ts = ui.calc_text_size(label);
+                dl.add_text(
+                    [center[0] - ts[0] / 2.0, center[1] + radius + 8.0],
+                    [0.7, 0.7, 0.7, 1.0],
+                    label,
+                );
             }
             None => {
                 ui.text_disabled("Map image isn't in data/images yet.");

@@ -295,6 +295,8 @@ fn main() {
                         || mouse_pos != last_mouse_pos
                         || became_visible
                         || app.take_ui_dirty()
+                        || images.poll_results() > 0
+                        || images.has_inflight()
                         || app.update_tag_changed()
                         || last_canvas_generation != Some(generation)
                         || imgui.io().display_size != last_canvas_display
