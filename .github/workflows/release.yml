@@ -43,7 +43,7 @@ jobs:
           $intro = "Native Rust port of HUNGER Overlay (Windows x64).`n`n## Changelog`n"
           $outro = @'
 
-            Download the zip, extract it, and run `hunger-overlay-native.exe`.
+            Download the zip, extract it, and run `HungerOverlay.exe`.
             The zip includes the game `data/` folder next to the exe; if you
             unpack it elsewhere, point `HUNGER_OVERLAY_DATA` at a data folder
             (e.g. from the Electron HungerOverlay repo).
@@ -75,7 +75,7 @@ jobs:
         run: |
           $stage = "dist/HungerOverlay"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/hunger-overlay-native.exe $stage/
+          Copy-Item target/x86_64-pc-windows-msvc/release/HungerOverlay.exe $stage/
           if (Test-Path upstream/data) {
             Copy-Item -Recurse upstream/data $stage/data
             Write-Host "Bundled upstream data/ into release"
@@ -83,7 +83,7 @@ jobs:
             Write-Warning "No upstream data fetched; release zip will contain only the exe"
           }
           Compress-Archive -Path $stage -DestinationPath "HungerOverlay-${{ github.ref_name }}-windows-x64.zip"
-          Copy-Item target/x86_64-pc-windows-msvc/release/hunger-overlay-native.exe "HungerOverlay-${{ github.ref_name }}-windows-x64.exe"
+          Copy-Item target/x86_64-pc-windows-msvc/release/HungerOverlay.exe "HungerOverlay.exe"
 
       - name: Publish GitHub release
         if: startsWith(github.ref, 'refs/tags/')

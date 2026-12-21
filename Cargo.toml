@@ -3,6 +3,16 @@ name = "hunger-overlay-native"
 version = "0.9.2"
 edition = "2021"
 description = "Native Rust and Dear ImGui port of HUNGER Overlay"
+# Only the explicit [[bin]] below; src/main.rs autodiscovery would
+# otherwise also build a duplicate hunger-overlay-native binary.
+autobins = false
+
+# The shipped binary is simply HungerOverlay.exe — the same name in
+# release assets and from `cargo run` — instead of version-suffixed
+# file names that self-updates would otherwise strand.
+[[bin]]
+name = "HungerOverlay"
+path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23"

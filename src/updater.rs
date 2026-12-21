@@ -110,7 +110,11 @@ pub fn pick_update(release: Option<&GithubRelease>, current: &str) -> Option<Upd
     }
     let asset = release.assets.iter().find(|a| {
         let name = a.name.to_ascii_lowercase();
-        name.ends_with("-portable.exe") || name.ends_with("-windows-x64.exe")
+        // Current releases ship a plain HungerOverlay.exe (stable
+        // name, updated in place); older ones used versioned names.
+        name == "hungeroverlay.exe"
+            || name.ends_with("-portable.exe")
+            || name.ends_with("-windows-x64.exe")
     })?;
     let url = asset.browser_download_url.clone()?;
     let sha256 = asset
@@ -234,6 +238,32 @@ mod tests {
         assert_eq!(offer.version, "0.3.0");
         assert_eq!(offer.url, "https://x/new.exe");
         assert_eq!(offer.sha256.as_deref(), Some(sha.as_str()));
+    }
+
+    #[test]
+    fn pick_update_accepts_plain_hungeroverlay_exe_asset() {
+        let rel = GithubRelease {
+            tag_name: Some("v0.9.4".to_string()),
+            html_url: None,
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                ReleaseAsset {
+                    name: "HungerOverlay-v0.9.4-windows-x64.zip".to_string(),
+                    browser_download_url: Some("https://x/z.zip".to_string()),
+                    size: Some(1),
+                    digest: None,
+                },
+                ReleaseAsset {
+                    name: "HungerOverlay.exe".to_string(),
+                    browser_download_url: Some("https://x/HungerOverlay.exe".to_string()),
+                    size: Some(3),
+                    digest: None,
+                },
+            ],
+        };
+        let offer = pick_update(Some(&rel), "0.9.3").expect("plain HungerOverlay.exe selected");
+        assert_eq!(offer.url, "https://x/HungerOverlay.exe");
     }
 
     #[test]
