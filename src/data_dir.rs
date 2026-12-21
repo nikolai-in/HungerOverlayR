@@ -150,8 +150,29 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Upstream Electron repo archive (its data/ is the game data).
+/// Fallback only, used when no published release carries a
+/// `hunger-overlay-data.zip` asset yet (see data_zip_source).
 pub const GAME_DATA_URL: &str =
     "https://codeload.github.com/CrimsonMods/HungerOverlay/zip/refs/heads/main";
+
+/// Source zip for a game-data download: `$HUNGER_DATA_URL` if set,
+/// else the `hunger-overlay-data.zip` asset of the newest published
+/// release that has one (uploaded manually per release — the data
+/// itself is never committed to git), else the upstream repo archive.
+/// Returns (url, expected SHA-256 digest when GitHub provides one).
+fn data_zip_source() -> (String, Option<String>) {
+    if let Ok(url) = env::var("HUNGER_DATA_URL") {
+        return (url, None);
+    }
+    if let Ok(releases) = crate::updater::fetch_releases() {
+        if let Some(asset) = crate::updater::find_data_asset(&releases) {
+            if let Some(url) = &asset.browser_download_url {
+                return (url.clone(), crate::updater::asset_sha256(asset));
+            }
+        }
+    }
+    (GAME_DATA_URL.to_string(), None)
+}
 
 /// Files that are user state, never overwritten by a download:
 /// local/journal progress and anything the Teach pipeline writes.
@@ -183,16 +204,15 @@ fn ps_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Download the upstream game data zip and install its data/
-/// folder into `dest` (%APPDATA% data dir), preserving user
+/// Download the game data zip (see data_zip_source) and install its
+/// data/ folder into `dest` (%APPDATA% data dir), preserving user
 /// files (see is_user_file). Synchronous; call from a thread.
 pub fn download_game_data(dest: &Path) -> Result<(), String> {
     let base = user_data_dir();
     fs::create_dir_all(&base).map_err(|e| format!("couldn't create {}: {e}", base.display()))?;
     fs::create_dir_all(dest).map_err(|e| format!("couldn't create {}: {e}", dest.display()))?;
     let zip = base.join("game-data-download.zip");
-    // HUNGER_DATA_URL overrides the source (mirror/local testing).
-    let url = env::var("HUNGER_DATA_URL").unwrap_or_else(|_| GAME_DATA_URL.to_string());
+    let (url, expected_sha256) = data_zip_source();
     // Resume a partial download when one is already on disk; if
     // the server can't resume, drop the partial file and retry fresh.
     let mut downloaded = false;
@@ -225,6 +245,18 @@ pub fn download_game_data(dest: &Path) -> Result<(), String> {
     if !downloaded {
         return Err(last_err);
     }
+    if let Some(expected) = &expected_sha256 {
+        match crate::updater::sha256_file(&zip) {
+            Ok(actual) if actual.eq_ignore_ascii_case(expected) => {}
+            Ok(actual) => {
+                let _ = fs::remove_file(&zip);
+                return Err(format!(
+                    "game data download failed checksum mismatch (expected {expected}, got {actual})"
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let tmp = base.join("game-data-extract");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| format!("couldn't create {}: {e}", tmp.display()))?;
@@ -242,7 +274,9 @@ pub fn download_game_data(dest: &Path) -> Result<(), String> {
         let _ = fs::remove_dir_all(&tmp);
         return Err(format!("extracting game data failed ({status})"));
     }
-    // The archive extracts to a single <repo>-<branch>/ folder.
+    // The archive extracts to a single <repo>-<branch>/ folder
+    // (upstream zip), or a folder wrapping data/, or the data folder
+    // itself (manually built hunger-overlay-data.zip).
     let root = fs::read_dir(&tmp)
         .map_err(|e| format!("couldn't read extracted archive: {e}"))?
         .filter_map(|e| e.ok())
@@ -250,7 +284,7 @@ pub fn download_game_data(dest: &Path) -> Result<(), String> {
         .find(|p| p.is_dir());
     let result = match root {
         Some(root) => {
-            let src = root.join("data");
+            let src = if has_db(&root) { root.clone() } else { root.join("data") };
             if !has_db(&src) {
                 Err("downloaded archive has no data/db.json".to_string())
             } else {

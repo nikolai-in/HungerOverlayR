@@ -128,15 +128,7 @@ pub fn pick_update(release: Option<&GithubRelease>, current: &str) -> Option<Upd
             || name.ends_with("-windows-x64.exe")
     })?;
     let url = asset.browser_download_url.clone()?;
-    let sha256 = asset
-        .digest
-        .as_deref()
-        .and_then(|d| {
-            d.strip_prefix("sha256:")
-                .or_else(|| d.strip_prefix("SHA256:"))
-        })
-        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(|h| h.to_ascii_lowercase());
+    let sha256 = asset_sha256(asset);
     Some(UpdateOffer {
         version,
         url,
@@ -144,6 +136,39 @@ pub fn pick_update(release: Option<&GithubRelease>, current: &str) -> Option<Upd
         size: asset.size,
         sha256,
         page: release.html_url.clone(),
+    })
+}
+
+/// SHA-256 hex digest of a release asset (GitHub's `digest` field),
+/// normalised to lowercase; `None` when absent or malformed.
+pub fn asset_sha256(asset: &ReleaseAsset) -> Option<String> {
+    asset
+        .digest
+        .as_deref()
+        .and_then(|d| {
+            d.strip_prefix("sha256:")
+                .or_else(|| d.strip_prefix("SHA256:"))
+        })
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(|h| h.to_ascii_lowercase())
+}
+
+/// Release asset carrying the downloadable game-data zip. The data
+/// itself is never committed to git; the zip is uploaded manually to
+/// each release (`hunger-overlay-data.zip`, versioned variants with
+/// the same prefix accepted).
+pub const DATA_ASSET_PREFIX: &str = "hunger-overlay-data";
+
+/// First data-zip asset across `releases` (newest first, drafts
+/// skipped), so a freshly published release whose data zip has not
+/// been uploaded yet falls back to the previous release's data.
+pub fn find_data_asset(releases: &[GithubRelease]) -> Option<&ReleaseAsset> {
+    releases.iter().filter(|r| !r.draft).find_map(|r| {
+        r.assets.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n == format!("{DATA_ASSET_PREFIX}.zip")
+                || (n.starts_with(DATA_ASSET_PREFIX) && n.ends_with(".zip"))
+        })
     })
 }
 
@@ -224,6 +249,37 @@ pub fn replace_exe(
 
 const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/nikolai-in/HungerOverlayR/releases/latest";
+
+const RELEASES_URL: &str =
+    "https://api.github.com/repos/nikolai-in/HungerOverlayR/releases?per_page=10";
+
+/// Fetch recent published releases (newest first) from GitHub, for
+/// locating the manually uploaded game-data zip asset.
+pub fn fetch_releases() -> Result<Vec<GithubRelease>, String> {
+    #[cfg(windows)]
+    {
+        let output = crate::platform::hidden_command("curl.exe")
+            .args([
+                "-sL",
+                "--fail",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "User-Agent: HungerOverlayR",
+                RELEASES_URL,
+            ])
+            .output()
+            .map_err(|e| format!("couldn't run curl: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("GitHub request failed ({})", output.status));
+        }
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("bad releases JSON: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("updates are only supported on Windows".to_string())
+    }
+}
 
 /// Fetch the latest published release from GitHub (via curl.exe, like the
 /// OCR/capture PowerShell integrations elsewhere in this codebase).
@@ -382,6 +438,46 @@ mod tests {
         let mut pre = rel.clone();
         pre.prerelease = true;
         assert_eq!(pick_update(Some(&pre), "0.1.0"), None);
+    }
+
+    #[test]
+    fn find_data_asset_skips_releases_without_one_and_drafts() {
+        let asset = |name: &str, url: &str| ReleaseAsset {
+            name: name.to_string(),
+            browser_download_url: Some(url.to_string()),
+            size: Some(1),
+            digest: Some(format!("sha256:{}", "c".repeat(64))),
+        };
+        let rel = |tag: &str, draft: bool, assets: Vec<ReleaseAsset>| GithubRelease {
+            tag_name: Some(tag.to_string()),
+            html_url: None,
+            draft,
+            prerelease: false,
+            assets,
+        };
+        let releases = vec![
+            // Newest release: data zip not uploaded yet.
+            rel("v1.0.0", false, vec![asset("HungerOverlay.exe", "https://x/e.exe")]),
+            // Draft with a data zip: skipped.
+            rel(
+                "v0.9.9",
+                true,
+                vec![asset("hunger-overlay-data.zip", "https://x/draft.zip")],
+            ),
+            // Previous published release carries the upload.
+            rel(
+                "v0.9.8",
+                false,
+                vec![
+                    asset("HungerOverlay.exe", "https://x/e2.exe"),
+                    asset("hunger-overlay-data-v0.9.8.zip", "https://x/data.zip"),
+                ],
+            ),
+        ];
+        let found = find_data_asset(&releases).expect("data asset from older release");
+        assert_eq!(found.browser_download_url.as_deref(), Some("https://x/data.zip"));
+        assert_eq!(asset_sha256(found).as_deref(), Some("c".repeat(64).as_str()));
+        assert!(find_data_asset(&[]).is_none());
     }
 
     #[test]
