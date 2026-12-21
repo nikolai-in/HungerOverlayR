@@ -333,6 +333,7 @@ mod native {
     use windows_sys::Win32::{
         Foundation::{
             CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HINSTANCE, HWND,
+            WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
             LPARAM, POINT, SIZE, WPARAM,
         },
         Graphics::Gdi::{
@@ -350,7 +351,7 @@ mod native {
             LibraryLoader::GetModuleHandleW,
             Threading::{
                 CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, GetThreadTimes, OpenProcess,
-                OpenThread, TerminateProcess, PROCESS_TERMINATE,
+                OpenThread, TerminateProcess, WaitForSingleObject, PROCESS_TERMINATE,
             },
         },
         UI::{
@@ -1168,8 +1169,14 @@ mod native {
     }
 
     /// Wait for the instance currently holding the mutex to release
-    /// it, then take over. Returns the new mutex handle (0 on OS
-    /// refusal, fail open), or `None` on timeout (15 s).
+    /// it, then take over. `handle` is the existing-mutex handle from
+    /// the initial `CreateMutexW` (which reported ALREADY_EXISTS);
+    /// waiting on it is the only way to acquire ownership — polling
+    /// `CreateMutexW` never succeeds while that handle is open,
+    /// because it keeps the (possibly abandoned) mutex object alive
+    /// and every poll just reports ALREADY_EXISTS again, even after
+    /// the holder has died. Returns `handle` on acquisition, or
+    /// `None` on timeout (15 s).
     ///
     /// Dev launches first ask the holder to exit itself: the
     /// replace-request file (works across integrity levels for the
@@ -1182,7 +1189,7 @@ mod native {
     /// update relaunch needs none of this: the old instance is
     /// already quitting on its own.
     fn wait_to_become_instance(
-        name: &[u16],
+        handle: HANDLE,
         relaunching: bool,
         dev_launch: bool,
     ) -> Option<usize> {
@@ -1216,22 +1223,29 @@ mod native {
                 old_hwnd.is_some()
             );
         }
-        // 75 x 200 ms = 15 s for the holder to exit.
+        // 75 x 200 ms = 15 s for the holder to exit. Each iteration
+        // waits briefly on the existing handle: WAIT_OBJECT_0 =
+        // holder released it, WAIT_ABANDONED = holder died without
+        // releasing (we now own it), WAIT_TIMEOUT = still held.
         for attempt in 0..75 {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            let next = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
-            if next.is_null() {
-                return Some(0);
-            }
-            if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+            let waited = unsafe { WaitForSingleObject(handle, 200) };
+            if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
                 eprintln!(
-                    "single-instance takeover: acquired after {} ms",
+                    "single-instance takeover: acquired ({}) after {} ms",
+                    if waited == WAIT_ABANDONED {
+                        "abandoned"
+                    } else {
+                        "released"
+                    },
                     (attempt + 1) * 200
                 );
-                return Some(next as usize);
+                return Some(handle as usize);
             }
-            unsafe {
-                CloseHandle(next);
+            if waited == WAIT_TIMEOUT {
+                // Still held; fall through to the timed actions below.
+            } else {
+                eprintln!("single-instance takeover: wait failed ({waited})");
+                return None;
             }
             if dev_takeover && attempt == 9 {
                 // One re-post in case the first WM_CLOSE landed
@@ -1311,12 +1325,9 @@ mod native {
                  (relaunching={relaunching} dev_launch={dev_launch})"
             );
             if relaunching || dev_launch {
-                if let Some(acquired) =
-                    wait_to_become_instance(&name, relaunching, dev_launch)
-                {
-                    unsafe {
-                        CloseHandle(handle);
-                    }
+                // On success the returned handle IS `handle` (now
+                // owned by this thread via the wait) — do not close it.
+                if let Some(acquired) = wait_to_become_instance(handle, relaunching, dev_launch) {
                     return Some(acquired);
                 }
                 // Timed out: fall through to the foreground +
