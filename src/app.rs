@@ -123,6 +123,12 @@ impl ViewKind {
     }
 }
 
+/// Snap a slider value to a step grid (0.85, 0.90, 1.00…) so
+/// settings land on round values instead of arbitrary floats.
+fn snap_to(value: f32, step: f32) -> f32 {
+    (value / step).round() * step
+}
+
 /// Small button with an explicit height and centred text.
 /// `Ui::small_button` sizes to the frame padding and its text
 /// renders noticeably low in the frame (font ascent vs. reported
@@ -688,7 +694,10 @@ enum JournalSyncUiState {
 #[derive(Clone, Debug)]
 enum DataDownloadUiState {
     Idle,
-    Running,
+    Running {
+        downloaded: u64,
+        total: Option<u64>,
+    },
     Done,
     Failed(String),
 }
@@ -1258,18 +1267,25 @@ impl App {
                 .data_download_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if matches!(*state, DataDownloadUiState::Running) {
+            if matches!(*state, DataDownloadUiState::Running { .. }) {
                 return;
             }
-            *state = DataDownloadUiState::Running;
+            *state = DataDownloadUiState::Running {
+                downloaded: 0,
+                total: None,
+            };
         }
         let state = Arc::clone(&self.data_download_state);
         let spawned = thread::Builder::new()
             .name("hunger-overlay-data-download".to_string())
             .spawn(move || {
                 crate::platform::register_thread_name("data download");
-                let result =
-                    crate::data_dir::download_game_data(&crate::data_dir::appdata_data_dir());
+                let dest = crate::data_dir::appdata_data_dir();
+                let progress_state = Arc::clone(&state);
+                let result = crate::data_dir::download_game_data(&dest, &move |downloaded, total| {
+                    *progress_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        DataDownloadUiState::Running { downloaded, total };
+                });
                 *state.lock().unwrap_or_else(|e| e.into_inner()) = match result {
                     Ok(()) => DataDownloadUiState::Done,
                     Err(e) => DataDownloadUiState::Failed(e),
@@ -3740,8 +3756,12 @@ impl App {
             self.save_prefs();
         }
         let mut marker_size = self.prefs.marker_size.clamp(0.5, 2.5);
-        if ui.slider("Marker size", 0.5, 2.5, &mut marker_size) {
-            self.prefs.marker_size = marker_size;
+        if ui
+            .slider_config("Marker size", 0.5, 2.5)
+            .display_format("%.1f")
+            .build(&mut marker_size)
+        {
+            self.prefs.marker_size = snap_to(marker_size, 0.1);
             self.save_prefs();
         }
         ui.text_colored([0.96, 0.79, 0.4, 1.0], "●");
@@ -5147,13 +5167,12 @@ impl App {
     /// Pinned-opacity slider (shared by Panel & display and the Minimap section).
     fn pinned_opacity_control(&mut self, ui: &Ui, id_suffix: &str) {
         let mut pinned_opacity = self.prefs.pinned_opacity.clamp(0.05, 1.0);
-        if ui.slider(
-            &format!("Pinned opacity (when hidden){id_suffix}"),
-            0.05,
-            1.0,
-            &mut pinned_opacity,
-        ) {
-            self.prefs.pinned_opacity = pinned_opacity;
+        if ui
+            .slider_config(&format!("Pinned opacity (when hidden){id_suffix}"), 0.05, 1.0)
+            .display_format("%.2f")
+            .build(&mut pinned_opacity)
+        {
+            self.prefs.pinned_opacity = snap_to(pinned_opacity, 0.05);
             self.save_prefs();
         }
         if ui.is_item_hovered() {
@@ -5203,8 +5222,12 @@ impl App {
         }
         ui.text_disabled("Quick map key: set it in the Key binds section.");
         let mut quick_opacity = self.prefs.quick_map_opacity.clamp(0.05, 1.0);
-        if ui.slider(&format!("Quick map opacity{id_suffix}"), 0.05, 1.0, &mut quick_opacity) {
-            self.prefs.quick_map_opacity = quick_opacity;
+        if ui
+            .slider_config(&format!("Quick map opacity{id_suffix}"), 0.05, 1.0)
+            .display_format("%.2f")
+            .build(&mut quick_opacity)
+        {
+            self.prefs.quick_map_opacity = snap_to(quick_opacity, 0.05);
             self.live_badges_dirty = true;
             self.save_prefs();
         }
@@ -5286,8 +5309,12 @@ impl App {
         }
         if ui.collapsing_header("In-game markers", TreeNodeFlags::DEFAULT_OPEN) {
             let mut chance_pct = self.prefs.min_chance * 100.0;
-            if ui.slider("Drop chance filter (%)", 0.0, 50.0, &mut chance_pct) {
-                self.prefs.min_chance = (chance_pct / 100.0).clamp(0.0, 0.5);
+            if ui
+                .slider_config("Drop chance filter (%)", 0.0, 50.0)
+                .display_format("%.0f")
+                .build(&mut chance_pct)
+            {
+                self.prefs.min_chance = (snap_to(chance_pct as f32, 1.0) as f64 / 100.0).clamp(0.0, 0.5);
                 self.live_badges_dirty = true;
                 self.save_prefs();
             }
@@ -5297,8 +5324,12 @@ impl App {
                 );
             }
             let mut marker_opacity = self.prefs.marker_opacity.clamp(0.2, 1.0);
-            if ui.slider("Map marker opacity", 0.2, 1.0, &mut marker_opacity) {
-                self.prefs.marker_opacity = marker_opacity;
+            if ui
+                .slider_config("Map marker opacity", 0.2, 1.0)
+                .display_format("%.2f")
+                .build(&mut marker_opacity)
+            {
+                self.prefs.marker_opacity = snap_to(marker_opacity, 0.05);
                 self.live_badges_dirty = true;
                 self.save_prefs();
             }
@@ -5408,6 +5439,10 @@ impl App {
         }
         if ui.collapsing_header("Game data", TreeNodeFlags::DEFAULT_OPEN) {
             ui.text_disabled(format!("Data folder: {}", self.data_dir.display()));
+            if let Some(generated) = self.db.as_ref().and_then(|d| d.generated_at.as_deref()) {
+                let date = generated.split('T').next().unwrap_or(generated);
+                ui.text_disabled(format!("Game data dated {date}"));
+            }
             ui.text("Character");
             self.character_picker(ui);
             if self.db.is_none() {
@@ -5421,7 +5456,7 @@ impl App {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let running = matches!(dl_state, DataDownloadUiState::Running);
+            let running = matches!(dl_state, DataDownloadUiState::Running { .. });
             let _disabled = ui.begin_disabled(running);
             if ui.button(if running {
                 "Downloading game data…"
@@ -5437,8 +5472,17 @@ impl App {
                 );
             }
             match &dl_state {
-                DataDownloadUiState::Running => {
-                    ui.text_disabled("Downloading…");
+                DataDownloadUiState::Running { downloaded, total } => {
+                    let text = match total {
+                        Some(t) if *t > 0 => format!(
+                            "Downloading… {:.1} / {:.1} MB ({}%)",
+                            *downloaded as f64 / 1_000_000.0,
+                            *t as f64 / 1_000_000.0,
+                            (*downloaded as f64 / *t as f64 * 100.0).min(100.0) as u64,
+                        ),
+                        _ => format!("Downloading… {:.1} MB", *downloaded as f64 / 1_000_000.0),
+                    };
+                    ui.text_disabled(text);
                 }
                 DataDownloadUiState::Failed(e) => {
                     ui.text_colored([1.0, 0.55, 0.32, 1.0], e.clone());
@@ -5461,8 +5505,12 @@ impl App {
             ));
             ui.spacing();
             let mut opacity = self.prefs.opacity.clamp(0.3, 1.0);
-            if ui.slider("Opacity", 0.3, 1.0, &mut opacity) {
-                self.set_opacity_from_ui(opacity);
+            if ui
+                .slider_config("Opacity", 0.3, 1.0)
+                .display_format("%.2f")
+                .build(&mut opacity)
+            {
+                self.set_opacity_from_ui(snap_to(opacity, 0.05));
             }
             self.pinned_opacity_control(ui, "");
             if ui.checkbox("Hide completed (Items to Keep)", &mut self.keep_hide_complete) {
@@ -5470,8 +5518,12 @@ impl App {
                 self.save_prefs();
             }
             let mut font_scale = self.prefs.font_scale.clamp(0.75, 1.75);
-            if ui.slider("Font size", 0.75, 1.75, &mut font_scale) {
-                self.set_font_scale(font_scale);
+            if ui
+                .slider_config("Font size", 0.75, 1.75)
+                .display_format("%.2f")
+                .build(&mut font_scale)
+            {
+                self.set_font_scale(snap_to(font_scale, 0.05));
             }
             {
                 let current = match self.prefs.accent.as_str() {

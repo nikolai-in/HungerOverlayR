@@ -14,8 +14,9 @@
 // into %APPDATA% on first run (see seed_data), so a release zip's
 // data outlives the folder the zip was extracted to.
 use std::{
-    env, fs, io,
+    env, fs, io, thread,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const STAMP: &str = ".seed-version";
@@ -159,19 +160,45 @@ pub const GAME_DATA_URL: &str =
 /// else the `hunger-overlay-data.zip` asset of the newest published
 /// release that has one (uploaded manually per release — the data
 /// itself is never committed to git), else the upstream repo archive.
-/// Returns (url, expected SHA-256 digest when GitHub provides one).
-fn data_zip_source() -> (String, Option<String>) {
+/// Returns (url, expected SHA-256 digest when GitHub provides one,
+/// expected size when known).
+fn data_zip_source() -> (String, Option<String>, Option<u64>) {
     if let Ok(url) = env::var("HUNGER_DATA_URL") {
-        return (url, None);
+        return (url, None, None);
     }
     if let Ok(releases) = crate::updater::fetch_releases() {
         if let Some(asset) = crate::updater::find_data_asset(&releases) {
             if let Some(url) = &asset.browser_download_url {
-                return (url.clone(), crate::updater::asset_sha256(asset));
+                return (
+                    url.clone(),
+                    crate::updater::asset_sha256(asset),
+                    asset.size,
+                );
             }
         }
     }
-    (GAME_DATA_URL.to_string(), None)
+    (GAME_DATA_URL.to_string(), None, None)
+}
+
+/// Best-effort total size of the download URL (HEAD via curl), for
+/// progress reporting when the release asset size is unavailable.
+fn content_length_via_head(url: &str) -> Option<u64> {
+    let out = crate::platform::hidden_command("curl.exe")
+        .args(["-sIL", "--fail", "--connect-timeout", "10", url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse::<u64>().ok())
+        })
+        .flatten()
+        .last()
 }
 
 /// Files that are user state, never overwritten by a download:
@@ -207,12 +234,21 @@ fn ps_single_quote(s: &str) -> String {
 /// Download the game data zip (see data_zip_source) and install its
 /// data/ folder into `dest` (%APPDATA% data dir), preserving user
 /// files (see is_user_file). Synchronous; call from a thread.
-pub fn download_game_data(dest: &Path) -> Result<(), String> {
+/// `on_progress` receives (bytes downloaded so far, total size when
+/// known) roughly every 100 ms while downloading.
+pub fn download_game_data(
+    dest: &Path,
+    on_progress: &dyn Fn(u64, Option<u64>),
+) -> Result<(), String> {
     let base = user_data_dir();
     fs::create_dir_all(&base).map_err(|e| format!("couldn't create {}: {e}", base.display()))?;
     fs::create_dir_all(dest).map_err(|e| format!("couldn't create {}: {e}", dest.display()))?;
     let zip = base.join("game-data-download.zip");
-    let (url, expected_sha256) = data_zip_source();
+    let (url, expected_sha256, mut expected_size) = data_zip_source();
+    if expected_size.is_none() {
+        expected_size = content_length_via_head(&url);
+    }
+    on_progress(0, expected_size);
     // Resume a partial download when one is already on disk; if
     // the server can't resume, drop the partial file and retry fresh.
     let mut downloaded = false;
@@ -225,21 +261,43 @@ pub fn download_game_data(dest: &Path) -> Result<(), String> {
         if resume {
             cmd.arg("-C").arg("-");
         }
-        match cmd.arg("-o").arg(&zip).arg(&url).status() {
-            Ok(status) if status.success() => {
-                downloaded = true;
-                break;
-            }
-            Ok(status) => {
-                last_err = format!("game data download failed ({status})");
-                if resume {
-                    let _ = fs::remove_file(&zip);
-                }
-            }
+        let mut child = match cmd.arg("-o").arg(&zip).arg(&url).spawn() {
+            Ok(child) => child,
             Err(e) => {
                 last_err = format!("couldn't run curl: {e}");
                 break;
             }
+        };
+        loop {
+            on_progress(
+                fs::metadata(&zip).map(|m| m.len()).unwrap_or(0),
+                expected_size,
+            );
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        downloaded = true;
+                    } else {
+                        last_err = format!("game data download failed ({status})");
+                        if resume {
+                            let _ = fs::remove_file(&zip);
+                        }
+                    }
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(100)),
+                Err(e) => {
+                    last_err = format!("couldn't run curl: {e}");
+                    break;
+                }
+            }
+        }
+        if downloaded {
+            on_progress(
+                fs::metadata(&zip).map(|m| m.len()).unwrap_or(0),
+                expected_size,
+            );
+            break;
         }
     }
     if !downloaded {
