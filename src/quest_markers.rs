@@ -106,6 +106,23 @@ pub struct ItemSpotEntry {
     pub drops: Vec<ItemDrop>,
 }
 
+/// Optional sidecar (data/gathering-nodes.json, built from the game's
+/// DT_ResourceNodeAssets by examples/build_icon_index.rs): per-item
+/// gathering-node requirements. Absent for upstream-downloaded data.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GatheringNodeInfo {
+    #[serde(default)]
+    pub profession: String,
+    #[serde(default)]
+    pub required_level: Option<i64>,
+    #[serde(default)]
+    pub chance_pct: Option<f64>,
+    #[serde(default)]
+    pub qty_min: Option<i64>,
+    #[serde(default)]
+    pub qty_max: Option<i64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QuestMarkersData {
     pub build: Option<String>,
@@ -114,6 +131,8 @@ pub struct QuestMarkersData {
     pub markers: BTreeMap<String, BTreeMap<String, Vec<QuestSpot>>>,
     pub containers: BTreeMap<String, ContainerEntry>,
     pub items: BTreeMap<String, ItemSpotEntry>,
+    /// Item slug -> gathering-node requirements (sidecar; may be empty).
+    pub gathering_nodes: BTreeMap<String, Vec<GatheringNodeInfo>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -240,13 +259,23 @@ pub fn load_quest_markers(raw_dir: &Path, db_file: &Path) -> Option<QuestMarkers
     let db = fs::read_to_string(db_file)
         .ok()
         .and_then(|s| serde_json::from_str::<RawDatabase>(&s).ok());
-    Some(build_quest_markers(&RawQuestMarkerFiles {
+    let mut data = build_quest_markers(&RawQuestMarkerFiles {
         quests,
         geo,
         str_files,
         points,
         db,
-    }))
+    });
+    // Optional gathering-node sidecar next to db.json (see
+    // GatheringNodeInfo); upstream data has none, which is fine.
+    if let Some(dir) = db_file.parent() {
+        if let Ok(s) = fs::read_to_string(dir.join("gathering-nodes.json")) {
+            if let Ok(nodes) = serde_json::from_str(&s) {
+                data.gathering_nodes = nodes;
+            }
+        }
+    }
+    Some(data)
 }
 
 pub fn build_quest_markers(files: &RawQuestMarkerFiles) -> QuestMarkersData {
@@ -370,6 +399,7 @@ pub fn build_quest_markers(files: &RawQuestMarkerFiles) -> QuestMarkersData {
         markers,
         containers,
         items,
+        gathering_nodes: BTreeMap::new(),
     }
 }
 
@@ -831,7 +861,10 @@ pub fn format_pct(c: f64) -> String {
     }
 }
 
-pub fn pin_lines(g: &PinnedGroup) -> Vec<String> {
+pub fn pin_lines(
+    g: &PinnedGroup,
+    nodes: &BTreeMap<String, Vec<GatheringNodeInfo>>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for s in &g.spots {
         let base = s.source.as_deref().unwrap_or(match s.how.as_str() {
@@ -846,6 +879,43 @@ pub fn pin_lines(g: &PinnedGroup) -> Vec<String> {
         };
         if !text.is_empty() && !out.contains(&text) {
             out.push(text);
+        }
+    }
+    // Gathering-node requirements from the sidecar (lowest-level node
+    // for the item; the builder sorts by required level). Only for
+    // item pins that actually have gather spots.
+    if let Some(slug) = g.pin.strip_prefix("item:") {
+        if g.spots.iter().any(|s| s.how == "gather") {
+            if let Some(node) = nodes.get(slug).and_then(|v| v.first()) {
+                let mut seg: Vec<String> = Vec::new();
+                if !node.profession.is_empty() {
+                    seg.push(format!("{} node", node.profession));
+                }
+                if let Some(l) = node.required_level.filter(|l| *l > 0) {
+                    seg.push(format!("Lv {l}+"));
+                }
+                if let Some(c) = node.chance_pct {
+                    let ctext = if c.fract() == 0.0 {
+                        format!("{}", c as i64)
+                    } else {
+                        format!("{c:.1}")
+                    };
+                    seg.push(format!("{ctext}% spawn"));
+                }
+                let qty = match (node.qty_min, node.qty_max) {
+                    (Some(a), Some(b)) if a != b => Some(format!("yields {a}–{b}")),
+                    (Some(a), _) => Some(format!("yields {a}")),
+                    (_, Some(b)) => Some(format!("yields {b}")),
+                    (None, None) => None,
+                };
+                if let Some(q) = qty {
+                    seg.push(q);
+                }
+                let line = seg.join(" · ");
+                if !line.is_empty() && !out.contains(&line) {
+                    out.push(line);
+                }
+            }
         }
     }
     out
@@ -1535,6 +1605,7 @@ mod tests {
             markers: BTreeMap::new(),
             containers,
             items,
+            gathering_nodes: BTreeMap::new(),
         };
         assert!(pin_spots(&data, "jacques-bridge", "item:saltpetre", 0.1).is_empty());
         let drops = drop_sources(&data, "jacques-bridge", "saltpetre", 0.1);
@@ -1552,7 +1623,26 @@ mod tests {
         assert_eq!(twine.len(), 1);
         assert_eq!(twine[0].spots.len(), 2);
         assert_eq!(twine[0].x, 110.0);
-        assert_eq!(pin_lines(&twine[0]), vec!["gathering node"]);
+        assert_eq!(pin_lines(&twine[0], &BTreeMap::new()), vec!["gathering node"]);
+        // Gathering sidecar appends the lowest-level node's requirements.
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "copper-twine".to_string(),
+            vec![GatheringNodeInfo {
+                profession: "Conservator".to_string(),
+                required_level: Some(76),
+                chance_pct: Some(70.0),
+                qty_min: Some(1),
+                qty_max: Some(7),
+            }],
+        );
+        assert_eq!(
+            pin_lines(&twine[0], &nodes),
+            vec![
+                "gathering node",
+                "Conservator node · Lv 76+ · 70% spawn · yields 1–7"
+            ]
+        );
 
         let loot = worth_looting(
             &data,
@@ -1832,7 +1922,10 @@ mod tests {
             groups[0].spots[0].source.as_deref(),
             Some("Physician's Cabinet")
         );
-        assert_eq!(pin_lines(&groups[0]), vec!["Physician's Cabinet (11 %)"]);
+        assert_eq!(
+            pin_lines(&groups[0], &BTreeMap::new()),
+            vec!["Physician's Cabinet (11 %)"]
+        );
         // No such containers on other maps: still nothing.
         assert!(pinned_for(
             &data,

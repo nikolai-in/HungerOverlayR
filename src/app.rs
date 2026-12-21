@@ -3462,7 +3462,7 @@ impl App {
                 label: format!(
                     "{}\n{}",
                     group.label,
-                    crate::quest_markers::pin_lines(&group).join("\n")
+                    crate::quest_markers::pin_lines(&group, &markers.gathering_nodes).join("\n")
                 ),
                 img: group.img.clone(),
             });
