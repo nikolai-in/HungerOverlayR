@@ -152,6 +152,46 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     native::acquire_single_instance().map(SingleInstanceGuard)
 }
 
+/// File a dev launch (`cargo run`) writes to ask the running instance
+/// to exit gracefully so the new build can take over. The running
+/// instance polls for it in its event loop and exits itself (and
+/// deletes the file as an acknowledgement). A plain file is used
+/// rather than `WM_CLOSE`/`TerminateProcess` because those are
+/// blocked/denied when the running instance is elevated and the new
+/// launch is not (UIPI / access denied), while a same-user file in
+/// `%TEMP%` is readable across integrity levels. The build script
+/// writes the same file before linking (see build.rs) so a rebuild
+/// frees the exe for relinking. Keep the file name in sync with
+/// build.rs.
+pub fn replace_request_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("hunger-overlay-replace-request.txt")
+}
+
+/// Write a fresh replace request (nonce = pid + timestamp ms).
+pub fn write_replace_request() {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let _ = std::fs::write(
+        replace_request_path(),
+        format!("{}:{millis}", std::process::id()),
+    );
+}
+
+/// Current replace-request nonce, if a request file is present.
+pub fn replace_request_nonce() -> Option<String> {
+    let text = std::fs::read_to_string(replace_request_path()).ok()?;
+    let nonce = text.trim().to_string();
+    (!nonce.is_empty()).then_some(nonce)
+}
+
+/// Delete the replace-request file (acknowledgement by the instance
+/// honouring it; also lets the build script's wait-for-exit poll end).
+pub fn clear_replace_request() {
+    let _ = std::fs::remove_file(replace_request_path());
+}
+
 static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Path of the diagnostic log file (set by `init_file_logging`).
@@ -303,12 +343,14 @@ mod native {
         System::{
             Console::{SetStdHandle, STD_ERROR_HANDLE},
             Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD,
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First,
+                Thread32Next, PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD,
                 THREADENTRY32,
             },
             LibraryLoader::GetModuleHandleW,
             Threading::{
-                CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, GetThreadTimes, OpenThread,
+                CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, GetThreadTimes, OpenProcess,
+                OpenThread, TerminateProcess, PROCESS_TERMINATE,
             },
         },
         UI::{
@@ -322,15 +364,17 @@ mod native {
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
                 DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetMessageW,
-                GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-                IsWindowVisible, LoadIconW, MessageBoxW, PeekMessageW, PostMessageW,
+                GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+                GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadIconW, MessageBoxW,
+                PeekMessageW, PostMessageW,
                 PostQuitMessage, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
                 SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow,
                 GWLP_USERDATA, GWL_EXSTYLE, HWND_MESSAGE, HWND_TOPMOST, IDI_APPLICATION,
                 MB_ICONINFORMATION, MB_OK, MF_STRING, MSG, PM_NOREMOVE, SWP_FRAMECHANGED,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOW,
                 SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
-                WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_USER,
+                WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP,
+                WM_USER,
                 WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
             },
         },
@@ -1080,16 +1124,174 @@ mod native {
         unsafe { SetStdHandle(STD_ERROR_HANDLE, handle as HANDLE) != 0 }
     }
 
+    /// PIDs of other processes whose exe name looks like an overlay
+    /// instance (`HungerOverlay.exe`, legacy
+    /// `hunger-overlay-native.exe`, or an old versioned release
+    /// asset such as `HungerOverlay-v0.9.2-windows-x64.exe` — a
+    /// running release instance will NOT share a dev build's file
+    /// name, so matching by exact name would miss it). Excludes this
+    /// process. Used only as a terminate fallback for dev takeover.
+    fn other_instance_pids() -> Vec<u32> {
+        let mut out = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == -1isize as HANDLE {
+                return out;
+            }
+            let me = GetCurrentProcessId();
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    if entry.th32ProcessID != me {
+                        let end = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let name =
+                            String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
+                        if name.contains("hunger") && name.ends_with(".exe") {
+                            out.push(entry.th32ProcessID);
+                        }
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
+
+    /// Wait for the instance currently holding the mutex to release
+    /// it, then take over. Returns the new mutex handle (0 on OS
+    /// refusal, fail open), or `None` on timeout (15 s).
+    ///
+    /// Dev launches first ask the holder to exit itself: the
+    /// replace-request file (works across integrity levels for the
+    /// same user — see `write_replace_request`) plus a `WM_CLOSE`
+    /// to its main window. At ~5 s, if it is still there, its
+    /// process(es) are terminated — effective only at equal
+    /// integrity, purely a fallback for a holder that cannot poll
+    /// the request file (e.g. an older binary). The request file is
+    /// rewritten at ~4 s in case the first write was missed. An
+    /// update relaunch needs none of this: the old instance is
+    /// already quitting on its own.
+    fn wait_to_become_instance(
+        name: &[u16],
+        relaunching: bool,
+        dev_launch: bool,
+    ) -> Option<usize> {
+        let dev_takeover = dev_launch && !relaunching;
+        let mut old_pids: Vec<u32> = Vec::new();
+        let mut old_hwnd: Option<HWND> = None;
+        if dev_takeover {
+            super::write_replace_request();
+            unsafe {
+                let title: Vec<u16> = "HUNGER Overlay\0".encode_utf16().collect();
+                let hwnd = FindWindowW(null_mut(), title.as_ptr());
+                if !hwnd.is_null() {
+                    let mut pid: u32 = 0;
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                    if pid != 0 {
+                        old_pids.push(pid);
+                    }
+                    // The main window's CloseRequested handler exits
+                    // the event loop, flushing prefs/logs on the way.
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    old_hwnd = Some(hwnd);
+                }
+            }
+            for pid in other_instance_pids() {
+                if !old_pids.contains(&pid) {
+                    old_pids.push(pid);
+                }
+            }
+            eprintln!(
+                "single-instance takeover: hwnd_found={} candidate_pids={old_pids:?}",
+                old_hwnd.is_some()
+            );
+        }
+        // 75 x 200 ms = 15 s for the holder to exit.
+        for attempt in 0..75 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let next = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
+            if next.is_null() {
+                return Some(0);
+            }
+            if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                eprintln!(
+                    "single-instance takeover: acquired after {} ms",
+                    (attempt + 1) * 200
+                );
+                return Some(next as usize);
+            }
+            unsafe {
+                CloseHandle(next);
+            }
+            if dev_takeover && attempt == 9 {
+                // One re-post in case the first WM_CLOSE landed
+                // while the old instance was busy/modal.
+                if let Some(hwnd) = old_hwnd {
+                    unsafe {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                }
+            }
+            if dev_takeover && attempt == 25 {
+                // ~5 s of grace ignored (the request-file poll tick
+                // alone can be 2 s while hidden, plus teardown):
+                // terminate fallback (only works at equal integrity;
+                // denied otherwise, which the log line records).
+                for pid in &old_pids {
+                    let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, *pid) };
+                    eprintln!(
+                        "single-instance takeover: terminating pid {pid} (handle_null={})",
+                        process.is_null()
+                    );
+                    if !process.is_null() {
+                        unsafe {
+                            TerminateProcess(process, 1);
+                            CloseHandle(process);
+                        }
+                    }
+                }
+            }
+            if dev_takeover && attempt == 20 {
+                // Refresh the request in case the first write was
+                // missed or consumed without exiting.
+                super::write_replace_request();
+            }
+        }
+        eprintln!("single-instance takeover: timed out (candidates={old_pids:?})");
+        None
+    }
+
     /// Take the single-instance mutex. `Some(handle)` (0 when the OS
     /// refused creation — fail open) when we are the instance;
     /// `None` when another instance already holds it (its window is
     /// foregrounded and the user informed).
     ///
-    /// Exception: a launch carrying `--relaunched-after-update`
-    /// (spawned by the old instance's self-update right before it
-    /// quits) waits for the old instance to release the mutex and
-    /// takes over, instead of bouncing off "already running" while
-    /// the old instance is still shutting down.
+    /// Two launches instead wait for the holder to release the mutex
+    /// and take over:
+    /// - relaunched-after-update (`--relaunched-after-update`): the
+    ///   old instance spawned us and is itself quitting, so it
+    ///   releases the mutex on exit — without waiting, the new
+    ///   instance would bounce off "already running" while the old
+    ///   instance is still shutting down.
+    /// - dev launches (`cargo run`: debug builds, or runtime
+    ///   `CARGO_PKG_NAME`/`CARGO_MANIFEST_DIR` in the environment):
+    ///   ask the running instance to exit gracefully via the
+    ///   replace-request file (see `write_replace_request`) and a
+    ///   `WM_CLOSE`, force-terminating it at equal integrity only
+    ///   if it ignores both for ~5 s, so rebuilding/re-running
+    ///   replaces the stale instance instead of showing "already
+    ///   running". The file signal is what makes this work when the
+    ///   running instance is elevated and this launch is not.
     pub fn acquire_single_instance() -> Option<usize> {
         let name: Vec<u16> = "Local\\HungerOverlaySingleInstance\0"
             .encode_utf16()
@@ -1101,26 +1303,21 @@ mod native {
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             let relaunching = std::env::args()
                 .any(|arg| arg == crate::updater::RELAUNCH_AFTER_UPDATE_ARG);
-            if relaunching {
-                // Poll: 75 x 200 ms = 15 s for the old instance to finish exiting.
-                for _ in 0..75 {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    let next = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
-                    if next.is_null() {
-                        unsafe {
-                            CloseHandle(handle);
-                        }
-                        return Some(0);
-                    }
-                    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-                        unsafe {
-                            CloseHandle(handle);
-                        }
-                        return Some(next as usize);
-                    }
+            let dev_launch = cfg!(debug_assertions)
+                || std::env::var_os("CARGO_PKG_NAME").is_some()
+                || std::env::var_os("CARGO_MANIFEST_DIR").is_some();
+            eprintln!(
+                "single-instance: mutex held by another instance \
+                 (relaunching={relaunching} dev_launch={dev_launch})"
+            );
+            if relaunching || dev_launch {
+                if let Some(acquired) =
+                    wait_to_become_instance(&name, relaunching, dev_launch)
+                {
                     unsafe {
-                        CloseHandle(next);
+                        CloseHandle(handle);
                     }
+                    return Some(acquired);
                 }
                 // Timed out: fall through to the foreground +
                 // "already running" message below.

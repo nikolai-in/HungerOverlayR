@@ -45,14 +45,16 @@ fn set_display_size_for_window(imgui: &mut Context, window: &Window) {
 }
 
 fn main() {
-    // Single instance first (a second launch foregrounds the
-    // existing overlay and exits), then diagnostics to a log file
-    // (the GUI subsystem drops stderr otherwise).
+    // Diagnostics first (the GUI subsystem drops stderr otherwise),
+    // so single-instance takeover diagnostics land in the log file
+    // too. Then single instance (a second launch foregrounds the
+    // existing overlay and exits — or, for dev/update relaunches,
+    // takes over from it; see acquire_single_instance).
+    platform::init_file_logging();
     let _single_instance = match platform::acquire_single_instance() {
         Some(guard) => guard,
         None => return,
     };
-    platform::init_file_logging();
     platform::register_thread_name("main");
     let initial_app = App::load();
     let initial_font_scale = initial_app.font_scale();
@@ -191,6 +193,10 @@ fn main() {
     // Reused BGRA readback buffer for layered canvas presents (AMD).
     let mut canvas_pixels: Vec<u8> = Vec::new();
     let mut canvas_layer_logged = false;
+    // Replace-request file nonce already present at startup is
+    // stale (from a previous dev run) and must not make this
+    // instance exit; only a fresh write after startup counts.
+    let mut seen_replace_nonce = platform::replace_request_nonce();
     let mut last_ignore_cursor = false;
     let mut last_frame = Instant::now();
     let mut last_game_window_check = Instant::now() - Duration::from_secs(3);
@@ -316,6 +322,27 @@ fn main() {
                     app.poll_journal_sync();
                     if let Some(hotkeys) = &hotkeys {
                         app.set_hotkey_failures(hotkeys.failures());
+                    }
+                    // Dev takeover signal: a cargo run launch (or its
+                    // build script, before relinking) writes the
+                    // replace-request file; exit gracefully so the
+                    // new instance can take the single-instance mutex.
+                    // Works regardless of integrity level (same-user
+                    // file in %TEMP%), unlike WM_CLOSE/TerminateProcess.
+                    {
+                        let nonce = platform::replace_request_nonce();
+                        if nonce != seen_replace_nonce {
+                            let fresh = nonce.is_some();
+                            seen_replace_nonce = nonce;
+                            if fresh {
+                                eprintln!(
+                                    "single-instance: replace requested via request file; exiting"
+                                );
+                                platform::clear_replace_request();
+                                target.exit();
+                                return;
+                            }
+                        }
                     }
                     if app.take_quit_requested() {
                         target.exit();

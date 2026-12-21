@@ -33,8 +33,66 @@ fn find_rc() -> Option<PathBuf> {
     None
 }
 
+/// Ask a running overlay instance to exit before (re)linking.
+///
+/// Windows locks a running executable against being overwritten, so
+/// `cargo run` cannot relink HungerOverlay.exe while a previous
+/// instance launched from the target directory is running. Writing
+/// the replace-request file makes that instance exit itself (it
+/// polls for the file in its event loop — see platform.rs
+/// `write_replace_request`); we then wait briefly for it to
+/// acknowledge by deleting the file. No-op when nothing is running
+/// (e.g. CI). Keep the file name in sync with platform.rs.
+#[cfg(windows)]
+fn signal_running_instance() {
+    let mut running = false;
+    for pat in ["HungerOverlay.exe", "hunger-overlay-native.exe"] {
+        let found = Command::new("tasklist")
+            .args(["/FI", &format!("IMAGENAME eq {pat}"), "/NH"])
+            .output()
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .to_lowercase()
+                    .contains(&pat.to_lowercase())
+            })
+            .unwrap_or(false);
+        if found {
+            running = true;
+            break;
+        }
+    }
+    if !running {
+        return;
+    }
+    let path = std::env::temp_dir().join("hunger-overlay-replace-request.txt");
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if std::fs::write(&path, format!("{}:{millis}", std::process::id())).is_err() {
+        return;
+    }
+    // The running instance deletes the file when it honours the
+    // request (up to ~5 s: its poll tick can be 2 s while hidden).
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !path.exists() {
+            return;
+        }
+    }
+    println!(
+        "cargo:warning=a running overlay instance did not exit on replace request; \
+         close it manually if linking HungerOverlay.exe fails"
+    );
+}
+
 fn main() {
-    println!("cargo:rerun-if-changed=assets/hunger-overlay.ico");
+    // No rerun-if-changed directives on purpose: the default
+    // (rerun when any package file changes) makes the icon compile
+    // run before most links, which is also when
+    // signal_running_instance must run to free the exe for relinking.
+    #[cfg(windows)]
+    signal_running_instance();
     #[cfg(windows)]
     {
         let Some(rc) = find_rc() else {
