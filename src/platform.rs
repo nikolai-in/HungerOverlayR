@@ -1084,6 +1084,12 @@ mod native {
     /// refused creation — fail open) when we are the instance;
     /// `None` when another instance already holds it (its window is
     /// foregrounded and the user informed).
+    ///
+    /// Exception: a launch carrying `--relaunched-after-update`
+    /// (spawned by the old instance's self-update right before it
+    /// quits) waits for the old instance to release the mutex and
+    /// takes over, instead of bouncing off "already running" while
+    /// the old instance is still shutting down.
     pub fn acquire_single_instance() -> Option<usize> {
         let name: Vec<u16> = "Local\\HungerOverlaySingleInstance\0"
             .encode_utf16()
@@ -1093,6 +1099,32 @@ mod native {
             return Some(0);
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let relaunching = std::env::args()
+                .any(|arg| arg == crate::updater::RELAUNCH_AFTER_UPDATE_ARG);
+            if relaunching {
+                // Poll: 75 x 200 ms = 15 s for the old instance to finish exiting.
+                for _ in 0..75 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let next = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
+                    if next.is_null() {
+                        unsafe {
+                            CloseHandle(handle);
+                        }
+                        return Some(0);
+                    }
+                    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                        unsafe {
+                            CloseHandle(handle);
+                        }
+                        return Some(next as usize);
+                    }
+                    unsafe {
+                        CloseHandle(next);
+                    }
+                }
+                // Timed out: fall through to the foreground +
+                // "already running" message below.
+            }
             unsafe {
                 let title: Vec<u16> = "HUNGER Overlay\0".encode_utf16().collect();
                 let hwnd = FindWindowW(null_mut(), title.as_ptr());
