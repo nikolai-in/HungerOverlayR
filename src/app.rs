@@ -38,10 +38,11 @@ pub enum ViewKind {
     Settings,
     Detail,
     Debug,
+    MapSidebar,
 }
 
 impl ViewKind {
-    pub const SECONDARY: [ViewKind; 8] = [
+    pub const SECONDARY: [ViewKind; 9] = [
         ViewKind::Search,
         ViewKind::Quests,
         ViewKind::Keep,
@@ -50,6 +51,7 @@ impl ViewKind {
         ViewKind::Settings,
         ViewKind::Detail,
         ViewKind::Debug,
+        ViewKind::MapSidebar,
     ];
 
     pub fn key(&self) -> &'static str {
@@ -63,6 +65,7 @@ impl ViewKind {
             Self::Settings => "settings",
             Self::Detail => "detail",
             Self::Debug => "debug",
+            Self::MapSidebar => "map-sidebar",
         }
     }
 
@@ -77,6 +80,7 @@ impl ViewKind {
             Self::Settings => "Settings",
             Self::Detail => "Detail",
             Self::Debug => "Debug",
+            Self::MapSidebar => "Map sidebar",
         }
     }
 
@@ -94,6 +98,7 @@ impl ViewKind {
             Self::Settings => "\u{f013}",
             Self::Detail => "▸",
             Self::Debug => "\u{f188}",
+            Self::MapSidebar => "\u{f1de}",
         }
     }
 
@@ -113,6 +118,7 @@ impl ViewKind {
             Self::Settings => (460.0, 720.0),
             Self::Detail => (520.0, 680.0),
             Self::Debug => (560.0, 640.0),
+            Self::MapSidebar => (260.0, 520.0),
         }
     }
 }
@@ -341,6 +347,9 @@ struct NativePrefs {
     stock: BTreeMap<String, BTreeMap<String, i32>>,
     map_pins: Vec<String>,
     map_hidden: Vec<String>,
+    /// Quest slugs hidden on the map (per-quest sidebar toggles).
+    #[serde(default)]
+    hidden_quests: Vec<String>,
     min_chance: f64,
     keep_tab: String,
     keep_hide_complete: bool,
@@ -376,6 +385,14 @@ struct NativePrefs {
     show_marker_images: bool,
     #[serde(default = "default_true")]
     show_item_prices: bool,
+    /// Map-window marker layers (sidebar toggles).
+    #[serde(default = "default_true")]
+    show_quest_markers: bool,
+    #[serde(default = "default_true")]
+    show_gold_pins: bool,
+    /// Map marker scale (0.5..2.5).
+    #[serde(default = "default_one_f32")]
+    marker_size: f32,
     /// Global in-game marker opacity (0.2..1.0).
     #[serde(default = "default_one_f32")]
     marker_opacity: f32,
@@ -472,6 +489,7 @@ impl Default for NativePrefs {
             unpinned: BTreeMap::new(),
             stock: BTreeMap::new(),
             map_pins: Vec::new(),
+            hidden_quests: Vec::new(),
             map_hidden: Vec::new(),
             min_chance: 0.1,
             keep_tab: "all".to_string(),
@@ -491,6 +509,9 @@ impl Default for NativePrefs {
             legend_position: String::new(),
             show_marker_images: false,
             show_item_prices: true,
+            show_quest_markers: true,
+            show_gold_pins: true,
+            marker_size: 1.0,
             marker_opacity: 1.0,
             toggle_overlay_mods: default_bind_mods(),
             toggle_overlay_vk: default_overlay_vk(),
@@ -743,8 +764,8 @@ pub struct App {
     /// Teach-tab store (inbox/learned icon crops under data/icons).
     learn: crate::vision::icon_index::LearnStore,
     teach_query: String,
-    /// Accumulated clock for the map-loading spinner animation.
-    map_spinner_t: f32,
+    /// Sidebar pin-search filter text.
+    map_pin_query: String,
     teach_selected_file: Option<String>,
     teach_pick: Option<(String, String)>, // (item path, title)
     map_zoom: f32,
@@ -771,9 +792,6 @@ pub struct App {
     thread_cpu_prev: Vec<(u32, f64)>,
     thread_cpu_at: Option<Instant>,
     thread_cpu_rows: Vec<(String, f64)>,
-    /// One-shot request to open a Settings section when it next
-    /// draws (set by the Map window's settings anchor).
-    settings_jump: Option<String>,
     /// Last Map window size (aspect-lock width source).
     map_last_size: [f32; 2],
     /// Last launcher size/measured content height: the launcher
@@ -781,13 +799,15 @@ pub struct App {
     /// compact menu, never a resizable canvas).
     launcher_last_size: [f32; 2],
     launcher_content_h: f32,
+    /// Measured Settings content height for auto-fit (see view_window).
+    settings_content_h: f32,
+    /// Last Map window rect (sidebar anchors to its right edge).
+    map_window_rect: Option<crate::window_bounds::Rect>,
+    /// Accumulated clock for the map-loading spinner animation.
+    map_spinner_t: f32,
     /// Map viewport drag in progress (pan continues outside the
     /// viewport once started inside it).
     map_dragging: bool,
-    /// Last on-screen rect of the Map window's viewport content:
-    /// the pinned-map picture (shown while hidden) reuses it so
-    /// the picture sits exactly where the viewport was.
-    map_viewport_rect: Option<crate::window_bounds::Rect>,
     /// Measured Map-window chrome (outer size minus viewport
     /// size), so the frame can fit the map aspect exactly:
     /// window height = viewport height at the map's aspect plus
@@ -899,7 +919,7 @@ impl App {
             hotkey_failures: Vec::new(),
             learn,
             teach_query: String::new(),
-            map_spinner_t: 0.0,
+            map_pin_query: String::new(),
             teach_selected_file: None,
             teach_pick: None,
             map_zoom: 1.0,
@@ -916,12 +936,13 @@ impl App {
             thread_cpu_prev: Vec::new(),
             thread_cpu_at: None,
             thread_cpu_rows: Vec::new(),
-            settings_jump: None,
             map_last_size: [0.0, 0.0],
             launcher_last_size: [0.0, 0.0],
             launcher_content_h: 0.0,
+            settings_content_h: 0.0,
+            map_window_rect: None,
+            map_spinner_t: 0.0,
             map_dragging: false,
-            map_viewport_rect: None,
             map_chrome_w: 0.0,
             map_chrome_h: 0.0,
             map_fit_slug: None,
@@ -966,6 +987,10 @@ impl App {
     pub fn toggle_view(&mut self, kind: ViewKind) {
         let open = self.view_open(kind);
         self.set_view_open(kind, !open);
+        // Opening the Map also brings up its sidebar window.
+        if kind == ViewKind::Map && !open {
+            self.set_view_open(ViewKind::MapSidebar, true);
+        }
     }
 
     pub fn click_through_enabled(&self) -> bool {
@@ -1617,6 +1642,9 @@ impl App {
         self.ui_dirty = true;
     }
 
+    /// Quick-map picture active right now: toggle state (toggle
+    /// mode) or the hold key currently down (hold mode, polled —
+    /// the canvas picture replaces the old marker-window crop).
     /// Whether the game window or an overlay window is foreground
     /// (the quick map only triggers then).
     pub fn foreground_allows_quick_map(&self) -> bool {
@@ -1697,7 +1725,7 @@ impl App {
         // (usually lower) opacity, which takes over from the
         // global panel opacity.
         let alpha = if self.ui_hidden {
-            self.prefs.pinned_opacity.clamp(0.3, 1.0)
+            self.prefs.pinned_opacity.clamp(0.05, 1.0)
         } else {
             self.opacity()
         };
@@ -1725,39 +1753,30 @@ impl App {
         if !hidden || self.view_pinned(ViewKind::Launcher) {
             self.view_window(ui, ViewKind::Launcher, gl, images);
         }
-        let mut map_picture_drawn = false;
+        // Quick map (hold/toggle key): rising edge switches to the
+        // player's last known map at fit zoom. Toggle mode uses the
+        // Map pin (see toggle_quick_map_bind); the loose Map window
+        // itself is the picture in both cases.
+        let quick_active = self.quick_map_active_now();
+        if quick_active && !self.quick_map_was_active {
+            if let Some(pos) = &self.prefs.quick_map_last {
+                if pos.slug != self.map_selected {
+                    self.map_selected = pos.slug.clone();
+                }
+                self.map_zoom = 1.0;
+                self.map_pan = [0.0, 0.0];
+            }
+        }
         for kind in ViewKind::SECONDARY {
             let open = match kind {
                 ViewKind::Detail => self.selected.is_some(),
                 k => self.view_open(k),
             };
-            if open && (!hidden || self.view_pinned(kind)) {
-                // A pinned map sheds its window chrome while
-                // hidden: just the map picture + markers, floating
-                // where the viewport was (still click-through).
-                if hidden && kind == ViewKind::Map {
-                    self.pinned_map(ui, gl, images, false);
-                    map_picture_drawn = true;
-                } else {
-                    self.view_window(ui, kind, gl, images);
-                }
+            let show = (open && (!hidden || self.view_pinned(kind)))
+                || (kind == ViewKind::Map && quick_active);
+            if show {
+                self.view_window(ui, kind, gl, images);
             }
-        }
-        // Quick map (hold/toggle key): the same loose picture,
-        // replacing the old marker-window crop. On the rising
-        // edge, switch to the player's last known map at fit zoom.
-        let quick_active = self.quick_map_active_now();
-        if quick_active && !map_picture_drawn {
-            if !self.quick_map_was_active {
-                if let Some(pos) = &self.prefs.quick_map_last {
-                    if pos.slug != self.map_selected {
-                        self.map_selected = pos.slug.clone();
-                    }
-                    self.map_zoom = 1.0;
-                    self.map_pan = [0.0, 0.0];
-                }
-            }
-            self.pinned_map(ui, gl, images, true);
         }
         self.quick_map_was_active = quick_active;
     }
@@ -1805,6 +1824,7 @@ impl App {
             // constraint floor stays low; width keeps a floor.
             ViewKind::Launcher => Some([300.0 * fs, 150.0 * fs]),
             ViewKind::Map => Some([520.0 * fs, 460.0 * fs]),
+            ViewKind::MapSidebar => Some([200.0 * fs, 220.0 * fs]),
             ViewKind::Detail => Some([340.0 * fs, 280.0 * fs]),
             _ => Some([300.0 * fs, 220.0 * fs]),
         };
@@ -1831,6 +1851,26 @@ impl App {
             } else {
                 // First frame: estimate so no tall empty menu shows.
                 ([w, size[1].min(250.0 * fs)], Condition::FirstUseEver)
+            }
+        } else if kind == ViewKind::Settings {
+            // Auto-fit height to the measured content (width stays
+            // user-resizable from saved bounds), capped to the
+            // display so the title bar stays reachable; taller
+            // content scrolls inside the window.
+            if self.settings_content_h > 0.0 {
+                let cap = (ui.io().display_size[1] - 60.0).max(220.0 * fs);
+                let h = self.settings_content_h.min(cap).max(220.0 * fs);
+                ([size[0], h], Condition::Always)
+            } else {
+                (size, Condition::FirstUseEver)
+            }
+        } else if kind == ViewKind::MapSidebar {
+            // Grows on the right side of the Map window: anchored
+            // to its right edge (position overridden below) with
+            // matching height; width from saved bounds (resizable).
+            match self.map_window_rect {
+                Some(m) => ([size[0].max(200.0 * fs), m.height as f32], Condition::Always),
+                None => (size, Condition::FirstUseEver),
             }
         } else if kind == ViewKind::Map {
             match self.map_aspect() {
@@ -1872,7 +1912,7 @@ impl App {
         // (at least 80 px horizontally and the title strip must
         // stay on screen vertically).
         let disp = ui.io().display_size;
-        let pos = if disp[0] > 80.0 && disp[1] > 40.0 {
+        let mut pos = if disp[0] > 80.0 && disp[1] > 40.0 {
             [
                 pos[0].clamp(-(size[0] - 80.0), disp[0] - 80.0),
                 pos[1].clamp(0.0, disp[1] - 40.0),
@@ -1903,16 +1943,60 @@ impl App {
         let _rounding = ui.push_style_var(StyleVar::WindowRounding(9.0));
         let mut close_requested = false;
         let mut pin_requested = false;
+        let mut update_requested = false;
         // Leading spaces reserve room for the manually drawn
         // enlarged glyph in the title-bar block below (the title
         // font's built-in glyphs read too small).
+        // Sidebar anchors to the Map window's right edge.
+        if kind == ViewKind::MapSidebar {
+            if let Some(m) = self.map_window_rect {
+                pos[0] = (m.x as f32 + m.width as f32).min((disp[0] - 80.0).max(0.0));
+                pos[1] = m.y as f32;
+            }
+        }
+        let pos_cond = if kind == ViewKind::MapSidebar && self.map_window_rect.is_some() {
+            Condition::Always
+        } else {
+            Condition::FirstUseEver
+        };
+        // In quick-map mode the Map window loses its frame and
+        // decorations (loose picture); otherwise it is a normal
+        // decorated window.
+        let loose_map = kind == ViewKind::Map && self.loose_map_now();
+        let mut win_flags = WindowFlags::NO_SAVED_SETTINGS | WindowFlags::NO_COLLAPSE;
+        if loose_map {
+            win_flags |= WindowFlags::NO_DECORATION;
+        }
         let window = ui
             .window(format!("        {}##{}", kind.title(), kind.key()))
-            .position(pos, Condition::FirstUseEver)
+            .position(pos, pos_cond)
             .size(size, size_cond)
             // NO_COLLAPSE: the built-in collapse arrow sits in the
             // top-left title-bar corner, on top of our view glyph.
-            .flags(WindowFlags::NO_SAVED_SETTINGS | WindowFlags::NO_COLLAPSE);
+            .flags(win_flags);
+        // Map alpha (quick/pinned/global) overrides canvas alpha.
+        let _map_alpha = if kind == ViewKind::Map {
+            Some(ui.push_style_var(StyleVar::Alpha(self.map_alpha())))
+        } else {
+            None
+        };
+        // Loose (quick-mode) Map: no window background, padding, or
+        // border — just the map texture over the game.
+        let _win_bg = if loose_map {
+            Some(ui.push_style_color(StyleColor::WindowBg, [0.0, 0.0, 0.0, 0.0]))
+        } else {
+            None
+        };
+        let _win_pad = if loose_map {
+            Some(ui.push_style_var(StyleVar::WindowPadding([0.0, 0.0])))
+        } else {
+            None
+        };
+        let _win_border = if loose_map {
+            Some(ui.push_style_var(StyleVar::WindowBorderSize(0.0)))
+        } else {
+            None
+        };
         let window = match window_min {
             Some(min) => window.size_constraints(min, [100000.0, 100000.0]),
             None => window,
@@ -1928,6 +2012,7 @@ impl App {
                 ViewKind::Quests => self.quests(ui, gl, images),
                 ViewKind::Keep => self.keep_items(ui, gl, images),
                 ViewKind::Map => self.map(ui, gl, images),
+                ViewKind::MapSidebar => self.map_sidebar(ui, gl, images),
                 ViewKind::Teach => self.teach(ui, gl, images),
                 ViewKind::Settings => self.settings(ui, gl, images),
                 ViewKind::Debug => self.debug(ui, gl, images),
@@ -1954,6 +2039,17 @@ impl App {
                 let cur = ui.cursor_screen_pos();
                 let pad = ui.clone_style().window_padding[1];
                 self.launcher_content_h = (cur[1] - wp[1] + pad + 2.0).max(120.0);
+            }
+            if kind == ViewKind::Settings {
+                // Measure the full content height for next frame's
+                // auto-fit. cursor_screen_pos is scroll-relative, so
+                // add scroll_y back for the unscrolled bottom edge
+                // (valid at any scroll offset, unlike the launcher).
+                let wp = ui.window_pos();
+                let cur = ui.cursor_screen_pos();
+                let pad = ui.clone_style().window_padding[1];
+                self.settings_content_h =
+                    (cur[1] - wp[1] + ui.scroll_y() + pad + 2.0).max(220.0 * fs);
             }
             // Title-bar buttons (manual: ImGui's title bar has no
             // buttons of ours): a pin toggle on every window
@@ -1982,11 +2078,36 @@ impl App {
                         && io.mouse_pos[1] <= ry + 20.0
                         && window_hovered
                 };
-                let hovered = kind != ViewKind::Launcher && in_rect(x0, y0);
+                let hovered =
+                    kind != ViewKind::Launcher && !loose_map && in_rect(x0, y0);
                 // No pin on the launcher: pinning it would keep the
                 // menu up when hidden, which makes no sense.
-                let pin_hovered = kind != ViewKind::Launcher && in_rect(px0, py0);
+                let pin_hovered =
+                    kind != ViewKind::Launcher && !loose_map && in_rect(px0, py0);
+                let sidebar_hovered =
+                    kind == ViewKind::Map && !loose_map && in_rect(px0 - 22.0, y0);
                 let pinned = self.view_pinned(kind);
+                // Update button in the launcher header (left of the
+                // version text): visible while an update is available
+                // (click downloads) or downloaded (click opens Settings).
+                let update_state = if kind == ViewKind::Launcher {
+                    Some(
+                        self.update_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                let ver_w = ui.calc_text_size(&version_label())[0];
+                let upd_x = wp[0] + ws[0] - ver_w - 40.0;
+                let upd_hovered = kind == ViewKind::Launcher
+                    && matches!(
+                        update_state,
+                        Some(UpdateUiState::Available(_) | UpdateUiState::Ready { .. })
+                    )
+                    && in_rect(upd_x, y0);
                 // Window list (not foreground) so a behind window's
                 // ✕ is painted over by windows in front of it; the
                 // clip is reset to the full window rect because the
@@ -2010,6 +2131,7 @@ impl App {
                         },
                         alpha,
                     );
+                    if !loose_map {
                     // Centred in the reserved slot (the eight leading
                     // spaces in the title) and in the title bar.
                     let fs = ui.current_font_size();
@@ -2022,9 +2144,10 @@ impl App {
                     ui.set_window_font_scale(scale);
                     dl.add_text([gx, gy], glyph_col, kind.glyph());
                     ui.set_window_font_scale(1.0);
+                    }
                     // Font Awesome thumbtack (U+F08D), accent-filled
                     // when pinned. (No pin on the launcher.)
-                    if kind != ViewKind::Launcher {
+                    if kind != ViewKind::Launcher && !loose_map {
                         if pin_hovered {
                             dl.add_rect(
                                 [px0, py0],
@@ -2054,14 +2177,84 @@ impl App {
                         dl.add_text([px, py], pin_col, "\u{f08d}");
                         ui.set_window_font_scale(1.0);
                     }
+                    // Map sidebar toggle (sliders glyph, left of the
+                    // pin button): shows/hides the sidebar panel
+                    // inside the Map window.
+                    if kind == ViewKind::Map {
+                        let sx = px0 - 22.0;
+                        if sidebar_hovered {
+                            dl.add_rect(
+                                [sx, y0],
+                                [sx + 20.0, y0 + 20.0],
+                                scaled_alpha([1.0, 1.0, 1.0, 0.18], alpha),
+                            )
+                            .rounding(4.0)
+                            .filled(true)
+                            .build();
+                        }
+                        let scol = scaled_alpha(
+                            if self.view_open(ViewKind::MapSidebar) {
+                                theme.heading
+                            } else {
+                                [0.85, 0.85, 0.85, 0.7]
+                            },
+                            alpha,
+                        );
+                        let sgw = ui.calc_text_size("\u{f1de}")[0] * 1.15;
+                        ui.set_window_font_scale(1.15);
+                        dl.add_text(
+                            [
+                                sx + ((20.0 - sgw) / 2.0).max(0.0),
+                                y0 + ((20.0 - ui.current_font_size() * 1.15) / 2.0).max(0.0),
+                            ],
+                            scol,
+                            "\u{f1de}",
+                        );
+                        ui.set_window_font_scale(1.0);
+                    }
                     // Version in the launcher header (top-right,
-                    // vertically centred in the title bar).
+                    // vertically centred in the title bar), with the
+                    // update button (fa-cloud-arrow-down) to its left
+                    // while an update is available/downloaded.
                     if kind == ViewKind::Launcher {
                         let ver = version_label();
                         let ts = ui.calc_text_size(&ver);
                         let vx = wp[0] + ws[0] - ts[0] - 10.0;
                         let vy = wp[1] + ((title_h - ts[1]) / 2.0).max(0.0);
                         dl.add_text([vx, vy], glyph_col, &ver);
+                        if matches!(
+                            update_state,
+                            Some(
+                                UpdateUiState::Available(_)
+                                    | UpdateUiState::Ready { .. }
+                                    | UpdateUiState::Downloading
+                            )
+                        ) {
+                            if upd_hovered {
+                                dl.add_rect(
+                                    [upd_x, y0],
+                                    [upd_x + 20.0, y0 + 20.0],
+                                    scaled_alpha([1.0, 1.0, 1.0, 0.18], alpha),
+                                )
+                                .rounding(4.0)
+                                .filled(true)
+                                .build();
+                            }
+                            let col = if upd_hovered {
+                                scaled_alpha([1.0, 1.0, 1.0, 1.0], alpha)
+                            } else if matches!(update_state, Some(UpdateUiState::Downloading)) {
+                                glyph_col
+                            } else {
+                                scaled_alpha(theme.heading, alpha)
+                            };
+                            let fs = ui.current_font_size();
+                            let gw = ui.calc_text_size("\u{f33d}")[0] * 1.15;
+                            let gx = upd_x + ((20.0 - gw) / 2.0).max(0.0);
+                            let gy = y0 + ((20.0 - fs * 1.15) / 2.0).max(0.0);
+                            ui.set_window_font_scale(1.15);
+                            dl.add_text([gx, gy], col, "\u{f33d}");
+                            ui.set_window_font_scale(1.0);
+                        }
                     }
                     if hovered {
                         dl.add_rect(
@@ -2081,7 +2274,7 @@ impl App {
                         },
                         alpha,
                     );
-                    if kind != ViewKind::Launcher {
+                    if kind != ViewKind::Launcher && !loose_map {
                         dl.add_line([x0 + 5.0, y0 + 5.0], [x0 + 15.0, y0 + 15.0], col)
                             .thickness(1.5)
                             .build();
@@ -2106,6 +2299,13 @@ impl App {
                 if pin_hovered && ui.is_mouse_clicked(imgui::MouseButton::Left) {
                     pin_requested = true;
                 }
+                if sidebar_hovered && ui.is_mouse_clicked(imgui::MouseButton::Left) {
+                    let open = self.view_open(ViewKind::MapSidebar);
+                    self.set_view_open(ViewKind::MapSidebar, !open);
+                }
+                if upd_hovered && ui.is_mouse_clicked(imgui::MouseButton::Left) {
+                    update_requested = true;
+                }
             }
             let wp = ui.window_pos();
             let ws = ui.window_size();
@@ -2116,9 +2316,31 @@ impl App {
                 height: ws[1].round() as i32,
             };
         });
+        if kind == ViewKind::Map {
+            self.map_window_rect = Some(rect);
+        }
         if pin_requested {
             let pinned = self.view_pinned(kind);
             self.set_view_pinned(kind, !pinned);
+        }
+        if update_requested {
+            // Re-read the state (the header clone is scoped to the
+            // window-build closure above).
+            let state = self
+                .update_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match &state {
+                UpdateUiState::Available(offer) => {
+                    let offer = offer.clone();
+                    self.download_update(&offer);
+                }
+                UpdateUiState::Ready { .. } => {
+                    self.set_view_open(ViewKind::Settings, true);
+                }
+                _ => {}
+            }
         }
         if close_requested {
             if kind == ViewKind::Detail {
@@ -2222,6 +2444,9 @@ impl App {
             let _align = ui.push_style_var(StyleVar::ButtonTextAlign([0.08, 0.5]));
             if ui.button_with_size(label, [bw, 30.0]) {
                 self.set_view_open(*kind, !open);
+                if *kind == ViewKind::Map && !open {
+                    self.set_view_open(ViewKind::MapSidebar, true);
+                }
             }
             if i % 2 == 0 && i + 1 < grid_kinds.len() {
                 ui.same_line_with_spacing(0.0, gap);
@@ -3322,67 +3547,6 @@ impl App {
                 .map(|map| map.slug.clone())
                 .unwrap_or_default();
         }
-        let map_name = markers
-            .maps
-            .iter()
-            .find(|map| map.slug == self.map_selected)
-            .map(|map| map.name.as_str())
-            .unwrap_or("No map selected");
-        // Toolbar: switcher, zoom controls, settings anchor.
-        let _iw = ui.push_item_width(170.0);
-        if let Some(combo) = ui.begin_combo("##map-select", map_name) {
-            for map in &markers.maps {
-                if ui
-                    .selectable_config(&map.name)
-                    .selected(map.slug == self.map_selected)
-                    .build()
-                {
-                    self.map_selected = map.slug.clone();
-                    self.map_zoom = 1.0;
-                    self.map_pan = [0.0, 0.0];
-                }
-            }
-            drop(combo);
-        }
-        drop(_iw);
-        self.map_zoom = self.map_zoom.clamp(1.0, 8.0);
-        ui.same_line();
-        if small_btn(ui, "-##map-zoom-out") {
-            self.map_zoom = (self.map_zoom / 1.25).clamp(1.0, 8.0);
-        }
-        ui.same_line();
-        ui.text(format!("{:.0}%", self.map_zoom * 100.0));
-        ui.same_line();
-        if small_btn(ui, "+##map-zoom-in") {
-            self.map_zoom = (self.map_zoom * 1.25).clamp(1.0, 8.0);
-        }
-        ui.same_line();
-        if small_btn(ui, "Fit##map-zoom-fit") {
-            self.map_zoom = 1.0;
-            self.map_pan = [0.0, 0.0];
-        }
-        ui.same_line();
-        let mut anchor_clicked = false;
-        if small_btn(ui, "\u{f013} Map settings##map-settings-anchor") {
-            anchor_clicked = true;
-        }
-        if ui.is_item_hovered() {
-            ui.tooltip_text(
-                "Open Settings at the in-game markers section (drop-chance filter, quick map).",
-            );
-        }
-        // Legend.
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "●");
-        ui.same_line_with_spacing(0.0, 3.0);
-        ui.text("Map Pin");
-        ui.same_line();
-        ui.text_colored(crate::quest_markers::PALETTE[0], "●");
-        ui.same_line_with_spacing(0.0, 3.0);
-        ui.text("Quest step");
-        ui.same_line();
-        ui.text_colored([0.52, 0.52, 0.55, 1.0], "●");
-        ui.same_line_with_spacing(0.0, 3.0);
-        ui.text("Next stage");
 
         let Some(map) = markers
             .maps
@@ -3399,10 +3563,6 @@ impl App {
             .and_then(|path| images.get(gl, &self.data_dir, path, 2048));
         let image_path = map.image.clone();
         let entries = self.build_map_entries(markers, &slug);
-        if anchor_clicked {
-            self.set_view_open(ViewKind::Settings, true);
-            self.settings_jump = Some("markers".to_string());
-        }
         // Item thumbnails next to markers at high zoom (when the
         // show-images setting is on).
         let show_images = self.prefs.show_marker_images && self.map_zoom >= 2.0;
@@ -3419,10 +3579,18 @@ impl App {
         }
 
         let avail = ui.content_region_avail();
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         // Current outer window size (before entering the child):
         // chrome must be measured against THIS frame's size, not
         // last frame's, or the fit alternates between two sizes.
         let parent_size = ui.window_size();
+        // Loose (quick-mode) map: transparent child background so
+        // only the map texture shows through.
+        let _child_bg = if self.loose_map_now() {
+            Some(ui.push_style_color(StyleColor::ChildBg, [0.0, 0.0, 0.0, 0.0]))
+        } else {
+            None
+        };
         match texture {
             Some(texture) => {
                 ui.child_window("map-viewport")
@@ -3432,16 +3600,10 @@ impl App {
                     .build(|| {
                         let avail = ui.content_region_avail();
                         let origin = ui.cursor_screen_pos();
-                        self.map_viewport_rect = Some(crate::window_bounds::Rect {
-                            x: origin[0].round() as i32,
-                            y: origin[1].round() as i32,
-                            width: avail[0].round() as i32,
-                            height: avail[1].round() as i32,
-                        });
                         // Chrome = this frame's outer window size
                         // minus this viewport.
                         if parent_size[0] > 0.0 && parent_size[1] > 0.0 {
-                            self.map_chrome_w = (parent_size[0] - avail[0]).clamp(0.0, 200.0);
+                            self.map_chrome_w = (parent_size[0] - avail[0]).clamp(0.0, 500.0);
                             self.map_chrome_h = (parent_size[1] - avail[1]).clamp(0.0, 400.0);
                         }
                         self.draw_map_contents(
@@ -3454,8 +3616,7 @@ impl App {
                             origin,
                             avail,
                             true,
-                            self.opacity(),
-                            None,
+                            self.map_alpha(),
                         );
                     });
             }
@@ -3466,7 +3627,6 @@ impl App {
                 // Loading spinner: eight dots pulsing around a circle
                 // (this imgui version has no arc primitive), with a
                 // label beneath.
-                let fs = self.prefs.font_scale.clamp(0.75, 1.75);
                 let origin = ui.cursor_screen_pos();
                 let center = [origin[0] + avail[0] / 2.0, origin[1] + avail[1] / 2.0];
                 let radius = 13.0 * fs;
@@ -3496,9 +3656,250 @@ impl App {
         }
     }
 
+    /// Map sidebar contents (own window growing on the right side
+    /// of the Map window, toggled from its header button):
+    /// selector/zoom, marker layers + size, legend of current
+    /// pins, and the Minimap settings/keybind (duplicated from
+    /// Settings).
+    fn map_sidebar(&mut self, ui: &Ui, _gl: &glow::Context, _images: &mut UiImages) {
+        self.ensure_map_markers();
+        let map_list: Vec<(String, String)> = self
+            .map_markers
+            .as_ref()
+            .map(|markers| {
+                markers
+                    .maps
+                    .iter()
+                    .map(|map| (map.slug.clone(), map.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let map_name = map_list
+            .iter()
+            .find(|(slug, _)| slug == &self.map_selected)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "No map selected".to_string());
+        if map_list.is_empty() {
+            ui.text_disabled("No captured quest map data found yet.");
+            return;
+        }
+
+        ui.text_colored(self.theme().heading, "Map");
+        let _iw = ui.push_item_width((ui.content_region_avail()[0] - 20.0).max(60.0));
+        if let Some(combo) = ui.begin_combo("##map-select", &map_name) {
+            for (slug, name) in &map_list {
+                if ui
+                    .selectable_config(name)
+                    .selected(slug == &self.map_selected)
+                    .build()
+                {
+                    self.map_selected = slug.clone();
+                    self.map_zoom = 1.0;
+                    self.map_pan = [0.0, 0.0];
+                }
+            }
+            drop(combo);
+        }
+        drop(_iw);
+        ui.spacing();
+        if small_btn(ui, "-##map-zoom-out") {
+            self.map_zoom = (self.map_zoom / 1.25).clamp(1.0, 8.0);
+        }
+        ui.same_line();
+        ui.text(format!("{:.0}%", self.map_zoom * 100.0));
+        ui.same_line();
+        if small_btn(ui, "+##map-zoom-in") {
+            self.map_zoom = (self.map_zoom * 1.25).clamp(1.0, 8.0);
+        }
+        ui.same_line();
+        if small_btn(ui, "Fit##map-zoom-fit") {
+            self.map_zoom = 1.0;
+            self.map_pan = [0.0, 0.0];
+        }
+        ui.separator();
+        ui.text_colored(self.theme().heading, "Markers");
+        let mut show_quest = self.prefs.show_quest_markers;
+        if ui.checkbox("Quest steps", &mut show_quest) {
+            self.prefs.show_quest_markers = show_quest;
+            self.save_prefs();
+        }
+        let mut show_pins = self.prefs.show_gold_pins;
+        if ui.checkbox("Gold pins", &mut show_pins) {
+            self.prefs.show_gold_pins = show_pins;
+            self.save_prefs();
+        }
+        let mut show_images_sb = self.prefs.show_marker_images;
+        if ui.checkbox("Item images", &mut show_images_sb) {
+            self.prefs.show_marker_images = show_images_sb;
+            self.live_badges_dirty = true;
+            self.save_prefs();
+        }
+        let mut show_legends = self.prefs.show_legends;
+        if ui.checkbox("Legends", &mut show_legends) {
+            self.prefs.show_legends = show_legends;
+            self.save_prefs();
+        }
+        let mut marker_size = self.prefs.marker_size.clamp(0.5, 2.5);
+        if ui.slider("Marker size", 0.5, 2.5, &mut marker_size) {
+            self.prefs.marker_size = marker_size;
+            self.save_prefs();
+        }
+        ui.text_colored([0.96, 0.79, 0.4, 1.0], "●");
+        ui.same_line_with_spacing(0.0, 3.0);
+        ui.text("Map Pin");
+        ui.text_colored(crate::quest_markers::PALETTE[0], "●");
+        ui.same_line_with_spacing(0.0, 3.0);
+        ui.text("Quest step");
+        ui.text_colored([0.52, 0.52, 0.55, 1.0], "●");
+        ui.same_line_with_spacing(0.0, 3.0);
+        ui.text("Next stage");
+        ui.separator();
+        ui.text_colored(self.theme().heading, "Quests");
+        let quest_rows: Vec<(usize, String, String)> = {
+            let character = self.current_character().cloned().unwrap_or_default();
+            let numbered = crate::quest_markers::active_quests(
+                self.map_markers.as_ref(),
+                &self.pinned_ids(),
+                &character.tracked,
+                &character.done,
+            );
+            numbered
+                .iter()
+                .map(|q| {
+                    let title = self
+                        .map_markers
+                        .as_ref()
+                        .and_then(|m| m.quests.get(&q.slug))
+                        .map(|info| info.title.clone())
+                        .unwrap_or_else(|| q.slug.clone());
+                    (q.n, q.slug.clone(), title)
+                })
+                .collect()
+        };
+        if quest_rows.is_empty() {
+            ui.text_disabled("No active quests — pin or track quests to show them here.");
+        }
+        for (n, slug, title) in &quest_rows {
+            let mut shown = !self.prefs.hidden_quests.contains(slug);
+            if ui.checkbox(format!("{n}. {title}"), &mut shown) {
+                if shown {
+                    self.prefs.hidden_quests.retain(|k| k != slug);
+                } else {
+                    self.prefs.hidden_quests.push(slug.clone());
+                }
+                self.save_prefs();
+            }
+        }
+
+        ui.separator();
+        ui.text_colored(self.theme().heading, "Pins");
+        // Editable pin list: ✕ removes, search below adds (items and
+        // containers from the marker data). Mutations apply after the
+        // markers borrow ends.
+        let mut remove_idx: Option<usize> = None;
+        let mut add_pin: Option<String> = None;
+        if let Some(markers) = &self.map_markers {
+            for (idx, pin) in self.prefs.map_pins.iter().enumerate() {
+                if let Some(info) = crate::quest_markers::pin_info(markers, pin) {
+                    let spots = crate::quest_markers::pin_spots(
+                        markers,
+                        &self.map_selected,
+                        pin,
+                        0.0,
+                    )
+                    .len();
+                    if small_btn(ui, format!("✕##pin-remove-{idx}")) {
+                        remove_idx = Some(idx);
+                    }
+                    ui.same_line_with_spacing(0.0, 3.0);
+                    ui.text_colored([0.96, 0.79, 0.4, 1.0], "●");
+                    ui.same_line_with_spacing(0.0, 3.0);
+                    if spots > 0 {
+                        ui.text(format!("{} ({spots})", info.label));
+                    } else {
+                        ui.text(&info.label);
+                    }
+                }
+            }
+            if self.prefs.map_pins.is_empty() {
+                ui.text_disabled("No pins yet — search below to add one.");
+            }
+            ui.spacing();
+            ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
+            ui.input_text("##pin-filter", &mut self.map_pin_query)
+                .hint("Search items/containers to pin…")
+                .build();
+            let query = self.map_pin_query.trim().to_lowercase();
+            if !query.is_empty() {
+                let mut shown = 0usize;
+                for (slug, entry) in &markers.items {
+                    if shown >= 6 {
+                        break;
+                    }
+                    let pin = crate::quest_markers::item_pin(slug);
+                    if self.prefs.map_pins.contains(&pin) {
+                        continue;
+                    }
+                    if entry.label.to_lowercase().contains(&query) {
+                        if small_btn(ui, format!("Pin##pin-add-{pin}")) {
+                            add_pin = Some(pin.clone());
+                        }
+                        ui.same_line_with_spacing(0.0, 3.0);
+                        ui.text(&entry.label);
+                        shown += 1;
+                    }
+                }
+                for (ns, container) in &markers.containers {
+                    if shown >= 12 {
+                        break;
+                    }
+                    if self.prefs.map_pins.contains(ns) {
+                        continue;
+                    }
+                    if container.label.to_lowercase().contains(&query) {
+                        if small_btn(ui, format!("Pin##pin-add-{ns}")) {
+                            add_pin = Some(ns.clone());
+                        }
+                        ui.same_line_with_spacing(0.0, 3.0);
+                        ui.text(format!("{} (container)", container.label));
+                        shown += 1;
+                    }
+                }
+                if shown == 0 {
+                    ui.text_disabled("No matches.");
+                }
+            }
+        }
+        if let Some(idx) = remove_idx {
+            if idx < self.prefs.map_pins.len() {
+                self.prefs.map_pins.remove(idx);
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+        }
+        if let Some(pin) = add_pin {
+            if !self.prefs.map_pins.contains(&pin) {
+                self.prefs.map_pins.push(pin);
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+        }
+        ui.separator();
+        ui.text_colored(self.theme().heading, "Minimap");
+        self.quick_map_controls(ui, "##map-sidebar");
+        self.quick_hold_key_control(ui, true);
+        ui.spacing();
+        if small_btn(ui, "\u{f013} Settings##map-sidebar-settings") {
+            self.set_view_open(ViewKind::Settings, true);
+        }
+        if ui.is_item_hovered() {
+            ui.tooltip_text("Open the full Settings window.");
+        }
+    }
+
     /// Marker entries (quest steps + pins) for a map slug, in map
-    /// coordinates. Shared by the Map window and the pinned-map
-    /// picture shown while hidden.
+    /// coordinates, for the loose Map window (shown, pinned while
+    /// hidden, or quick-activated).
     fn build_map_entries(
         &self,
         markers: &crate::quest_markers::QuestMarkersData,
@@ -3520,6 +3921,9 @@ impl App {
             120.0,
             &character.obj_done,
         ) {
+            if self.prefs.hidden_quests.iter().any(|k| k == &group.quest) {
+                continue;
+            }
             let label = crate::quest_markers::quest_group_label(markers, &group);
             if !self.prefs.map_hidden.is_empty() {
                 if let Some(item_slug) =
@@ -3577,15 +3981,21 @@ impl App {
                 img: group.img.clone(),
             });
         }
+        // Marker layer toggles (Map sidebar).
+        if !self.prefs.show_quest_markers || !self.prefs.show_gold_pins {
+            entries.retain(|e| {
+                (!e.pin && self.prefs.show_quest_markers)
+                    || (e.pin && self.prefs.show_gold_pins)
+            });
+        }
         entries
     }
 
     /// Draws the map image + markers into the given rect.
     /// `interactive` enables drag-pan, wheel zoom, and hover
     /// tooltips (Map window); the pinned-map picture passes
-    /// false and just renders the current framing. `player`
-    /// (map coords) draws the white player dot used by the
-    /// quick-map picture. `alpha` is applied explicitly to the
+    /// false and just renders the current framing. `alpha` is
+    /// applied explicitly to the
     /// image and every marker colour: ImGui's style alpha only
     /// affects widget/style colours, never explicit draw-list
     /// colours, so without this the picture ignores all opacity
@@ -3603,7 +4013,6 @@ impl App {
         avail: [f32; 2],
         interactive: bool,
         alpha: f32,
-        player: Option<(f64, f64)>,
     ) {
         let fit_scale = (avail[0] / map_w).min(avail[1] / map_h);
         let fit_size = [map_w * fit_scale, map_h * fit_scale];
@@ -3643,6 +4052,7 @@ impl App {
             }
         }
         let img_size = [fit_size[0] * self.map_zoom, fit_size[1] * self.map_zoom];
+        let m = self.prefs.marker_size.clamp(0.5, 2.5);
         for axis in 0..2 {
             self.map_pan[axis] = if img_size[axis] <= avail[axis] {
                 (avail[axis] - img_size[axis]) / 2.0
@@ -3670,15 +4080,15 @@ impl App {
                     ];
                     if e.pin {
                         draw_list
-                            .add_circle(p, 8.0, [0.08, 0.08, 0.08, 0.9 * alpha])
+                            .add_circle(p, 8.0 * m, [0.08, 0.08, 0.08, 0.9 * alpha])
                             .filled(true)
                             .build();
                         draw_list
-                            .add_circle(p, 6.0, [0.96, 0.79, 0.4, alpha])
+                            .add_circle(p, 6.0 * m, [0.96, 0.79, 0.4, alpha])
                             .filled(true)
                             .build();
                         draw_list
-                            .add_circle(p, 2.5, [0.1, 0.1, 0.1, alpha])
+                            .add_circle(p, (2.5 * m).max(1.5), [0.1, 0.1, 0.1, alpha])
                             .filled(true)
                             .build();
                     } else {
@@ -3692,11 +4102,11 @@ impl App {
                             )
                         };
                         draw_list
-                            .add_circle(p, 11.5, [0.08, 0.08, 0.08, outline_a * alpha])
+                            .add_circle(p, 11.5 * m, [0.08, 0.08, 0.08, outline_a * alpha])
                             .filled(true)
                             .build();
                         draw_list
-                            .add_circle(p, 9.0, [color[0], color[1], color[2], color[3] * alpha])
+                            .add_circle(p, 9.0 * m, [color[0], color[1], color[2], color[3] * alpha])
                             .filled(true)
                             .build();
                         let number = e.n.to_string();
@@ -3712,41 +4122,20 @@ impl App {
                     if let Some(tex) = tex {
                         draw_list
                             .add_rect(
-                                [p[0] + 9.0, p[1] - 14.0],
-                                [p[0] + 38.0, p[1] + 15.0],
+                                [p[0] + 9.0 * m, p[1] - 14.0 * m],
+                                [p[0] + 38.0 * m, p[1] + 15.0 * m],
                                 [0.08, 0.08, 0.08, 0.85 * alpha],
                             )
                             .rounding(4.0)
                             .filled(true)
                             .build();
                         draw_list
-                            .add_image(*tex, [p[0] + 10.5, p[1] - 12.5], [p[0] + 36.5, p[1] + 13.5])
+                            .add_image(*tex, [p[0] + 10.5 * m, p[1] - 12.5 * m], [p[0] + 36.5 * m, p[1] + 13.5 * m])
                             .col([1.0, 1.0, 1.0, alpha])
                             .build();
                     }
-                    if hovered && (mouse_pos[0] - p[0]).hypot(mouse_pos[1] - p[1]) < 14.0 {
+                    if hovered && (mouse_pos[0] - p[0]).hypot(mouse_pos[1] - p[1]) < 14.0 * m {
                         hover_text = Some(e.label.clone());
-                    }
-                }
-                if let Some((px, py)) = player {
-                    let p = [
-                        img_min[0] + px as f32 / map_w * img_size[0],
-                        img_min[1] + py as f32 / map_h * img_size[1],
-                    ];
-                    if p[0] >= origin[0]
-                        && p[0] <= origin[0] + avail[0]
-                        && p[1] >= origin[1]
-                        && p[1] <= origin[1] + avail[1]
-                    {
-                        let r = (img_size[0] / 40.0).clamp(6.0, 13.0);
-                        draw_list
-                            .add_circle(p, r + 1.5, [0.08, 0.08, 0.08, 0.9 * alpha])
-                            .filled(true)
-                            .build();
-                        draw_list
-                            .add_circle(p, r, [1.0, 1.0, 1.0, alpha])
-                            .filled(true)
-                            .build();
                     }
                 }
             });
@@ -3756,106 +4145,6 @@ impl App {
         }
     }
 
-    /// Loose map picture: shown while hidden+pinned (pinned
-    /// opacity via the global alpha) and on quick-map activation
-    /// (hold/toggle key; its own opacity, plus the player dot).
-    /// A borderless picture of the map + markers at the rect the
-    /// viewport occupied when the Map window was shown. No
-    /// title bar, toolbar, or frame; still click-through (the
-    /// main loop passes input through while hidden/quick-active).
-    fn pinned_map(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages, quick: bool) {
-        self.ensure_map_markers();
-        // Extract owned data, ending the markers borrow before
-        // the &mut self draw below.
-        let (texture, entries, entry_tex, map_w, map_h, player) = {
-            let Some(markers) = &self.map_markers else {
-                return;
-            };
-            let slug = if markers.maps.iter().any(|m| m.slug == self.map_selected) {
-                self.map_selected.clone()
-            } else {
-                markers
-                    .maps
-                    .first()
-                    .map(|m| m.slug.clone())
-                    .unwrap_or_default()
-            };
-            let Some(map) = markers.maps.iter().find(|m| m.slug == slug) else {
-                return;
-            };
-            let (map_w, map_h) = (map.w.max(1.0) as f32, map.h.max(1.0) as f32);
-            let Some(texture) = map
-                .image
-                .as_deref()
-                .and_then(|p| images.get(gl, &self.data_dir, p, 2048))
-            else {
-                return;
-            };
-            let entries = self.build_map_entries(markers, &slug);
-            let show_images = self.prefs.show_marker_images && self.map_zoom >= 2.0;
-            let entry_tex: Vec<Option<imgui::TextureId>> = entries
-                .iter()
-                .map(|e| {
-                    if show_images {
-                        e.img
-                            .as_deref()
-                            .and_then(|p| images.get(gl, &self.data_dir, p, 96))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let player = self
-                .prefs
-                .quick_map_last
-                .as_ref()
-                .filter(|p| p.slug == slug)
-                .map(|p| (p.x, p.y));
-            (texture, entries, entry_tex, map_w, map_h, player)
-        };
-        let rect = self
-            .map_viewport_rect
-            .or_else(|| self.view_bounds(ViewKind::Map))
-            .unwrap_or(crate::window_bounds::Rect {
-                x: 24,
-                y: 24,
-                width: 520,
-                height: 440,
-            });
-        // Explicit alpha for the image/markers (style alpha does
-        // not reach draw-list colours): quick-map opacity when
-        // key-activated, pinned opacity while hidden+pinned.
-        let alpha = if quick {
-            self.prefs.quick_map_opacity.clamp(0.4, 1.0)
-        } else {
-            self.prefs.pinned_opacity.clamp(0.3, 1.0)
-        };
-        let _pad = ui.push_style_var(StyleVar::WindowPadding([0.0, 0.0]));
-        let _border = ui.push_style_var(StyleVar::WindowBorderSize(0.0));
-        ui.window("##pinned-map")
-            .position([rect.x as f32, rect.y as f32], Condition::Always)
-            .size(
-                [rect.width.max(1) as f32, rect.height.max(1) as f32],
-                Condition::Always,
-            )
-            .flags(
-                WindowFlags::NO_DECORATION
-                    | WindowFlags::NO_SAVED_SETTINGS
-                    | WindowFlags::NO_COLLAPSE
-                    | WindowFlags::NO_MOUSE_INPUTS
-                    | WindowFlags::NO_BRING_TO_FRONT_ON_FOCUS
-                    | WindowFlags::NO_FOCUS_ON_APPEARING,
-            )
-            .build(|| {
-                let origin = ui.cursor_screen_pos();
-                let avail = ui.content_region_avail();
-                self.draw_map_contents(
-                    ui, texture, &entries, &entry_tex, map_w, map_h, origin, avail, false, alpha,
-                    player,
-                );
-            });
-        self.ui_rects.push((ViewKind::Map, rect));
-    }
 
     /// Live video-replay preview (only populated in `HUNGER_VIDEO_REPLAY`
     /// mode): the latest replayed frame with recognised grid cells boxed —
@@ -4064,10 +4353,59 @@ impl App {
     /// Editable global hotkey binds: per action, the current chord plus
     /// Set bind (captures the next pressed combination; Esc cancels) and
     /// Clear (unbind). Changes save and re-register immediately.
+    /// Quick-map hold/toggle key row. Lives in Key binds (all
+    /// keybinds in one subsection); Minimap/In-game markers point here.
+    fn quick_hold_key_control(&mut self, ui: &Ui, compact: bool) {
+        // Quick map: press-and-hold key shows a large map
+        // over the game (position from the last in-game map
+        // opening via the red player marker).
+        {
+            let action = BindAction::QuickHoldKey;
+            let capturing = matches!(self.bind_capture, Some((a, _)) if a == action);
+            let current = if self.prefs.quick_map_hold_vk == 0 {
+                "—".to_string()
+            } else {
+                crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
+            };
+            let label = format!(
+                "Hold for quick map: {}",
+                if capturing {
+                    "press a key…"
+                } else {
+                    &current
+                }
+            );
+            if compact {
+                // Sidebar width: label wraps on its own line and the
+                // buttons sit below it (the one-line row overflowed).
+                ui.text_wrapped(label);
+            } else {
+                ui.text(label);
+                ui.same_line();
+            }
+            if small_btn(ui, "Set hold key##quick-hold-set") {
+                let snapshot: std::collections::HashSet<u16> =
+                    crate::platform::pressed_vks().into_iter().collect();
+                self.bind_capture = Some((action, snapshot));
+            }
+            ui.same_line();
+            if small_btn(ui, "Clear##quick-hold-clear") {
+                self.prefs.quick_map_hold_vk = 0;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(
+                    "Hold the key to peek at a large map centred on your last known position. Open the in-game map once to set it.",
+                );
+            }
+        }
+    }
+
+
     fn key_binds_section(&mut self, ui: &Ui) {
         self.poll_bind_capture();
-        ui.separator();
-        ui.text_colored(self.theme().heading, "Key binds");
+        if ui.collapsing_header("Key binds", TreeNodeFlags::DEFAULT_OPEN) {
         ui.text_wrapped(
             "Global shortcuts, editable. “Set bind” then press the combination (Esc cancels). Changes apply immediately and are saved.",
         );
@@ -4099,8 +4437,33 @@ impl App {
                 }
             }
         }
-        for failure in &self.hotkey_failures {
-            ui.text_colored([1.0, 0.55, 0.45, 1.0], failure.clone());
+            self.quick_hold_key_control(ui, false);
+            for failure in &self.hotkey_failures {
+                ui.text_colored([1.0, 0.55, 0.45, 1.0], failure.clone());
+            }
+            let binds_summary: Vec<String> = self
+                .key_binds()
+                .iter()
+                .filter(|b| b.is_bound())
+                .map(|b| {
+                    let action = match b.event {
+                        crate::platform::HotkeyEvent::ToggleOverlay => "Toggle overlay",
+                        crate::platform::HotkeyEvent::ToggleClickThrough => "Toggle click-through",
+                        crate::platform::HotkeyEvent::ToggleMarkers => "Toggle in-game markers",
+                        crate::platform::HotkeyEvent::SyncJournal => "Sync Journal",
+                        crate::platform::HotkeyEvent::ToggleItemPrices => "Toggle item prices",
+                        crate::platform::HotkeyEvent::ToggleQuickMap => "Toggle quick map",
+                    };
+                    format!(
+                        "{}: {}",
+                        action,
+                        crate::platform::chord_name(b.modifiers, b.vk)
+                    )
+                })
+                .collect();
+            if !binds_summary.is_empty() {
+                ui.text_disabled(binds_summary.join(" · "));
+            }
         }
     }
 
@@ -4781,9 +5144,272 @@ impl App {
         }
     }
 
+    /// Pinned-opacity slider (shared by Panel & display and the Minimap section).
+    fn pinned_opacity_control(&mut self, ui: &Ui, id_suffix: &str) {
+        let mut pinned_opacity = self.prefs.pinned_opacity.clamp(0.05, 1.0);
+        if ui.slider(
+            &format!("Pinned opacity (when hidden){id_suffix}"),
+            0.05,
+            1.0,
+            &mut pinned_opacity,
+        ) {
+            self.prefs.pinned_opacity = pinned_opacity;
+            self.save_prefs();
+        }
+        if ui.is_item_hovered() {
+            ui.tooltip_text(
+                "Opacity used by pinned windows while the overlay is hidden. Pinned windows are click-through while hidden; show the overlay again to interact with them.",
+            );
+        }
+    }
+
+    /// Quick-map controls: key mode, hold/toggle key, opacity
+    /// (shared by In-game markers and the Minimap section).
+    fn quick_map_controls(&mut self, ui: &Ui, id_suffix: &str) {
+        {
+            let current_mode = if self.prefs.quick_map_toggle_mode {
+                "Toggle"
+            } else {
+                "Hold"
+            };
+            if let Some(combo) = ui.begin_combo(&format!("Quick map key mode{id_suffix}"), current_mode) {
+                for (label, toggle) in [
+                    ("Hold (while pressed)", false),
+                    ("Toggle (press to show/hide)", true),
+                ] {
+                    if ui
+                        .selectable_config(label)
+                        .selected(self.prefs.quick_map_toggle_mode == toggle)
+                        .build()
+                    {
+                        if self.prefs.quick_map_toggle_mode != toggle {
+                            self.prefs.quick_map_toggle_mode = toggle;
+                            if !toggle {
+                                self.set_view_pinned(ViewKind::Map, false);
+                            }
+                            self.bindings_dirty = true;
+                            self.live_badges_dirty = true;
+                            self.save_prefs();
+                        }
+                    }
+                }
+                drop(combo);
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(
+                    "Toggle mode registers the key globally with no modifiers — single keys like Tab will be intercepted system-wide while the overlay runs.",
+                );
+            }
+        }
+        ui.text_disabled("Quick map key: set it in the Key binds section.");
+        let mut quick_opacity = self.prefs.quick_map_opacity.clamp(0.05, 1.0);
+        if ui.slider(&format!("Quick map opacity{id_suffix}"), 0.05, 1.0, &mut quick_opacity) {
+            self.prefs.quick_map_opacity = quick_opacity;
+            self.live_badges_dirty = true;
+            self.save_prefs();
+        }
+    }
+
     fn settings(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+        if ui.collapsing_header("Updates", TreeNodeFlags::DEFAULT_OPEN) {
+            ui.text(format!("Version {}", version_label()));
+            {
+                let state = self
+                    .update_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match &state {
+                    UpdateUiState::Checking => ui.text_disabled("Checking for updates..."),
+                    UpdateUiState::UpToDate => ui.text_disabled("You're up to date."),
+                    UpdateUiState::Available(offer) => {
+                        let size = offer
+                            .size
+                            .map(|bytes| format!(" ({:.1} MB)", bytes as f64 / 1_000_000.0))
+                            .unwrap_or_default();
+                        ui.text(format!("Update available: v{}{size}", offer.version));
+                    }
+                    UpdateUiState::Downloading => ui.text_disabled("Downloading update..."),
+                    UpdateUiState::Ready { .. } => {
+                        ui.text_disabled("Update downloaded and verified.");
+                    }
+                    UpdateUiState::Failed(error) => {
+                        ui.text_colored([1.0, 0.55, 0.32, 1.0], error.clone());
+                    }
+                    UpdateUiState::Idle => {}
+                }
+                match &state {
+                    UpdateUiState::Available(offer) => {
+                        let offer = offer.clone();
+                        if ui.button("Download update") {
+                            self.download_update(&offer);
+                        }
+                        if let Some(page) = &offer.page {
+                            ui.same_line();
+                            let page = page.clone();
+                            if ui.button("Release page") {
+                                open_url(&page);
+                            }
+                        }
+                    }
+                    UpdateUiState::Ready { part, asset_name } => {
+                        let part = part.clone();
+                        let asset_name = asset_name.clone();
+                        if ui.button("Restart to apply update") {
+                            self.apply_update(&part, &asset_name, false);
+                        }
+                        if ui.button("Keep old & launch new") {
+                            self.apply_update(&part, &asset_name, true);
+                        }
+                        ui.text_disabled(
+                            "Both install the new version under its release file name. \
+                             Replace renames this exe to .old first; Keep old leaves \
+                             this exe untouched and runnable alongside.",
+                        );
+                    }
+                    UpdateUiState::Checking | UpdateUiState::Downloading => {}
+                    _ => {
+                        if ui.button("Check for updates") {
+                            self.check_for_update();
+                        }
+                    }
+                }
+            }
+        }
+        // Minimap settings (quick map + pinned picture): duplicated
+        // here as their own section; the same controls also live in
+        // Panel & display (pinned opacity) and In-game markers
+        // (quick map) below.
+        if ui.collapsing_header("Minimap", TreeNodeFlags::DEFAULT_OPEN) {
+            self.pinned_opacity_control(ui, "##minimap");
+            self.quick_map_controls(ui, "##minimap");
+        }
+        if ui.collapsing_header("In-game markers", TreeNodeFlags::DEFAULT_OPEN) {
+            let mut chance_pct = self.prefs.min_chance * 100.0;
+            if ui.slider("Drop chance filter (%)", 0.0, 50.0, &mut chance_pct) {
+                self.prefs.min_chance = (chance_pct / 100.0).clamp(0.0, 0.5);
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(
+                    "Quest markers below this chance are hidden; items you pin explicitly always show.",
+                );
+            }
+            let mut marker_opacity = self.prefs.marker_opacity.clamp(0.2, 1.0);
+            if ui.slider("Map marker opacity", 0.2, 1.0, &mut marker_opacity) {
+                self.prefs.marker_opacity = marker_opacity;
+                self.live_badges_dirty = true;
+                self.save_prefs();
+            }
+            let mut in_game_markers = self.prefs.in_game_markers;
+            if ui.checkbox("In-game item markers", &mut in_game_markers) {
+                self.set_in_game_markers(in_game_markers);
+            }
+            if self.prefs.in_game_markers {
+                let mut pinned = self.prefs.marker_pinned;
+                if ui.checkbox("\u{f005} pinned badges", &mut pinned) {
+                    self.prefs.marker_pinned = pinned;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut story = self.prefs.marker_story;
+                if ui.checkbox("Story badges", &mut story) {
+                    self.prefs.marker_story = story;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut repeat = self.prefs.marker_repeat;
+                if ui.checkbox("Repeatable badges", &mut repeat) {
+                    self.prefs.marker_repeat = repeat;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut done = self.prefs.marker_done;
+                if ui.checkbox("✓ have enough badges", &mut done) {
+                    self.prefs.marker_done = done;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut show_legends = self.prefs.show_legends;
+                if ui.checkbox("Show marker legends", &mut show_legends) {
+                    self.prefs.show_legends = show_legends;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                if self.prefs.show_legends {
+                    let current =
+                        crate::markers::LegendPosition::from_pref(&self.prefs.legend_position);
+                    if let Some(combo) = ui.begin_combo("Legend position", current.label()) {
+                        for pos in [
+                            crate::markers::LegendPosition::Default,
+                            crate::markers::LegendPosition::TopLeft,
+                            crate::markers::LegendPosition::TopRight,
+                            crate::markers::LegendPosition::BottomLeft,
+                            crate::markers::LegendPosition::BottomRight,
+                        ] {
+                            if ui
+                                .selectable_config(pos.label())
+                                .selected(pos == current)
+                                .build()
+                            {
+                                self.prefs.legend_position = pos.as_pref().to_string();
+                                self.live_badges_dirty = true;
+                                self.save_prefs();
+                            }
+                        }
+                        drop(combo);
+                    }
+                }
+                self.quick_map_controls(ui, "");
+                let mut show_marker_images = self.prefs.show_marker_images;
+                if ui.checkbox("Show item image on map markers", &mut show_marker_images) {
+                    self.prefs.show_marker_images = show_marker_images;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut show_item_prices = self.prefs.show_item_prices;
+                if ui.checkbox("Show item prices", &mut show_item_prices) {
+                    self.prefs.show_item_prices = show_item_prices;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut collect_icons = self.prefs.collect_icons;
+                if ui.checkbox("Keep unrecognised icons to teach", &mut collect_icons) {
+                    self.prefs.collect_icons = collect_icons;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                let mut hover_ocr = self.prefs.hover_ocr_teach;
+                if ui.checkbox("Read hovered item names for Teach (OCR)", &mut hover_ocr) {
+                    self.prefs.hover_ocr_teach = hover_ocr;
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(
+                    "While an inventory screen is open, hover an unrecognised item: its tooltip name is OCR-read (twice, for stability) and either taught directly on an exact read or suggested in the Teach tab. The resting icon is named once you move the cursor off it.",
+                );
+                }
+                let status = self.live_status();
+                ui.text_disabled(status.message);
+                if self.video_mode {
+                    let mut show_preview = self.prefs.video_preview;
+                    if ui.checkbox("Show video replay preview", &mut show_preview) {
+                        self.prefs.video_preview = show_preview;
+                        self.save_prefs();
+                    }
+                    if self.prefs.video_preview {
+                        self.video_preview(ui, gl, images);
+                        self.playback_controls(ui);
+                    }
+                }
+            }
+        }
         if ui.collapsing_header("Game data", TreeNodeFlags::DEFAULT_OPEN) {
             ui.text_disabled(format!("Data folder: {}", self.data_dir.display()));
+            ui.text("Character");
+            self.character_picker(ui);
             if self.db.is_none() {
                 ui.text_colored(
                     [1.0, 0.55, 0.32, 1.0],
@@ -4838,20 +5464,10 @@ impl App {
             if ui.slider("Opacity", 0.3, 1.0, &mut opacity) {
                 self.set_opacity_from_ui(opacity);
             }
-            let mut pinned_opacity = self.prefs.pinned_opacity.clamp(0.3, 1.0);
-            if ui.slider(
-                "Pinned opacity (when hidden)",
-                0.3,
-                1.0,
-                &mut pinned_opacity,
-            ) {
-                self.prefs.pinned_opacity = pinned_opacity;
+            self.pinned_opacity_control(ui, "");
+            if ui.checkbox("Hide completed (Items to Keep)", &mut self.keep_hide_complete) {
+                self.prefs.keep_hide_complete = self.keep_hide_complete;
                 self.save_prefs();
-            }
-            if ui.is_item_hovered() {
-                ui.tooltip_text(
-                    "Opacity used by pinned windows while the overlay is hidden. Pinned windows are click-through while hidden; show the overlay again to interact with them.",
-                );
             }
             let mut font_scale = self.prefs.font_scale.clamp(0.75, 1.75);
             if ui.slider("Font size", 0.75, 1.75, &mut font_scale) {
@@ -4948,246 +5564,7 @@ impl App {
                 self.save_prefs();
             }
         }
-        let jump_markers = self.settings_jump.as_deref() == Some("markers");
-        if let Some(token) = ui
-            .tree_node_config("In-game markers")
-            .flags(TreeNodeFlags::DEFAULT_OPEN)
-            .opened(
-                true,
-                if jump_markers {
-                    Condition::Always
-                } else {
-                    Condition::Never
-                },
-            )
-            .push()
-        {
-            if jump_markers {
-                self.settings_jump = None;
-            }
-            let mut chance_pct = self.prefs.min_chance * 100.0;
-            if ui.slider("Drop chance filter (%)", 0.0, 50.0, &mut chance_pct) {
-                self.prefs.min_chance = (chance_pct / 100.0).clamp(0.0, 0.5);
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            if ui.is_item_hovered() {
-                ui.tooltip_text(
-                    "Quest markers below this chance are hidden; items you pin explicitly always show.",
-                );
-            }
-            let mut marker_opacity = self.prefs.marker_opacity.clamp(0.2, 1.0);
-            if ui.slider("Map marker opacity", 0.2, 1.0, &mut marker_opacity) {
-                self.prefs.marker_opacity = marker_opacity;
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            let mut in_game_markers = self.prefs.in_game_markers;
-            if ui.checkbox("In-game item markers", &mut in_game_markers) {
-                self.set_in_game_markers(in_game_markers);
-            }
-            if self.prefs.in_game_markers {
-                let mut pinned = self.prefs.marker_pinned;
-                if ui.checkbox("\u{f005} pinned badges", &mut pinned) {
-                    self.prefs.marker_pinned = pinned;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut story = self.prefs.marker_story;
-                if ui.checkbox("Story badges", &mut story) {
-                    self.prefs.marker_story = story;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut repeat = self.prefs.marker_repeat;
-                if ui.checkbox("Repeatable badges", &mut repeat) {
-                    self.prefs.marker_repeat = repeat;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut done = self.prefs.marker_done;
-                if ui.checkbox("✓ have enough badges", &mut done) {
-                    self.prefs.marker_done = done;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut show_legends = self.prefs.show_legends;
-                if ui.checkbox("Show marker legends", &mut show_legends) {
-                    self.prefs.show_legends = show_legends;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                if self.prefs.show_legends {
-                    let current =
-                        crate::markers::LegendPosition::from_pref(&self.prefs.legend_position);
-                    if let Some(combo) = ui.begin_combo("Legend position", current.label()) {
-                        for pos in [
-                            crate::markers::LegendPosition::Default,
-                            crate::markers::LegendPosition::TopLeft,
-                            crate::markers::LegendPosition::TopRight,
-                            crate::markers::LegendPosition::BottomLeft,
-                            crate::markers::LegendPosition::BottomRight,
-                        ] {
-                            if ui
-                                .selectable_config(pos.label())
-                                .selected(pos == current)
-                                .build()
-                            {
-                                self.prefs.legend_position = pos.as_pref().to_string();
-                                self.live_badges_dirty = true;
-                                self.save_prefs();
-                            }
-                        }
-                        drop(combo);
-                    }
-                }
-                {
-                    let current_mode = if self.prefs.quick_map_toggle_mode {
-                        "Toggle"
-                    } else {
-                        "Hold"
-                    };
-                    if let Some(combo) = ui.begin_combo("Quick map key mode", current_mode) {
-                        for (label, toggle) in [
-                            ("Hold (while pressed)", false),
-                            ("Toggle (press to show/hide)", true),
-                        ] {
-                            if ui
-                                .selectable_config(label)
-                                .selected(self.prefs.quick_map_toggle_mode == toggle)
-                                .build()
-                            {
-                                if self.prefs.quick_map_toggle_mode != toggle {
-                                    self.prefs.quick_map_toggle_mode = toggle;
-                                    if !toggle {
-                                        self.set_view_pinned(ViewKind::Map, false);
-                                    }
-                                    self.bindings_dirty = true;
-                                    self.live_badges_dirty = true;
-                                    self.save_prefs();
-                                }
-                            }
-                        }
-                        drop(combo);
-                    }
-                    if ui.is_item_hovered() {
-                        ui.tooltip_text(
-                            "Toggle mode registers the key globally with no modifiers — single keys like Tab will be intercepted system-wide while the overlay runs.",
-                        );
-                    }
-                }
-                // Quick map: press-and-hold key shows a large map
-                // over the game (position from the last in-game map
-                // opening via the red player marker).
-                {
-                    let action = BindAction::QuickHoldKey;
-                    let capturing = matches!(self.bind_capture, Some((a, _)) if a == action);
-                    let current = if self.prefs.quick_map_hold_vk == 0 {
-                        "—".to_string()
-                    } else {
-                        crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
-                    };
-                    ui.text(format!(
-                        "Hold for quick map: {}",
-                        if capturing {
-                            "press a key…"
-                        } else {
-                            &current
-                        }
-                    ));
-                    ui.same_line();
-                    if small_btn(ui, "Set hold key##quick-hold-set") {
-                        let snapshot: std::collections::HashSet<u16> =
-                            crate::platform::pressed_vks().into_iter().collect();
-                        self.bind_capture = Some((action, snapshot));
-                    }
-                    ui.same_line();
-                    if small_btn(ui, "Clear##quick-hold-clear") {
-                        self.prefs.quick_map_hold_vk = 0;
-                        self.live_badges_dirty = true;
-                        self.save_prefs();
-                    }
-                    if ui.is_item_hovered() {
-                        ui.tooltip_text(
-                            "Hold the key to peek at a large map centred on your last known position. Open the in-game map once to set it.",
-                        );
-                    }
-                }
-                let mut quick_opacity = self.prefs.quick_map_opacity.clamp(0.4, 1.0);
-                if ui.slider("Quick map opacity", 0.4, 1.0, &mut quick_opacity) {
-                    self.prefs.quick_map_opacity = quick_opacity;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut show_marker_images = self.prefs.show_marker_images;
-                if ui.checkbox("Show item image on map markers", &mut show_marker_images) {
-                    self.prefs.show_marker_images = show_marker_images;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut show_item_prices = self.prefs.show_item_prices;
-                if ui.checkbox("Show item prices", &mut show_item_prices) {
-                    self.prefs.show_item_prices = show_item_prices;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut collect_icons = self.prefs.collect_icons;
-                if ui.checkbox("Keep unrecognised icons to teach", &mut collect_icons) {
-                    self.prefs.collect_icons = collect_icons;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut hover_ocr = self.prefs.hover_ocr_teach;
-                if ui.checkbox("Read hovered item names for Teach (OCR)", &mut hover_ocr) {
-                    self.prefs.hover_ocr_teach = hover_ocr;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                if ui.is_item_hovered() {
-                    ui.tooltip_text(
-                    "While an inventory screen is open, hover an unrecognised item: its tooltip name is OCR-read (twice, for stability) and either taught directly on an exact read or suggested in the Teach tab. The resting icon is named once you move the cursor off it.",
-                );
-                }
-                let status = self.live_status();
-                ui.text_disabled(status.message);
-                if self.video_mode {
-                    let mut show_preview = self.prefs.video_preview;
-                    if ui.checkbox("Show video replay preview", &mut show_preview) {
-                        self.prefs.video_preview = show_preview;
-                        self.save_prefs();
-                    }
-                    if self.prefs.video_preview {
-                        self.video_preview(ui, gl, images);
-                        self.playback_controls(ui);
-                    }
-                }
-            }
-            token.pop();
-        }
         self.key_binds_section(ui);
-        let binds_summary: Vec<String> = self
-            .key_binds()
-            .iter()
-            .filter(|b| b.is_bound())
-            .map(|b| {
-                let action = match b.event {
-                    crate::platform::HotkeyEvent::ToggleOverlay => "Toggle overlay",
-                    crate::platform::HotkeyEvent::ToggleClickThrough => "Toggle click-through",
-                    crate::platform::HotkeyEvent::ToggleMarkers => "Toggle in-game markers",
-                    crate::platform::HotkeyEvent::SyncJournal => "Sync Journal",
-                    crate::platform::HotkeyEvent::ToggleItemPrices => "Toggle item prices",
-                    crate::platform::HotkeyEvent::ToggleQuickMap => "Toggle quick map",
-                };
-                format!(
-                    "{}: {}",
-                    action,
-                    crate::platform::chord_name(b.modifiers, b.vk)
-                )
-            })
-            .collect();
-        if !binds_summary.is_empty() {
-            ui.text_disabled(binds_summary.join(" · "));
-        }
         if ui.collapsing_header("Game window & data", TreeNodeFlags::empty()) {
             ui.input_text("Game window title", &mut self.prefs.window_title)
                 .hint("HUNGER")
@@ -5233,71 +5610,6 @@ impl App {
             ui.text(format!("Preferences: {}", self.prefs_path.display()));
         }
 
-        if ui.collapsing_header("Updates", TreeNodeFlags::empty()) {
-            ui.text(format!("Version {}", version_label()));
-            {
-                let state = self
-                    .update_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                match &state {
-                    UpdateUiState::Checking => ui.text_disabled("Checking for updates..."),
-                    UpdateUiState::UpToDate => ui.text_disabled("You're up to date."),
-                    UpdateUiState::Available(offer) => {
-                        let size = offer
-                            .size
-                            .map(|bytes| format!(" ({:.1} MB)", bytes as f64 / 1_000_000.0))
-                            .unwrap_or_default();
-                        ui.text(format!("Update available: v{}{size}", offer.version));
-                    }
-                    UpdateUiState::Downloading => ui.text_disabled("Downloading update..."),
-                    UpdateUiState::Ready { .. } => {
-                        ui.text_disabled("Update downloaded and verified.");
-                    }
-                    UpdateUiState::Failed(error) => {
-                        ui.text_colored([1.0, 0.55, 0.32, 1.0], error.clone());
-                    }
-                    UpdateUiState::Idle => {}
-                }
-                match &state {
-                    UpdateUiState::Available(offer) => {
-                        let offer = offer.clone();
-                        if ui.button("Download update") {
-                            self.download_update(&offer);
-                        }
-                        if let Some(page) = &offer.page {
-                            ui.same_line();
-                            let page = page.clone();
-                            if ui.button("Release page") {
-                                open_url(&page);
-                            }
-                        }
-                    }
-                    UpdateUiState::Ready { part, asset_name } => {
-                        let part = part.clone();
-                        let asset_name = asset_name.clone();
-                        if ui.button("Restart to apply update") {
-                            self.apply_update(&part, &asset_name, false);
-                        }
-                        if ui.button("Keep old & launch new") {
-                            self.apply_update(&part, &asset_name, true);
-                        }
-                        ui.text_disabled(
-                            "Both install the new version under its release file name. \
-                             Replace renames this exe to .old first; Keep old leaves \
-                             this exe untouched and runnable alongside.",
-                        );
-                    }
-                    UpdateUiState::Checking | UpdateUiState::Downloading => {}
-                    _ => {
-                        if ui.button("Check for updates") {
-                            self.check_for_update();
-                        }
-                    }
-                }
-            }
-        }
         if ui.collapsing_header("Game configuration (read-only)", TreeNodeFlags::empty()) {
             if let Some(s) = &self.game_saves.settings {
                 ui.text(format!(
