@@ -5,11 +5,59 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.9.3] - 2026-12-21
+
+### Features
+
+- Make sidebar anchored beside Map with per-quest hiding ([`5db82e8`](https://github.com/nikolai-in/HungerOverlayR/commit/5db82e8bfcaffa379ab5330ac3618822eb6e320e))
+
+- Make bundled icons Font Awesome Pro jelly-fill ([`74fd9a1`](https://github.com/nikolai-in/HungerOverlayR/commit/74fd9a11cec8edf275ab77c3396a43715f8758e5))
+
+- Make startup check for updates ([`c2017b6`](https://github.com/nikolai-in/HungerOverlayR/commit/c2017b68af3442dd0c9a7871cd3ca43b5fca1752))
+
+- Show commit hash in dev-build version label ([`fb0d059`](https://github.com/nikolai-in/HungerOverlayR/commit/fb0d0593a6d08554059aa327222591a4871331f6))
+
+- Add gathering-node sidecar info to map pin lines ([`b57ba9f`](https://github.com/nikolai-in/HungerOverlayR/commit/b57ba9f48a1912ff0982df45ddd9d571a335a5b2))
+
+- Add build_icon_index example generating icons from a game dump ([`ab168aa`](https://github.com/nikolai-in/HungerOverlayR/commit/ab168aa64ce9f4868c8fda74867e9fda0fb93416))
+
+- Add release-asset game data download with checksum verification ([`2804a3e`](https://github.com/nikolai-in/HungerOverlayR/commit/2804a3eed18e65e74cdec87c1ae505e1e806428c))
+
+- Make cargo run replace the running instance via request file ([`2b73874`](https://github.com/nikolai-in/HungerOverlayR/commit/2b738746bb9e4ebec36829846fe0ce4ee70580f1))
+
+
+### Bug Fixes
+
+- Fix quick map triggering outside the game and overlay toggle repaint ([`6727878`](https://github.com/nikolai-in/HungerOverlayR/commit/6727878d9c932bdaffa01b83bf85dfc3cd5ce2d5))
+
+- Fix image loads not appearing until mouse movement ([`fa53cc4`](https://github.com/nikolai-in/HungerOverlayR/commit/fa53cc49e623d9766117ea723fbabe63278f9ef0))
+
+- Fix single-instance takeover wait: wait on existing mutex handle ([`be8f007`](https://github.com/nikolai-in/HungerOverlayR/commit/be8f007fb003a5b0c79c13810da63ccc88115a8e))
+
+- Fix self-update relaunch and keep-old choice ([`c00a431`](https://github.com/nikolai-in/HungerOverlayR/commit/c00a431619042974400e5bc8be46a94d618f53cb))
+
+- Fix release workflow: attach only this release's changelog section ([`133f652`](https://github.com/nikolai-in/HungerOverlayR/commit/133f6522596f1d5fdd6267f0a88cdc558bed9582))
+
+
+### Documentation
+
+- docs: document releasing the data zip and release-asset download ([`48c4be6`](https://github.com/nikolai-in/HungerOverlayR/commit/48c4be6727cc0674f72687c6f5f5f6045474db4e))
+
+
+### Other
+
+- Release as HungerOverlay.exe ([`a2d9f80`](https://github.com/nikolai-in/HungerOverlayR/commit/a2d9f802a6ed9fd8695cd56af8c10e6a28ac5323))
+
 ## [v0.9.2] - 2026-12-20
 
 ### Bug Fixes
 
 - Fix title-bar icons ignoring opacity and duplicate Debug Open Teach IDs ([`8585e7a`](https://github.com/nikolai-in/HungerOverlayR/commit/8585e7ab55be2a12eb100c1c9c372c1b03c4443c))
+
+
+### Other
+
+- Release v0.9.2: version bump ([`6a4e67f`](https://github.com/nikolai-in/HungerOverlayR/commit/6a4e67f1a2a06d9d1be96a8bd2c66764f27736ae))
 
 ## [v0.9.1] - 2026-12-20
 
