@@ -85,12 +85,12 @@ impl ViewKind {
     /// simple triangle (no FA equivalent needed).
     pub fn glyph(&self) -> &'static str {
         match self {
-            Self::Launcher => "\u{f3a5}",
+            Self::Launcher => "\u{f015}",
             Self::Search => "\u{f002}",
             Self::Quests => "\u{f005}",
             Self::Keep => "\u{f024}",
-            Self::Map => "\u{f05b}",
-            Self::Teach => "\u{f304}",
+            Self::Map => "\u{f14e}",
+            Self::Teach => "\u{f518}",
             Self::Settings => "\u{f013}",
             Self::Detail => "▸",
             Self::Debug => "\u{f188}",
@@ -2251,7 +2251,7 @@ impl App {
             }
             ui.same_line_with_spacing(0.0, gap);
             let _c4 = ui.push_style_color(StyleColor::ButtonHovered, [0.45, 0.18, 0.15, 1.0]);
-            if ui.button_with_size(format!("\u{f2f5} Exit overlay"), [bw, 26.0]) {
+            if ui.button_with_size(format!("\u{f52a} Exit overlay"), [bw, 26.0]) {
                 self.quit_requested = true;
             }
         }
@@ -4822,7 +4822,7 @@ impl App {
         }
 
         if ui.collapsing_header("Panel & display", TreeNodeFlags::DEFAULT_OPEN) {
-            if ui.button("\u{f2f5} Exit overlay") {
+            if ui.button("\u{f52a} Exit overlay") {
                 self.quit_requested = true;
             }
             ui.same_line();

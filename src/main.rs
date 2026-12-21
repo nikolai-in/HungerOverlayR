@@ -2235,19 +2235,17 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
             });
         }
     }
-    // Font Awesome Free 6.7.2 solid icons (bundled, OFL -
-    // fontawesome.com/license/free) for view/pin glyphs, which
-    // read far better than the small Segoe UI Symbol shapes.
-    static FA_SOLID: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    let fa = FA_SOLID.get_or_init(|| include_bytes!("../assets/fa-solid-900.ttf").to_vec());
+    // Font Awesome Pro jelly-fill icons (bundled) for view/pin
+    // glyphs, which read far better than the small Segoe UI Symbol
+    // shapes. The whole private-use range is included so newly used
+    // glyphs render instead of falling back to '?'.
+    static FA_JELLY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let fa = FA_JELLY.get_or_init(|| include_bytes!("../assets/fa.ttf").to_vec());
     font_sources.push(FontSource::TtfData {
         data: fa,
         size_pixels: font_px,
         config: Some(imgui::FontConfig {
-            glyph_ranges: imgui::FontGlyphRanges::from_slice(&[
-                0xF002, 0xF002, 0xF005, 0xF005, 0xF013, 0xF013, 0xF024, 0xF024, 0xF05B, 0xF05B,
-                0xF08D, 0xF08D, 0xF188, 0xF188, 0xF2F5, 0xF2F5, 0xF304, 0xF304, 0xF3A5, 0xF3A5, 0,
-            ]),
+            glyph_ranges: imgui::FontGlyphRanges::from_slice(&[0xF000, 0xF8FF, 0]),
             ..Default::default()
         }),
     });
