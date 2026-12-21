@@ -709,8 +709,6 @@ pub struct App {
     /// Bind capture in progress (action, keys-down snapshot at arm time).
     bind_capture: Option<(BindAction, std::collections::HashSet<u16>)>,
     bindings_dirty: bool,
-    /// Quick-map toggle state (toggle mode only; runtime, not saved).
-    quick_map_on: bool,
     /// Quick-map active state last frame (rising-edge detection for
     /// switching the picture to the player's last map).
     quick_map_was_active: bool,
@@ -872,7 +870,6 @@ impl App {
             data_download_state: Arc::new(Mutex::new(DataDownloadUiState::Idle)),
             bind_capture: None,
             bindings_dirty: false,
-            quick_map_on: false,
             quick_map_was_active: false,
             ui_rects: Vec::new(),
             last_view_save: None,
@@ -1149,7 +1146,21 @@ impl App {
 
     /// Global-hotkey action (toggle mode): flip quick-map visibility.
     pub fn toggle_quick_map_bind(&mut self) {
-        self.quick_map_on = !self.quick_map_on;
+        // Toggle mode uses the Map pin: turning on opens + pins the
+        // (loose) Map window, turning off unpins + closes it. Only
+        // trigger where the game or an overlay window is active;
+        // turning off always works.
+        let active = self.view_pinned(ViewKind::Map) && self.view_open(ViewKind::Map);
+        if !active && !self.foreground_allows_quick_map() {
+            return;
+        }
+        if active {
+            self.set_view_pinned(ViewKind::Map, false);
+            self.set_view_open(ViewKind::Map, false);
+        } else {
+            self.set_view_open(ViewKind::Map, true);
+            self.set_view_pinned(ViewKind::Map, true);
+        }
         self.live_badges_dirty = true;
         self.refresh_live_badges();
     }
@@ -1398,7 +1409,10 @@ impl App {
             show_legends: self.prefs.show_legends,
             legend_position: crate::markers::LegendPosition::from_pref(&self.prefs.legend_position),
             quick_map_hold_vk: self.prefs.quick_map_hold_vk,
-            quick_map_on: self.quick_map_on,
+            quick_map_on: self.prefs.quick_map_toggle_mode
+                && self.view_pinned(ViewKind::Map)
+                && self.view_open(ViewKind::Map),
+            quick_map_allowed: self.foreground_allows_quick_map(),
             show_marker_images: self.prefs.show_marker_images,
             show_item_prices: self.prefs.show_item_prices,
             prices,
@@ -1566,17 +1580,59 @@ impl App {
 
     pub fn set_ui_hidden(&mut self, hidden: bool) {
         self.ui_hidden = hidden;
+        // Mark dirty: with the canvas kept visible by a pinned/quick
+        // window, a visibility-only change would otherwise not
+        // repaint until the next input (damage tracking).
+        self.ui_dirty = true;
     }
 
     pub fn toggle_ui_hidden(&mut self) {
         self.ui_hidden = !self.ui_hidden;
+        self.ui_dirty = true;
     }
 
-    /// Quick-map picture active right now: toggle state (toggle
-    /// mode) or the hold key currently down (hold mode, polled —
-    /// the canvas picture replaces the old marker-window crop).
+    /// Whether the game window or an overlay window is foreground
+    /// (the quick map only triggers then).
+    pub fn foreground_allows_quick_map(&self) -> bool {
+        crate::platform::foreground_is_game_or_overlay(self.game_window_title())
+    }
+
+    /// Hold-key peek active right now (gated on foreground).
+    pub fn quick_hold_active_now(&self) -> bool {
+        crate::live_capture::quick_hold_down(self.prefs.quick_map_hold_vk)
+            && self.foreground_allows_quick_map()
+    }
+
     pub fn quick_map_active_now(&self) -> bool {
-        self.quick_map_on || crate::live_capture::quick_hold_down(self.prefs.quick_map_hold_vk)
+        let toggled = self.prefs.quick_map_toggle_mode
+            && self.view_pinned(ViewKind::Map)
+            && self.view_open(ViewKind::Map);
+        self.quick_hold_active_now()
+            || (toggled && self.foreground_allows_quick_map())
+    }
+
+    /// Whether the Map window renders as a loose (borderless,
+    /// background-less) picture right now: during a hold peek, or
+    /// while the overlay is hidden with the Map pinned/quick-toggled
+    /// on. In toggle mode with the overlay shown the window stays
+    /// decorated so the header (pin/sidebar buttons) is reachable.
+    fn loose_map_now(&self) -> bool {
+        self.quick_hold_active_now()
+            || (self.ui_hidden
+                && (self.quick_map_active_now() || self.view_pinned(ViewKind::Map)))
+    }
+
+    /// Alpha for the loose Map window: quick-map opacity while
+    /// key-activated, pinned opacity while hidden+pinned, else the
+    /// global panel opacity.
+    fn map_alpha(&self) -> f32 {
+        if self.quick_map_active_now() {
+            self.prefs.quick_map_opacity.clamp(0.05, 1.0)
+        } else if self.ui_hidden {
+            self.prefs.pinned_opacity.clamp(0.05, 1.0)
+        } else {
+            self.opacity()
+        }
     }
 
     /// Whether the fullscreen OS canvas should be visible at all:
@@ -4978,7 +5034,7 @@ impl App {
                                 if self.prefs.quick_map_toggle_mode != toggle {
                                     self.prefs.quick_map_toggle_mode = toggle;
                                     if !toggle {
-                                        self.quick_map_on = false;
+                                        self.set_view_pinned(ViewKind::Map, false);
                                     }
                                     self.bindings_dirty = true;
                                     self.live_badges_dirty = true;

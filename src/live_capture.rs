@@ -45,6 +45,9 @@ pub struct LiveBadgeConfig {
     pub quick_map_hold_vk: u32,
     /// Quick map toggle state (toggle mode): shown while true.
     pub quick_map_on: bool,
+    /// Foreground gate snapshot from the UI side: the game or an
+    /// overlay window was active when the config was pushed.
+    pub quick_map_allowed: bool,
     pub show_marker_images: bool,
     /// Show sell prices on item badges (and price-only chips on every
     /// recognised item); `prices` maps item path → compact price text.
@@ -1948,7 +1951,9 @@ impl Supervisor {
         self.dbg.quick_map_active = self
             .config
             .as_ref()
-            .is_some_and(|c| c.quick_map_on || quick_hold_down(c.quick_map_hold_vk));
+            .is_some_and(|c| {
+                c.quick_map_allowed && (c.quick_map_on || quick_hold_down(c.quick_map_hold_vk))
+            });
         *self.debug_tx.lock().unwrap_or_else(|e| e.into_inner()) = self.dbg.clone();
     }
 }

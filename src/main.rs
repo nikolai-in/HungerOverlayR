@@ -153,6 +153,7 @@ fn main() {
     let mut last_canvas_generation: Option<u64> = None;
     let mut last_mouse_pos: [f32; 2] = [-1.0, -1.0];
     let mut prev_visible = true;
+    let mut prev_activate = true;
     // Display size as of the last presented canvas frame (a size
     // change — startup resize, monitor move — must repaint even
     // when nothing else changed; the first frames can legitimately
@@ -232,9 +233,10 @@ fn main() {
                     last_frame = now;
                 }
                 Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleOverlay)) => {
+                    // Visibility/activation is reconciled in
+                    // AboutToWait (display-only states such as the
+                    // quick map must show without activating).
                     app.toggle_ui_hidden();
-                    visible = app.canvas_visible();
-                    window.set_visible(visible);
                 }
                 Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleClickThrough)) => {
                     app.toggle_click_through();
@@ -264,8 +266,6 @@ fn main() {
                 }
                 Event::UserEvent(PlatformEvent::TrayToggle) => {
                     app.toggle_ui_hidden();
-                    visible = app.canvas_visible();
-                    window.set_visible(visible);
                 }
                 Event::UserEvent(PlatformEvent::TrayExit) => {
                     app.request_quit();
@@ -358,17 +358,25 @@ fn main() {
                     // the OS canvas, not just skip drawing it.
                     visible = app.canvas_visible();
                     prev_visible = visible;
-                    if window.is_visible() != Some(visible) {
+                    let activate = !app.ui_hidden() && !app.quick_map_active_now();
+                    if window.is_visible() != Some(visible)
+                        || (visible && activate != prev_activate)
+                    {
                         // Display-only states (overlay hidden with
                         // pinned/quick-map picture) must appear
                         // without activating: focus stays in the game.
-                        let activate = !app.ui_hidden() && !app.quick_map_active_now();
+                        // The activate half also re-runs when only the
+                        // activation state changed (e.g. toggling the
+                        // overlay while the quick map keeps the canvas
+                        // visible); the hotkey handlers rely on this
+                        // instead of toggling visibility directly.
                         if let Err(error) =
                             platform::set_window_visible(&window, visible, activate)
                         {
                             eprintln!("Couldn't toggle canvas visibility: {error}");
                         }
                     }
+                    prev_activate = activate;
                     if app.take_bindings_changed() {
                         if let Some(hotkeys) = &hotkeys {
                             hotkeys.set_binds(&app.key_binds());
@@ -908,7 +916,7 @@ fn create_window(
         .build()
         .expect("failed to create event loop");
     let (window, surface, config) =
-        build_gl_window(&event_loop, "HUNGER Overlay", false, (360.0, 520.0));
+        build_gl_window(&event_loop, platform::OVERLAY_WINDOW_TITLES[0], false, (360.0, 520.0));
     // One GL context shared by every overlay window's surface (and
     // the single ImGui context): made current on whichever surface
     // is drawn next. Created here on the launcher surface.

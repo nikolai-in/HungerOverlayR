@@ -55,7 +55,7 @@ impl InGameMarkerWindow {
 pub fn create_marker_attributes(bounds: (i32, i32, u32, u32)) -> WindowAttributes {
     let (x, y, w, h) = bounds;
     WindowAttributes::default()
-        .with_title("HUNGER Overlay Markers")
+        .with_title(crate::platform::OVERLAY_WINDOW_TITLES[1])
         .with_inner_size(PhysicalSize::new(w, h))
         .with_position(PhysicalPosition::new(x, y))
         .with_visible(false)

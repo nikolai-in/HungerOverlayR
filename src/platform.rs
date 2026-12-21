@@ -364,7 +364,8 @@ mod native {
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetMessageW,
+                DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetForegroundWindow,
+                GetMessageW,
                 GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
                 GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadIconW, MessageBoxW,
                 PeekMessageW, PostMessageW,
@@ -1006,6 +1007,23 @@ mod native {
             }
         }
         Ok(())
+    }
+
+    pub fn foreground_window_title() -> Option<String> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return None;
+            }
+            let mut buffer = vec![0u16; len as usize + 1];
+            let got = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+            if got <= 0 {
+                return None;
+            }
+            buffer.truncate(got as usize);
+            Some(OsString::from_wide(&buffer).to_string_lossy().into_owned())
+        }
     }
 
     pub fn find_window_title(title: &str) -> bool {
@@ -1674,6 +1692,10 @@ mod native {
         Err("overlay z-order is only supported on Windows".to_string())
     }
 
+    pub fn foreground_window_title() -> Option<String> {
+        None
+    }
+
     pub fn find_window_title(_title: &str) -> bool {
         false
     }
@@ -1766,6 +1788,39 @@ pub fn raise_overlay_hwnd(hwnd: usize) -> Result<(), String> {
 
 pub fn find_window_title(title: &str) -> bool {
     native::find_window_title(title)
+}
+
+/// Titles of the overlay's own OS windows (fullscreen canvas and the
+/// in-game marker window), used by the quick-map foreground gate.
+pub const OVERLAY_WINDOW_TITLES: [&str; 2] = ["HUNGER Overlay", "HUNGER Overlay Markers"];
+
+/// Title of the currently foreground window, if any.
+pub fn foreground_window_title() -> Option<String> {
+    native::foreground_window_title()
+}
+
+/// Whether the game window or any overlay window is the foreground
+/// (active) window — the quick map only triggers in that case, so
+/// its hold/toggle keys do nothing in unrelated applications.
+/// Always true on non-Windows (no foreground-window concept used).
+pub fn foreground_is_game_or_overlay(game_title: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(fg) = native::foreground_window_title() else {
+            return false;
+        };
+        let fg = fg.trim().to_lowercase();
+        !fg.is_empty()
+            && (fg == game_title.trim().to_lowercase()
+                || OVERLAY_WINDOW_TITLES
+                    .iter()
+                    .any(|t| fg == t.trim().to_lowercase()))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = game_title;
+        true
+    }
 }
 
 /// Spawn the system-tray icon thread (left-click toggles overlay
