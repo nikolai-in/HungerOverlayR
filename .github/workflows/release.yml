@@ -92,6 +92,7 @@ jobs:
           files: |
             HungerOverlay-*-windows-x64.zip
             HungerOverlay-*-windows-x64.exe
+            HungerOverlay.exe
           body_path: release-body.md
 
       - name: Upload workflow artifact
@@ -102,3 +103,4 @@ jobs:
           path: |
             HungerOverlay-*-windows-x64.zip
             HungerOverlay-*-windows-x64.exe
+            HungerOverlay.exe
