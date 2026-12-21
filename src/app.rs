@@ -657,7 +657,12 @@ enum UpdateUiState {
     UpToDate,
     Available(crate::updater::UpdateOffer),
     Downloading,
-    Ready(String),
+    Ready {
+        /// Downloaded `.exe.new.part` path awaiting install.
+        part: String,
+        /// Release asset file name (for install-beside-the-old-exe).
+        asset_name: String,
+    },
     Failed(String),
 }
 
@@ -1506,7 +1511,7 @@ impl App {
             UpdateUiState::Available(offer) => format!("available:{}", offer.version),
             UpdateUiState::Checking => "checking".to_string(),
             UpdateUiState::Downloading => "downloading".to_string(),
-            UpdateUiState::Ready(path) => format!("ready:{path}"),
+            UpdateUiState::Ready { part, .. } => format!("ready:{part}"),
             UpdateUiState::Failed(error) => format!("failed:{error}"),
             UpdateUiState::Idle | UpdateUiState::UpToDate => String::new(),
         };
@@ -3815,6 +3820,7 @@ impl App {
         *self.update_state.lock().unwrap_or_else(|e| e.into_inner()) = UpdateUiState::Downloading;
         let state = Arc::clone(&self.update_state);
         let url = offer.url.clone();
+        let asset_name = offer.asset_name.clone();
         let expected_sha = offer.sha256.clone();
         thread::spawn(move || {
             let next = (|| -> Result<String, String> {
@@ -3841,31 +3847,69 @@ impl App {
                 Ok(part.to_string_lossy().into_owned())
             })();
             *state.lock().unwrap_or_else(|e| e.into_inner()) = match next {
-                Ok(path) => UpdateUiState::Ready(path),
+                Ok(path) => UpdateUiState::Ready {
+                    part: path,
+                    asset_name,
+                },
                 Err(error) => UpdateUiState::Failed(error),
             };
         });
     }
 
-    fn apply_update(&mut self, part: &str) {
+    /// Install the downloaded update and relaunch. With `keep_old`
+    /// the new exe goes in beside the current one under its release
+    /// asset name (`HungerOverlay-vX.Y.Z-windows-x64.exe`) and the
+    /// current exe is left untouched; otherwise it replaces the
+    /// current exe in place (old kept as `.exe.old`). Either way the
+    /// new instance is spawned with the relaunch flag and this
+    /// instance quits: the new instance waits for the single-instance
+    /// mutex to be released by our exit instead of bouncing off it.
+    fn apply_update(&mut self, part: &str, asset_name: &str, keep_old: bool) {
+        let fail = |this: &Self, message: String| {
+            *this.update_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                UpdateUiState::Failed(message);
+        };
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
             Err(error) => {
-                *self.update_state.lock().unwrap_or_else(|e| e.into_inner()) =
-                    UpdateUiState::Failed(format!(
-                        "couldn't locate the current executable: {error}"
-                    ));
+                fail(
+                    self,
+                    format!("couldn't locate the current executable: {error}"),
+                );
                 return;
             }
         };
-        match crate::updater::swap_exe(&exe, Path::new(part)) {
-            Ok(()) => {
-                let _ = std::process::Command::new(&exe).spawn();
+        let installed = if keep_old {
+            crate::updater::install_beside(&exe, Path::new(part), asset_name)
+        } else {
+            crate::updater::swap_exe(&exe, Path::new(part)).map(|()| exe.clone())
+        };
+        let installed = match installed {
+            Ok(path) => path,
+            Err(error) => {
+                fail(
+                    self,
+                    format!("couldn't swap in the new version: {error}"),
+                );
+                return;
+            }
+        };
+        match std::process::Command::new(&installed)
+            .arg(crate::updater::RELAUNCH_AFTER_UPDATE_ARG)
+            .spawn()
+        {
+            Ok(_) => {
                 self.quit_requested = true;
             }
             Err(error) => {
-                *self.update_state.lock().unwrap_or_else(|e| e.into_inner()) =
-                    UpdateUiState::Failed(format!("couldn't swap in the new version: {error}"));
+                fail(
+                    self,
+                    format!(
+                        "couldn't relaunch the updated version ({}): {error}. \
+                         Launch it manually to finish the update.",
+                        installed.display()
+                    ),
+                );
             }
         }
     }
@@ -5096,7 +5140,7 @@ impl App {
                         ui.text(format!("Update available: v{}{size}", offer.version));
                     }
                     UpdateUiState::Downloading => ui.text_disabled("Downloading update..."),
-                    UpdateUiState::Ready(_) => {
+                    UpdateUiState::Ready { .. } => {
                         ui.text_disabled("Update downloaded and verified.");
                     }
                     UpdateUiState::Failed(error) => {
@@ -5118,11 +5162,20 @@ impl App {
                             }
                         }
                     }
-                    UpdateUiState::Ready(part) => {
+                    UpdateUiState::Ready { part, asset_name } => {
                         let part = part.clone();
+                        let asset_name = asset_name.clone();
                         if ui.button("Restart to apply update") {
-                            self.apply_update(&part);
+                            self.apply_update(&part, &asset_name, false);
                         }
+                        if ui.button("Keep old & launch new") {
+                            self.apply_update(&part, &asset_name, true);
+                        }
+                        ui.text_disabled(
+                            "Replace overwrites this exe (old kept as .exe.old). \
+                             Keep old installs the new version alongside under its \
+                             release file name and leaves this exe untouched.",
+                        );
                     }
                     UpdateUiState::Checking | UpdateUiState::Downloading => {}
                     _ => {

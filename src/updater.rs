@@ -89,10 +89,22 @@ pub struct GithubRelease {
     pub assets: Vec<ReleaseAsset>,
 }
 
+/// Command-line flag passed to the freshly installed executable when
+/// it is relaunched by the old instance right before quitting. The old
+/// instance still holds the single-instance mutex at that point, so
+/// the new instance waits for it to be released (see
+/// `platform::acquire_single_instance`) instead of exiting with
+/// "already running".
+pub const RELAUNCH_AFTER_UPDATE_ARG: &str = "--relaunched-after-update";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateOffer {
     pub version: String,
     pub url: String,
+    /// Release asset file name, e.g. `HungerOverlay-v0.9.2-windows-x64.exe`.
+    /// Used as the install name when the user chooses to keep the old
+    /// executable alongside the new one.
+    pub asset_name: String,
     pub size: Option<u64>,
     pub sha256: Option<String>,
     pub page: Option<String>,
@@ -125,6 +137,7 @@ pub fn pick_update(release: Option<&GithubRelease>, current: &str) -> Option<Upd
     Some(UpdateOffer {
         version,
         url,
+        asset_name: asset.name.clone(),
         size: asset.size,
         sha256,
         page: release.html_url.clone(),
@@ -140,6 +153,45 @@ pub fn swap_exe(exe: &Path, fresh: &Path) -> io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+/// Destination path for installing `fresh` alongside the current exe
+/// under the release asset name (`HungerOverlay-vX.Y.Z-windows-x64.exe`
+/// in the current exe's directory), so the new version gets its proper
+/// versioned file name instead of overwriting e.g. a
+/// `...-v0.9.1-...` executable with v0.9.2 contents under the old name.
+/// Only the file-name component of `asset_name` is used; an empty or
+/// unusable name falls back to the current exe's file name.
+fn beside_dest(exe: &Path, asset_name: &str) -> std::path::PathBuf {
+    let name = Path::new(asset_name)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .or_else(|| exe.file_name().map(|n| n.to_string_lossy().into_owned()));
+    match (exe.parent(), name) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => exe.to_path_buf(),
+    }
+}
+
+/// Install `fresh` next to `exe` under `asset_name`, leaving the
+/// current (old) executable untouched, and return the installed path.
+/// Falls back to `swap_exe` when the asset name resolves to the
+/// current exe's own path (a running exe cannot be overwritten in
+/// place, so it is renamed aside first, as in `swap_exe`).
+pub fn install_beside(
+    exe: &Path,
+    fresh: &Path,
+    asset_name: &str,
+) -> io::Result<std::path::PathBuf> {
+    let dest = beside_dest(exe, asset_name);
+    if dest == exe {
+        swap_exe(exe, fresh)?;
+        return Ok(dest);
+    }
+    let _ = fs::remove_file(&dest);
+    fs::rename(fresh, &dest)?;
+    Ok(dest)
 }
 
 const LATEST_RELEASE_URL: &str =
@@ -232,6 +284,7 @@ mod tests {
         let rel: GithubRelease = serde_json::from_str(&json).unwrap();
         let offer = pick_update(Some(&rel), "0.2.0").expect("windows exe asset selected");
         assert_eq!(offer.version, "0.3.0");
+        assert_eq!(offer.asset_name, "HungerOverlay-v0.3.0-windows-x64.exe");
         assert_eq!(offer.url, "https://x/new.exe");
         assert_eq!(offer.sha256.as_deref(), Some(sha.as_str()));
     }
@@ -264,6 +317,7 @@ mod tests {
             Some(UpdateOffer {
                 version: "0.2.0".to_string(),
                 url: "https://x/new.exe".to_string(),
+                asset_name: "HungerOverlay-0.2.0-portable.exe".to_string(),
                 size: Some(3),
                 sha256: Some(sha),
                 page: Some("https://github.com/o/r/releases/tag/v0.2.0".to_string()),
@@ -273,5 +327,55 @@ mod tests {
         let mut pre = rel.clone();
         pre.prerelease = true;
         assert_eq!(pick_update(Some(&pre), "0.1.0"), None);
+    }
+
+    #[test]
+    fn beside_dest_uses_sanitized_asset_name() {
+        let exe = Path::new(r"C:\app\HungerOverlay-v0.9.1-windows-x64.exe");
+        // Proper versioned name for the new release, same directory.
+        assert_eq!(
+            beside_dest(exe, "HungerOverlay-v0.9.2-windows-x64.exe"),
+            Path::new(r"C:\app\HungerOverlay-v0.9.2-windows-x64.exe")
+        );
+        // Path traversal in a hostile asset name is stripped.
+        assert_eq!(
+            beside_dest(exe, r"..\..\evil.exe"),
+            Path::new(r"C:\app\evil.exe")
+        );
+        // Empty name falls back to the current exe path.
+        assert_eq!(beside_dest(exe, ""), exe);
+    }
+
+    #[test]
+    fn install_beside_keeps_old_exe_and_installs_under_asset_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "hunger-overlay-updater-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let exe = dir.join("HungerOverlay-v0.9.1-windows-x64.exe");
+        let fresh = exe.with_extension("exe.new.part");
+        fs::write(&exe, b"old").unwrap();
+        fs::write(&fresh, b"new").unwrap();
+
+        let dest = install_beside(&exe, &fresh, "HungerOverlay-v0.9.2-windows-x64.exe")
+            .expect("install beside");
+        assert_eq!(dest, dir.join("HungerOverlay-v0.9.2-windows-x64.exe"));
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert!(!fresh.exists());
+
+        // Asset name resolving to the current exe falls back to swap:
+        // current becomes `.exe.old`, fresh takes its place.
+        let fresh2 = exe.with_extension("exe.new.part");
+        fs::write(&fresh2, b"newer").unwrap();
+        let dest2 = install_beside(&exe, &fresh2, "HungerOverlay-v0.9.1-windows-x64.exe")
+            .expect("install over same name");
+        assert_eq!(dest2, exe);
+        assert_eq!(fs::read(&exe).unwrap(), b"newer");
+        assert_eq!(fs::read(exe.with_extension("exe.old")).unwrap(), b"old");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

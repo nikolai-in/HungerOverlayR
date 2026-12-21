@@ -5,11 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [v0.9.2] - 2026-12-20
+## [v0.9.2] - 2026-12-21
 
 ### Bug Fixes
 
+- Fix self-update relaunch and keep-old choice; cargo run replaces running instance ([`74d22d5`](https://github.com/nikolai-in/HungerOverlayR/commit/74d22d5898b0b1a216ba29a2f1d7605a2879b6f9))
+
+- Fix release workflow: attach only this release's changelog section ([`f8722d8`](https://github.com/nikolai-in/HungerOverlayR/commit/f8722d8636854a0e9523c5f781b41fd4d7498319))
+
 - Fix title-bar icons ignoring opacity and duplicate Debug Open Teach IDs ([`8585e7a`](https://github.com/nikolai-in/HungerOverlayR/commit/8585e7ab55be2a12eb100c1c9c372c1b03c4443c))
+
+
+### Other
+
+- Release v0.9.2: version bump ([`6a4e67f`](https://github.com/nikolai-in/HungerOverlayR/commit/6a4e67f1a2a06d9d1be96a8bd2c66764f27736ae))
 
 ## [v0.9.1] - 2026-12-20
 

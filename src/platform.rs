@@ -308,7 +308,8 @@ mod native {
             },
             LibraryLoader::GetModuleHandleW,
             Threading::{
-                CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, GetThreadTimes, OpenThread,
+                CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, GetThreadTimes, OpenProcess,
+                OpenThread, TerminateProcess, PROCESS_TERMINATE,
             },
         },
         UI::{
@@ -322,15 +323,17 @@ mod native {
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
                 DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetMessageW,
-                GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-                IsWindowVisible, LoadIconW, MessageBoxW, PeekMessageW, PostMessageW,
+                GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+                GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadIconW, MessageBoxW,
+                PeekMessageW, PostMessageW,
                 PostQuitMessage, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
                 SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow,
                 GWLP_USERDATA, GWL_EXSTYLE, HWND_MESSAGE, HWND_TOPMOST, IDI_APPLICATION,
                 MB_ICONINFORMATION, MB_OK, MF_STRING, MSG, PM_NOREMOVE, SWP_FRAMECHANGED,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOW,
                 SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
-                WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_USER,
+                WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP,
+                WM_USER,
                 WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
             },
         },
@@ -1080,10 +1083,67 @@ mod native {
         unsafe { SetStdHandle(STD_ERROR_HANDLE, handle as HANDLE) != 0 }
     }
 
+    /// Wait for the instance currently holding the single-instance
+    /// mutex to release it, then take over. Returns the new mutex
+    /// handle (0 on OS refusal, fail open), or `None` on timeout.
+    /// For a dev launch (`relaunching == false`) the holder is first
+    /// asked to close gracefully with `WM_CLOSE` to its main window
+    /// and force-terminated only if it ignores that for ~5 s; an
+    /// update relaunch needs neither, as the old instance is already
+    /// quitting on its own.
+    fn wait_to_become_instance(name: &[u16], relaunching: bool) -> Option<usize> {
+        unsafe {
+            let mut old_pid: u32 = 0;
+            if !relaunching {
+                let title: Vec<u16> = "HUNGER Overlay\0".encode_utf16().collect();
+                let hwnd = FindWindowW(null_mut(), title.as_ptr());
+                if !hwnd.is_null() {
+                    GetWindowThreadProcessId(hwnd, &mut old_pid);
+                    // The main window's CloseRequested handler exits
+                    // the event loop, flushing prefs/logs on the way.
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+            // 75 x 200 ms = 15 s for the holder to exit.
+            for attempt in 0..75 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let handle = CreateMutexW(null_mut(), 0, name.as_ptr());
+                if handle.is_null() {
+                    return Some(0);
+                }
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    return Some(handle as usize);
+                }
+                CloseHandle(handle);
+                if attempt == 24 && !relaunching && old_pid != 0 {
+                    let process = OpenProcess(PROCESS_TERMINATE, 0, old_pid);
+                    if !process.is_null() {
+                        TerminateProcess(process, 1);
+                        CloseHandle(process);
+                    }
+                }
+            }
+            None
+        }
+    }
+
     /// Take the single-instance mutex. `Some(handle)` (0 when the OS
     /// refused creation — fail open) when we are the instance;
     /// `None` when another instance already holds it (its window is
     /// foregrounded and the user informed).
+    ///
+    /// Two launches instead wait for the holder to release the mutex
+    /// and then take over:
+    /// - relaunched-after-update (`--relaunched-after-update`): the
+    ///   old instance spawned us and is itself quitting, so it
+    ///   releases the mutex on exit — without waiting, the new
+    ///   instance would bounce off "already running" and die.
+    /// - dev launches (`cargo run`: debug builds, or a runtime
+    ///   `CARGO_PKG_NAME` in the environment): ask the running
+    ///   instance to close gracefully (`WM_CLOSE` to its main
+    ///   window), force-terminating it only if it ignores that, so
+    ///   rebuilding/re-running replaces the stale instance instead
+    ///   of showing "already running".
     pub fn acquire_single_instance() -> Option<usize> {
         let name: Vec<u16> = "Local\\HungerOverlaySingleInstance\0"
             .encode_utf16()
@@ -1093,6 +1153,20 @@ mod native {
             return Some(0);
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let relaunching = std::env::args()
+                .any(|arg| arg == crate::updater::RELAUNCH_AFTER_UPDATE_ARG);
+            let dev_launch =
+                cfg!(debug_assertions) || std::env::var_os("CARGO_PKG_NAME").is_some();
+            if relaunching || dev_launch {
+                if let Some(acquired) = wait_to_become_instance(&name, relaunching) {
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    return Some(acquired);
+                }
+                // Timed out: fall through to the foreground +
+                // "already running" message below.
+            }
             unsafe {
                 let title: Vec<u16> = "HUNGER Overlay\0".encode_utf16().collect();
                 let hwnd = FindWindowW(null_mut(), title.as_ptr());
