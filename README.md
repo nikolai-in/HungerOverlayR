@@ -64,10 +64,12 @@ cargo run
 
 Game data (`db.json`, images, map data) lives in `%APPDATA%\hunger-overlay\data` by
 default. A release zip's bundled `data/` is copied there on first run (and refreshed on
-version bump); with no data found anywhere, the app downloads it from the upstream
-HungerOverlay repo in the background — or use **Settings → Game data → Download game
-data** anytime to refresh it (your progress/teach files are kept). `HUNGER_OVERLAY_DATA`
-still overrides the location for development.
+version bump); with no data found anywhere, the app downloads the newest published
+release's `hunger-overlay-data.zip` asset in the background (falling back to the upstream
+HungerOverlay repo until a release carries one) — or use **Settings → Game data →
+Download game data** anytime to refresh it (your progress/teach files are kept).
+`HUNGER_OVERLAY_DATA` still overrides the location for development. See
+[Releasing](#releasing) for how the data zip is published.
 
 ### Virtual machines and software rendering
 
@@ -125,6 +127,33 @@ cargo run --release --example perf_replay -- stash   # or: maps
 
 The initial target is Windows. The game must run in borderless-windowed or windowed mode for the
 overlay and screen capture to appear above it (exclusive fullscreen hides both).
+
+## Releasing
+
+Releases are tag-driven (`.github/workflows/release.yml`): bump `version` in
+`Cargo.toml`, then push a `vX.Y.Z` tag. CI builds the exe and a portable zip (with
+upstream seed data bundled from `CrimsonMods/HungerOverlay`) and publishes both to the
+GitHub release with git-cliff notes.
+
+Game data itself is **never committed to this repo**. After the workflow publishes the
+release, upload the data zip as a release asset under the stable name the in-app
+downloader looks for (re-upload with `--clobber` to refresh):
+
+```powershell
+# Stage a folder containing data/ with db.json, icon-index.json, images/ and maps/
+# from your local data dir (exclude progress.json, journal-progress.json and the
+# icons/ teach state), then:
+tar -a -cf hunger-overlay-data.zip -C <stage-root> hunger-overlay-data
+gh release upload vX.Y.Z hunger-overlay-data.zip --clobber
+```
+
+The in-app downloader (**Settings → Game data → Download game data**, and the automatic
+first-run fetch) finds the asset on the newest published release that has one, verifies
+its SHA-256 digest from the GitHub API, and falls back to the previous release's data
+(then to the upstream repo archive) when the newest release has no data asset yet.
+Optional before zipping: refresh `icon-index.json` from a local game-dump export with
+`cargo run --release --example build_icon_index -- --props <dir> --textures <dir> --verify`
+(repeat `--props`/`--textures` for multiple export folders; see the example's header).
 
 ## Porting plan
 
