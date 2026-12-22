@@ -177,7 +177,7 @@ impl UiImages {
                             gl.tex_parameter_i32(
                                 glow::TEXTURE_2D,
                                 glow::TEXTURE_MIN_FILTER,
-                                glow::LINEAR as i32,
+                                glow::LINEAR_MIPMAP_LINEAR as i32,
                             );
                             gl.tex_parameter_i32(
                                 glow::TEXTURE_2D,
@@ -206,6 +206,18 @@ impl UiImages {
                                 glow::UNSIGNED_BYTE,
                                 glow::PixelUnpackData::Slice(Some(&rgba)),
                             );
+                            // Mipmaps + anisotropy: maps/items are minified
+                            // hard at small window sizes, and plain bilinear
+                            // without mips turns the 4096px map to mush.
+                            gl.generate_mipmap(glow::TEXTURE_2D);
+                            let max_aniso = gl.get_parameter_i32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+                            if max_aniso > 0 {
+                                gl.tex_parameter_f32(
+                                    glow::TEXTURE_2D,
+                                    glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT,
+                                    (max_aniso as f32).min(16.0),
+                                );
+                            }
                             gl.bind_texture(glow::TEXTURE_2D, None);
                         }
                         // SimpleTextureMap uses the GL texture name as TextureId.
