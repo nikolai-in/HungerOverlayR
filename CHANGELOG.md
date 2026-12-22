@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.9.5] - 2026-12-22
+
+### Bug Fixes
+
+- Fix blurry maps at small sizes with mipmapped texture filtering ([`ab7d6cb`](https://github.com/nikolai-in/HungerOverlayR/commit/ab7d6cb0993637f822319a4b0b56c18be1d503c6))
+
 ## [v0.9.4] - 2026-12-21
 
 ### Features
@@ -17,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix map texture capped at 2048px when zoomed ([`f94b94e`](https://github.com/nikolai-in/HungerOverlayR/commit/f94b94e9094ab5a5e2b22f81d8c592c0cc134a5c))
 
 - Fix release workflow: attach plain HungerOverlay.exe asset ([`9b66cdf`](https://github.com/nikolai-in/HungerOverlayR/commit/9b66cdfdfd8b9c9b70ede1df47da1f7c87a8143e))
+
+
+### Other
+
+- Release v0.9.4: version bump ([`9fac798`](https://github.com/nikolai-in/HungerOverlayR/commit/9fac7983ae1d808abecdd7379030e304ac16525e))
 
 ## [v0.9.3] - 2026-12-21
 
