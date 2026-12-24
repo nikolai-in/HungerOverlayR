@@ -1,7 +1,8 @@
 use winit::{event::MouseButton, event_loop::EventLoopProxy, window::Window};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum HotkeyEvent {
+    #[default]
     ToggleOverlay,
     ToggleClickThrough,
     ToggleMarkers,
@@ -27,12 +28,6 @@ pub struct KeyBind {
 impl KeyBind {
     pub fn is_bound(&self) -> bool {
         self.vk != 0
-    }
-}
-
-impl Default for HotkeyEvent {
-    fn default() -> Self {
-        HotkeyEvent::ToggleOverlay
     }
 }
 
@@ -1481,10 +1476,12 @@ mod native {
             let _ = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
             let hinstance: HINSTANCE = GetModuleHandleW(null_mut());
             let class_name: Vec<u16> = "HungerOverlayTrayWindow\0".encode_utf16().collect();
-            let mut wc = WNDCLASSW::default();
-            wc.lpfnWndProc = Some(tray_wndproc);
-            wc.hInstance = hinstance;
-            wc.lpszClassName = class_name.as_ptr();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tray_wndproc),
+                hInstance: hinstance,
+                lpszClassName: class_name.as_ptr(),
+                ..Default::default()
+            };
             if RegisterClassW(&wc) == 0 {
                 return;
             }
@@ -1520,7 +1517,11 @@ mod native {
             data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             data.uCallbackMessage = TRAY_CALLBACK;
             // Embedded app icon (resource id 1 via winresource);
-            // fall back to the stock application icon.
+            // fall back to the stock application icon. The cast is
+            // MAKEINTRESOURCE(1): the integer *is* the resource id,
+            // not a pointer — clippy's dangling-pointer suggestion
+            // would change it to resource 2.
+            #[allow(clippy::manual_dangling_ptr)]
             let mut hicon = LoadIconW(hinstance, 1 as *const u16);
             if hicon.is_null() {
                 hicon = LoadIconW(null_mut(), IDI_APPLICATION);

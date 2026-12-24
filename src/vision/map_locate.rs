@@ -429,7 +429,10 @@ pub fn locate_map(
     // Scales (with their optional tracking windows) up front so the coarse
     // sweeps can run in parallel across cores: scales are independent, and
     // the cold sweep is the dominant cost of a locate.
-    let mut sweep: Vec<(f64, Option<(f64, f64, f64, f64)>)> = Vec::new();
+    /// One coarse-sweep scale with its optional tracking window
+    /// `(left, top, right, bottom)` in frame pixels.
+    type SweepStep = (f64, Option<(f64, f64, f64, f64)>);
+    let mut sweep: Vec<SweepStep> = Vec::new();
     let mut s = s_min;
     while s <= s_max {
         let win = p.map(|p| {

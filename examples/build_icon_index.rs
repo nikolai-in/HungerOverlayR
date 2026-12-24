@@ -308,7 +308,7 @@ fn main() {
     let images_dir = data_dir.join("images");
     let mut prepared: Vec<PreparedIcon> = Vec::new();
     let mut verify_jobs: Vec<(Group, Vec<f32>, Vec<f32>)> = Vec::new();
-    for (_, g) in groups.iter_mut() {
+    for g in groups.values_mut() {
         g.items.sort_by(|a, b| a.path.cmp(&b.path));
         let Ok(img) = image::open(&g.texture_file) else {
             println!("  UNRESOLVED {}: cannot open {}", g.texture_base, g.texture_file.display());
@@ -439,7 +439,7 @@ fn run_verify(jobs: &[(Group, Vec<f32>, Vec<f32>)], prepared: &[PreparedIcon]) -
         let wide = img.width() > img.height();
         let (fw, fh) = (480usize, 480usize);
         let mut frame_data = vec![0u8; fw * fh * 4];
-        for px in frame_data.chunks_exact_mut(4) {
+        for px in frame_data.as_chunks_mut::<4>().0 {
             px[0] = 24;
             px[1] = 21;
             px[2] = 17;

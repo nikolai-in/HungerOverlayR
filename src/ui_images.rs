@@ -107,14 +107,9 @@ impl UiImages {
             return 0;
         };
         let mut n = 0;
-        loop {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.ready.push_back(result);
-                    n += 1;
-                }
-                Err(_) => break,
-            }
+        while let Ok(result) = rx.try_recv() {
+            self.ready.push_back(result);
+            n += 1;
         }
         n
     }

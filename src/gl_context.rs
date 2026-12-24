@@ -119,8 +119,8 @@ where
 /// `WGL_TRANSPARENT_ARB` formats are only offered on workstation
 /// cards (GPUOpen-Drivers/AMD-Gfx-Drivers#29), and `wglChoosePixelFormatARB`
 /// ignores that attribute anyway, so no pixel-format choice fixes it.
-/// The marker layer already avoids the swap chain entirely (readback
-/// + `UpdateLayeredWindow` per-pixel alpha) and works on AMD; the
+/// The marker layer already avoids the swap chain entirely (readback plus
+/// `UpdateLayeredWindow` per-pixel alpha) and works on AMD; the
 /// canvas uses the same present path when this returns true. Other
 /// vendors composite the WGL framebuffer alpha correctly and keep
 /// the fast swap-present.

@@ -480,7 +480,7 @@ impl LearnStore {
             by_path.entry(path).or_default().push((name, fp));
         }
         let mut groups = Vec::new();
-        for (_, entries) in &by_path {
+        for entries in by_path.values() {
             if entries.len() < 2 {
                 continue;
             }

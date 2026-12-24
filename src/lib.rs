@@ -1,6 +1,5 @@
 pub mod app;
 pub mod capture;
-pub mod catalog;
 pub mod data_dir;
 pub mod db;
 pub mod focus;

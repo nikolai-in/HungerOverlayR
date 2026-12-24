@@ -65,12 +65,17 @@ pub fn downscale_box(
                     }
                 }
             }
-            if n > 0 {
+            if let (Some(r), Some(g), Some(b), Some(a)) = (
+                sr.checked_div(n),
+                sg.checked_div(n),
+                sb.checked_div(n),
+                sa.checked_div(n),
+            ) {
                 let d = (y * dw + x) * 4;
-                out[d] = (sr / n) as u8;
-                out[d + 1] = (sg / n) as u8;
-                out[d + 2] = (sb / n) as u8;
-                out[d + 3] = (sa / n) as u8;
+                out[d] = r as u8;
+                out[d + 1] = g as u8;
+                out[d + 2] = b as u8;
+                out[d + 3] = a as u8;
             }
         }
     }
