@@ -310,6 +310,27 @@ pub fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Co
     command
 }
 
+/// A curl invocation with `args` preloaded (hidden console window).
+/// The single construction point for every curl call site:
+/// GitHub API fetches and asset downloads (`updater`), the HEAD
+/// size probe and the data-zip download (`data_dir`).
+///
+/// Exception, deliberately not using `.output()`/`.status()` here:
+/// the data-zip download spawns curl and polls the destination
+/// file's size while it runs (progress + resume-retry), so it
+/// needs the live `Child` from this `Command` via `.spawn()`.
+pub fn curl_command(args: &[&str]) -> std::process::Command {
+    let mut command = hidden_command("curl.exe");
+    command.args(args);
+    command
+}
+
+/// Run curl to completion, capturing stdout/stderr and the exit
+/// status for the caller to inspect.
+pub fn curl_output(args: &[&str]) -> std::io::Result<std::process::Output> {
+    curl_command(args).output()
+}
+
 #[cfg(windows)]
 mod native {
     use std::{
@@ -797,7 +818,9 @@ mod native {
                     bits: bits.cast::<u8>(),
                 });
             }
-            let entry = slot.as_ref().expect("dib cache populated above");
+            let entry = slot
+                .as_ref()
+                .ok_or_else(|| "marker DIB cache unexpectedly empty".to_string())?;
             Ok((entry.memory_dc, entry.bits))
         })
     }

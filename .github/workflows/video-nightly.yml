@@ -1,0 +1,24 @@
+name: Video pipeline (nightly)
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  video:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The heavy tracking/performance tests are #[ignore]d locally.
+      # They self-skip when the local recordings/game data are absent
+      # (CI), and exercise the full pipeline where fixtures exist
+      # (HUNGER_STASH_VIDEO / HUNGER_MAPS_VIDEO + a data dir).
+      - name: Ignored video pipeline tests (release)
+        run: cargo test --release --test video_pipeline -- --ignored --nocapture

@@ -253,68 +253,51 @@ const LATEST_RELEASE_URL: &str =
 const RELEASES_URL: &str =
     "https://api.github.com/repos/nikolai-in/HungerOverlayR/releases?per_page=10";
 
-/// Fetch recent published releases (newest first) from GitHub, for
-/// locating the manually uploaded game-data zip asset.
-pub fn fetch_releases() -> Result<Vec<GithubRelease>, String> {
+/// GET `url` from the GitHub API via curl.exe and decode the JSON
+/// body as `T`. `what` names the payload in error messages
+/// ("bad releases JSON" vs "bad release JSON").
+fn github_get_json<T: serde::de::DeserializeOwned>(url: &str, what: &str) -> Result<T, String> {
     #[cfg(windows)]
     {
-        let output = crate::platform::hidden_command("curl.exe")
-            .args([
-                "-sL",
-                "--fail",
-                "-H",
-                "Accept: application/vnd.github+json",
-                "-H",
-                "User-Agent: HungerOverlayR",
-                RELEASES_URL,
-            ])
-            .output()
-            .map_err(|e| format!("couldn't run curl: {e}"))?;
+        let output = crate::platform::curl_output(&[
+            "-sL",
+            "--fail",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: HungerOverlayR",
+            url,
+        ])
+        .map_err(|e| format!("couldn't run curl: {e}"))?;
         if !output.status.success() {
             return Err(format!("GitHub request failed ({})", output.status));
         }
-        serde_json::from_slice(&output.stdout).map_err(|e| format!("bad releases JSON: {e}"))
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("bad {what} JSON: {e}"))
     }
     #[cfg(not(windows))]
     {
+        let _ = (url, what);
         Err("updates are only supported on Windows".to_string())
     }
+}
+
+/// Fetch recent published releases (newest first) from GitHub, for
+/// locating the manually uploaded game-data zip asset.
+pub fn fetch_releases() -> Result<Vec<GithubRelease>, String> {
+    github_get_json(RELEASES_URL, "releases")
 }
 
 /// Fetch the latest published release from GitHub (via curl.exe, like the
 /// OCR/capture PowerShell integrations elsewhere in this codebase).
 pub fn fetch_latest_release() -> Result<GithubRelease, String> {
-    #[cfg(windows)]
-    {
-        let output = crate::platform::hidden_command("curl.exe")
-            .args([
-                "-sL",
-                "--fail",
-                "-H",
-                "Accept: application/vnd.github+json",
-                "-H",
-                "User-Agent: HungerOverlayR",
-                LATEST_RELEASE_URL,
-            ])
-            .output()
-            .map_err(|e| format!("couldn't run curl: {e}"))?;
-        if !output.status.success() {
-            return Err(format!("GitHub request failed ({})", output.status));
-        }
-        serde_json::from_slice(&output.stdout).map_err(|e| format!("bad release JSON: {e}"))
-    }
-    #[cfg(not(windows))]
-    {
-        Err("updates are only supported on Windows".to_string())
-    }
+    github_get_json(LATEST_RELEASE_URL, "release")
 }
 
 /// Download `url` to `dest` (following redirects), via curl.exe.
 pub fn download_asset(url: &str, dest: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let status = crate::platform::hidden_command("curl.exe")
-            .args(["-sL", "--fail", "-o"])
+        let status = crate::platform::curl_command(&["-sL", "--fail", "-o"])
             .arg(dest)
             .arg(url)
             .status()

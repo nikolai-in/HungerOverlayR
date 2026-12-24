@@ -105,7 +105,7 @@ fn qty_in(text: &str) -> i32 {
     1
 }
 
-pub fn item_name_index(items: &[Record]) -> Vec<(String, String)> {
+pub fn item_name_index(items: &[&Record]) -> Vec<(String, String)> {
     let mut list: Vec<(String, String)> = items
         .iter()
         .filter(|i| i.title.chars().count() >= 4)
@@ -144,22 +144,39 @@ pub fn objective_needs(
         len: usize,
     }
     let mut found: Vec<Found> = Vec::new();
+    // All matching happens in lowercased-text coordinates (names in
+    // the index are lowercased too): lowercasing can change byte
+    // lengths (e.g. 'İ'), so offsets must never be applied back to
+    // the original text.
     let lower = o.text.to_lowercase();
     for (name, path) in items_by_name {
-        let Some(at) = lower.find(name.as_str()) else {
-            continue;
-        };
-        if found.iter().any(|f| at >= f.at && at < f.at + f.len) {
+        if name.is_empty() {
             continue;
         }
-        let start = at.saturating_sub(6);
-        let before = o.text.get(start..at).unwrap_or("");
-        found.push(Found {
-            path: path.clone(),
-            qty: qty_in(before),
-            at,
-            len: name.len(),
-        });
+        // Every occurrence counts (an item deposited in two places
+        // with different quantities); ranges already claimed by a
+        // longer name are skipped so "Ham" inside "Grey Ham" does
+        // not double-count.
+        for (at, _) in lower.match_indices(name.as_str()) {
+            let end = at + name.len();
+            if found
+                .iter()
+                .any(|f| at < f.at + f.len && f.at < end)
+            {
+                continue;
+            }
+            let mut start = at.saturating_sub(6);
+            while start < at && !lower.is_char_boundary(start) {
+                start += 1;
+            }
+            let before = lower.get(start..at).unwrap_or("");
+            found.push(Found {
+                path: path.clone(),
+                qty: qty_in(before),
+                at,
+                len: name.len(),
+            });
+        }
     }
     found
         .into_iter()
@@ -171,8 +188,8 @@ pub fn objective_needs(
 }
 
 pub fn items_to_keep(
-    quests: &[Record],
-    items: &[Record],
+    quests: &[&Record],
+    items: &[&Record],
     done: &[String],
     obj_done: &[String],
     pinned: &[String],
@@ -446,7 +463,8 @@ mod tests {
                 qty: 10
             }]
         );
-        let idx = item_name_index(&items);
+        let item_refs: Vec<&Record> = items.iter().collect();
+        let idx = item_name_index(&item_refs);
         assert_eq!(
             objective_needs(&quests[3].objectives[0], &idx),
             vec![ObjectiveNeed {
@@ -458,12 +476,56 @@ mod tests {
     }
 
     #[test]
+    fn deposit_scans_all_occurrences_and_handles_unicode_offsets() {
+        let items = sample_items();
+        let item_refs: Vec<&Record> = items.iter().collect();
+        let idx = item_name_index(&item_refs);
+        // Same item mentioned twice with different quantities: both
+        // occurrences count (previously only the first was found).
+        let twice = QuestObjective {
+            kind: Some("Deposit".to_string()),
+            text: "Deposit 2x Grey Ham, then 3x Grey Ham in the other stump.".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            objective_needs(&twice, &idx),
+            vec![
+                ObjectiveNeed {
+                    path: "/items/grey-ham".to_string(),
+                    qty: 2
+                },
+                ObjectiveNeed {
+                    path: "/items/grey-ham".to_string(),
+                    qty: 3
+                },
+            ]
+        );
+        // 'İ' lowercases to two chars (byte length grows), shifting
+        // offsets in the lowercased text vs the original. Matching
+        // and quantity extraction must stay self-consistent.
+        let unicode = QuestObjective {
+            kind: Some("Deposit".to_string()),
+            text: "\u{130} 4x Boiled Water into the pot.".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            objective_needs(&unicode, &idx),
+            vec![ObjectiveNeed {
+                path: "/items/boiled-water".to_string(),
+                qty: 4
+            }]
+        );
+    }
+
+    #[test]
     fn sums_across_objectives_and_splits_tabs() {
         let items = sample_items();
         let quests = sample_quests();
+        let item_refs: Vec<&Record> = items.iter().collect();
+        let quest_refs: Vec<&Record> = quests.iter().collect();
         let keep = items_to_keep(
-            &quests,
-            &items,
+            &quest_refs,
+            &item_refs,
             &["making-dough".to_string()],
             &["cache|b".to_string()],
             &["bearing-arms".to_string()],
@@ -472,7 +534,13 @@ mod tests {
         assert_eq!(keep["/items/robust-ampoule"].need, 1);
         assert_eq!(keep["/items/heavy-ammunition"].need, 10);
 
-        let full = items_to_keep(&quests, &items, &[], &[], &["bearing-arms".to_string()]);
+        let full = items_to_keep(
+            &quest_refs,
+            &item_refs,
+            &[],
+            &[],
+            &["bearing-arms".to_string()],
+        );
         let story: Vec<String> = keep_tab(&full, "story")
             .into_iter()
             .map(|e| e.path)

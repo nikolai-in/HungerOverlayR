@@ -185,8 +185,13 @@ pub fn empty_local() -> LocalProgress {
 }
 
 fn dedup_push(target: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
+    // Order-preserving dedup against a set built once, instead of a
+    // linear `contains` scan per item. The set owns its strings
+    // (the lists here are small quest-id vecs).
+    let mut seen: HashSet<String> = target.iter().cloned().collect();
     for item in items {
-        if !target.contains(&item) {
+        if !seen.contains(item.as_str()) {
+            seen.insert(item.clone());
             target.push(item);
         }
     }
@@ -202,13 +207,14 @@ pub fn apply_sync(
 ) -> SyncChange {
     let c = local.characters.entry(name.to_string()).or_default();
     let before: HashSet<String> = c.done.iter().cloned().collect();
+    let ids_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let prereqs = prerequisites(ids, quests);
     if kind == "active" {
         c.active = ids.to_vec();
         let mut next_done: Vec<String> = c
             .done
             .iter()
-            .filter(|id| !ids.contains(id))
+            .filter(|id| !ids_set.contains(id.as_str()))
             .cloned()
             .collect();
         dedup_push(&mut next_done, prereqs);
@@ -218,12 +224,12 @@ pub fn apply_sync(
         dedup_push(&mut next_done, ids.iter().cloned());
         dedup_push(&mut next_done, prereqs);
         c.done = next_done;
-        c.active.retain(|id| !ids.contains(id));
+        c.active.retain(|id| !ids_set.contains(id.as_str()));
     }
     let seen_done: HashSet<&str> = c.done.iter().map(String::as_str).collect();
     c.unmarked.retain(|id| !seen_done.contains(id.as_str()));
     if kind == "active" {
-        c.marked.retain(|id| !ids.contains(id));
+        c.marked.retain(|id| !ids_set.contains(id.as_str()));
     }
     c.synced_at = Some(at.to_string());
     let added = c
@@ -313,11 +319,13 @@ pub fn merge_progress(
                 .flat_map(|e| e.split_whitespace().map(|t| t.to_string()))
                 .collect();
             let mut merged_obj = Vec::new();
-            for entry in c.obj_done.iter().chain(&l.obj_done) {
-                for token in entry.split_whitespace() {
-                    dedup_push(&mut merged_obj, [token.to_string()]);
-                }
-            }
+            dedup_push(
+                &mut merged_obj,
+                c.obj_done
+                    .iter()
+                    .chain(&l.obj_done)
+                    .flat_map(|e| e.split_whitespace().map(|t| t.to_string())),
+            );
             merged_obj.retain(|id| !obj_off.contains(id.as_str()));
             c.obj_done = merged_obj;
             if let Some(ts) = &l.synced_at {

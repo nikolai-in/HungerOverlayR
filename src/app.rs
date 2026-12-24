@@ -22,6 +22,17 @@ use crate::{
     ui_images::UiImages,
 };
 
+mod debug_view;
+mod detail_view;
+mod keep_view;
+mod launcher_view;
+mod map_view;
+mod quests_view;
+mod search_view;
+mod settings_view;
+mod teach_view;
+mod video_view;
+
 /// Overlay OS windows. The launcher (borderless, custom resize)
 /// toggles the decorated secondary windows; Detail follows the
 /// current selection. Each secondary is its own OS window with its
@@ -719,13 +730,87 @@ enum UpdateUiState {
     Failed(String),
 }
 
+/// Search-view state: query text, category filter, selected record.
+#[derive(Default)]
+struct SearchState {
+    query: String,
+    active_section: Option<String>,
+    selected: Option<usize>,
+}
+
+/// Teach-view state: filter text and inbox selection. (The
+/// `LearnStore` itself stays on `App` — live-capture reloads reach
+/// it from several places.)
+#[derive(Default)]
+struct TeachState {
+    query: String,
+    selected_file: Option<String>,
+    pick: Option<(String, String)>, // (item path, title)
+}
+
+/// Map-view state: loaded marker data plus viewport, selection,
+/// and derived-fit state for the Map window.
+struct MapState {
+    markers: Option<crate::quest_markers::QuestMarkersData>,
+    markers_loaded: bool,
+    selected: String,
+    /// Sidebar pin-search filter text.
+    pin_query: String,
+    zoom: f32,
+    pan: [f32; 2],
+    /// Last Map window size (aspect-lock width source).
+    last_size: [f32; 2],
+    /// Last Map window rect (sidebar anchors to its right edge).
+    window_rect: Option<crate::window_bounds::Rect>,
+    /// Accumulated clock for the map-loading spinner animation.
+    spinner_t: f32,
+    /// Map viewport drag in progress (pan continues outside the
+    /// viewport once started inside it).
+    dragging: bool,
+    /// Measured Map-window chrome (outer size minus viewport
+    /// size), so the frame can fit the map aspect exactly:
+    /// window height = viewport height at the map's aspect plus
+    /// this chrome, leaving no letterbox margins in the viewport.
+    chrome_w: f32,
+    chrome_h: f32,
+    /// Slug + chrome the current derived window size was fitted
+    /// for. Fitting is event-driven (on slug/chrome change only)
+    /// so manual resizes are never fought frame-to-frame.
+    fit_slug: Option<String>,
+    fit_chrome: [f32; 2],
+}
+
+impl Default for MapState {
+    fn default() -> Self {
+        Self {
+            markers: None,
+            markers_loaded: false,
+            selected: String::new(),
+            pin_query: String::new(),
+            zoom: 1.0,
+            pan: [0.0, 0.0],
+            last_size: [0.0, 0.0],
+            window_rect: None,
+            spinner_t: 0.0,
+            dragging: false,
+            chrome_w: 0.0,
+            chrome_h: 0.0,
+            fit_slug: None,
+            fit_chrome: [0.0, 0.0],
+        }
+    }
+}
+
 pub struct App {
     data_dir: PathBuf,
     prefs_path: PathBuf,
     local_progress_path: PathBuf,
     db: Option<std::sync::Arc<Database>>,
-    quest_records: Vec<Record>,
-    item_records: Vec<Record>,
+    /// Indices into `db.records` for the quests/items sections
+    /// (records themselves stay owned by the shared database —
+    /// no cloned side copies to keep in sync on data reload).
+    quest_indices: Vec<usize>,
+    item_indices: Vec<usize>,
     keep_cache: Option<(
         KeepCacheKey,
         std::sync::Arc<BTreeMap<String, keep::KeepEntry>>,
@@ -737,17 +822,13 @@ pub struct App {
     local: LocalProgress,
     game: BTreeMap<String, HeroProgress>,
     game_saves: GameSavesState,
-    map_markers: Option<crate::quest_markers::QuestMarkersData>,
-    map_markers_loaded: bool,
+    map: MapState,
     progress: DecodedProgress,
     prefs: NativePrefs,
-    query: String,
-    active_section: Option<String>,
-    selected: Option<usize>,
+    search_state: SearchState,
     keep_query: String,
     keep_tab: KeepTab,
     keep_hide_complete: bool,
-    map_selected: String,
     startup_error: Option<String>,
     dirty_message: Option<String>,
     click_through_changed: Option<bool>,
@@ -772,13 +853,7 @@ pub struct App {
     hotkey_failures: Vec<String>,
     /// Teach-tab store (inbox/learned icon crops under data/icons).
     learn: crate::vision::icon_index::LearnStore,
-    teach_query: String,
-    /// Sidebar pin-search filter text.
-    map_pin_query: String,
-    teach_selected_file: Option<String>,
-    teach_pick: Option<(String, String)>, // (item path, title)
-    map_zoom: f32,
-    map_pan: [f32; 2],
+    teach_state: TeachState,
     journal_status: Option<String>,
     hide_requested: bool,
     quit_requested: bool,
@@ -801,8 +876,6 @@ pub struct App {
     thread_cpu_prev: Vec<(u32, f64)>,
     thread_cpu_at: Option<Instant>,
     thread_cpu_rows: Vec<(String, f64)>,
-    /// Last Map window size (aspect-lock width source).
-    map_last_size: [f32; 2],
     /// Last launcher size/measured content height: the launcher
     /// auto-fits its height to its content every frame (it is a
     /// compact menu, never a resizable canvas).
@@ -810,24 +883,12 @@ pub struct App {
     launcher_content_h: f32,
     /// Measured Settings content height for auto-fit (see view_window).
     settings_content_h: f32,
-    /// Last Map window rect (sidebar anchors to its right edge).
-    map_window_rect: Option<crate::window_bounds::Rect>,
-    /// Accumulated clock for the map-loading spinner animation.
-    map_spinner_t: f32,
-    /// Map viewport drag in progress (pan continues outside the
-    /// viewport once started inside it).
-    map_dragging: bool,
-    /// Measured Map-window chrome (outer size minus viewport
-    /// size), so the frame can fit the map aspect exactly:
-    /// window height = viewport height at the map's aspect plus
-    /// this chrome, leaving no letterbox margins in the viewport.
-    map_chrome_w: f32,
-    map_chrome_h: f32,
-    /// Slug + chrome the current derived window size was fitted
-    /// for. Fitting is event-driven (on slug/chrome change only)
-    /// so manual resizes are never fought frame-to-frame.
-    map_fit_slug: Option<String>,
-    map_fit_chrome: [f32; 2],
+    /// Preferences edited since the last disk write. `save_prefs`
+    /// only marks this (slider drags fire it per change event);
+    /// `poll_live` flushes after a short idle, and the main loop
+    /// flushes on quit — see `prefs_flush_due`.
+    prefs_pending: bool,
+    prefs_changed_at: Option<Instant>,
 }
 
 impl App {
@@ -843,10 +904,10 @@ impl App {
             prefs.font_scale = 1.0;
         }
         let db = Database::load_from_file(&data_dir.join("db.json")).map(std::sync::Arc::new);
-        let (quest_records, item_records) = match &db {
+        let (quest_indices, item_indices) = match &db {
             Some(db) => (
-                db.quests().cloned().collect(),
-                db.items().cloned().collect(),
+                db.section_indices("quests"),
+                db.section_indices("items"),
             ),
             None => (Vec::new(), Vec::new()),
         };
@@ -881,25 +942,21 @@ impl App {
             prefs_path,
             local_progress_path,
             db,
-            quest_records,
-            item_records,
+            quest_indices,
+            item_indices,
             keep_cache: None,
             price_map: None,
             imported,
             local,
             game,
             game_saves,
-            map_markers: None,
-            map_markers_loaded: false,
+            map: MapState::default(),
             progress: merged,
             prefs,
-            query: String::new(),
-            active_section: None,
-            selected: None,
+            search_state: SearchState::default(),
             keep_query: String::new(),
             keep_tab: KeepTab::All,
             keep_hide_complete: false,
-            map_selected: String::new(),
             startup_error,
             dirty_message: None,
             click_through_changed: None,
@@ -927,12 +984,7 @@ impl App {
             last_view_save: None,
             hotkey_failures: Vec::new(),
             learn,
-            teach_query: String::new(),
-            map_pin_query: String::new(),
-            teach_selected_file: None,
-            teach_pick: None,
-            map_zoom: 1.0,
-            map_pan: [0.0, 0.0],
+            teach_state: TeachState::default(),
             journal_status: None,
             hide_requested: false,
             quit_requested: false,
@@ -945,17 +997,11 @@ impl App {
             thread_cpu_prev: Vec::new(),
             thread_cpu_at: None,
             thread_cpu_rows: Vec::new(),
-            map_last_size: [0.0, 0.0],
             launcher_last_size: [0.0, 0.0],
             launcher_content_h: 0.0,
             settings_content_h: 0.0,
-            map_window_rect: None,
-            map_spinner_t: 0.0,
-            map_dragging: false,
-            map_chrome_w: 0.0,
-            map_chrome_h: 0.0,
-            map_fit_slug: None,
-            map_fit_chrome: [0.0, 0.0],
+            prefs_pending: false,
+            prefs_changed_at: None,
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
@@ -1309,13 +1355,13 @@ impl App {
         self.db = Database::load_from_file(&dest.join("db.json")).map(Arc::new);
         match &self.db {
             Some(db) => {
-                self.quest_records = db.quests().cloned().collect();
-                self.item_records = db.items().cloned().collect();
+                self.quest_indices = db.section_indices("quests");
+                self.item_indices = db.section_indices("items");
                 self.startup_error = None;
             }
             None => {
-                self.quest_records.clear();
-                self.item_records.clear();
+                self.quest_indices.clear();
+                self.item_indices.clear();
             }
         }
         self.keep_cache = None;
@@ -1338,9 +1384,9 @@ impl App {
             Some(&self.game),
         );
         self.ensure_character();
-        self.map_markers = None;
+        self.map.markers = None;
         self.learn = crate::vision::icon_index::LearnStore::new(&dest);
-        self.selected = None;
+        self.search_state.selected = None;
         self.live.set_data_dir(dest);
         self.live_badges_dirty = true;
         self.refresh_live_badges();
@@ -1348,6 +1394,10 @@ impl App {
     }
 
     pub fn poll_live(&mut self) {
+        // Coalesced preference writes (see `save_prefs`).
+        if prefs_flush_due(self.prefs_pending, self.prefs_changed_at, Instant::now()) {
+            self.flush_prefs();
+        }
         // Game-data download finished: switch to the new data.
         {
             let mut state = self
@@ -1422,9 +1472,22 @@ impl App {
                 return std::sync::Arc::clone(map);
             }
         }
+        let (quest_refs, item_refs) = match &self.db {
+            Some(db) => (
+                self.quest_indices
+                    .iter()
+                    .filter_map(|&i| db.records.get(i))
+                    .collect::<Vec<_>>(),
+                self.item_indices
+                    .iter()
+                    .filter_map(|&i| db.records.get(i))
+                    .collect::<Vec<_>>(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
         let map = std::sync::Arc::new(keep::items_to_keep(
-            &self.quest_records,
-            &self.item_records,
+            &quest_refs,
+            &item_refs,
             &character.done,
             &character.obj_done,
             &pinned,
@@ -1634,7 +1697,7 @@ impl App {
         ViewKind::SECONDARY.iter().any(|&kind| {
             self.view_pinned(kind)
                 && match kind {
-                    ViewKind::Detail => self.selected.is_some(),
+                    ViewKind::Detail => self.search_state.selected.is_some(),
                     k => self.view_open(k),
                 }
         })
@@ -1724,11 +1787,11 @@ impl App {
     }
 
     pub fn clear_selection(&mut self) {
-        self.selected = None;
+        self.search_state.selected = None;
     }
 
     pub fn has_selection(&self) -> bool {
-        self.selected.is_some()
+        self.search_state.selected.is_some()
     }
 
     /// Draw the whole overlay canvas for this frame: the launcher
@@ -1776,16 +1839,16 @@ impl App {
         let quick_active = self.quick_map_active_now();
         if quick_active && !self.quick_map_was_active {
             if let Some(pos) = &self.prefs.quick_map_last {
-                if pos.slug != self.map_selected {
-                    self.map_selected = pos.slug.clone();
+                if pos.slug != self.map.selected {
+                    self.map.selected = pos.slug.clone();
                 }
-                self.map_zoom = 1.0;
-                self.map_pan = [0.0, 0.0];
+                self.map.zoom = 1.0;
+                self.map.pan = [0.0, 0.0];
             }
         }
         for kind in ViewKind::SECONDARY {
             let open = match kind {
-                ViewKind::Detail => self.selected.is_some(),
+                ViewKind::Detail => self.search_state.selected.is_some(),
                 k => self.view_open(k),
             };
             let show = (open && (!hidden || self.view_pinned(kind)))
@@ -1799,11 +1862,11 @@ impl App {
 
     /// Aspect ratio (w/h) of the currently selected map tab map.
     fn map_aspect(&self) -> Option<f32> {
-        self.map_markers.as_ref().and_then(|markers| {
+        self.map.markers.as_ref().and_then(|markers| {
             markers
                 .maps
                 .iter()
-                .find(|map| map.slug == self.map_selected)
+                .find(|map| map.slug == self.map.selected)
                 .map(|map| (map.w.max(1.0) / map.h.max(1.0)) as f32)
         })
     }
@@ -1884,7 +1947,7 @@ impl App {
             // Grows on the right side of the Map window: anchored
             // to its right edge (position overridden below) with
             // matching height; width from saved bounds (resizable).
-            match self.map_window_rect {
+            match self.map.window_rect {
                 Some(m) => ([size[0].max(200.0 * fs), m.height as f32], Condition::Always),
                 None => (size, Condition::FirstUseEver),
             }
@@ -1896,23 +1959,23 @@ impl App {
                     // fit. Otherwise leave sizing alone entirely —
                     // forcing a derived size every frame fights
                     // manual resizes (the window kept snapping back).
-                    let needs_fit = self.map_fit_slug.as_deref()
-                        != Some(self.map_selected.as_str())
-                        || (self.map_chrome_h > 0.0
-                            && ((self.map_chrome_w - self.map_fit_chrome[0]).abs() > 4.0
-                                || (self.map_chrome_h - self.map_fit_chrome[1]).abs() > 4.0));
+                    let needs_fit = self.map.fit_slug.as_deref()
+                        != Some(self.map.selected.as_str())
+                        || (self.map.chrome_h > 0.0
+                            && ((self.map.chrome_w - self.map.fit_chrome[0]).abs() > 4.0
+                                || (self.map.chrome_h - self.map.fit_chrome[1]).abs() > 4.0));
                     if needs_fit {
                         let w = size[0]
                             .max(520.0 * fs)
                             // Keep the total height >= the 460px floor:
                             // viewport height = (w - chrome_w) / aspect.
                             .max(
-                                ((460.0 * fs - self.map_chrome_h).max(0.0) * aspect)
-                                    + self.map_chrome_w,
+                                ((460.0 * fs - self.map.chrome_h).max(0.0) * aspect)
+                                    + self.map.chrome_w,
                             );
-                        let h = ((w - self.map_chrome_w).max(1.0) / aspect) + self.map_chrome_h;
-                        self.map_fit_slug = Some(self.map_selected.clone());
-                        self.map_fit_chrome = [self.map_chrome_w, self.map_chrome_h];
+                        let h = ((w - self.map.chrome_w).max(1.0) / aspect) + self.map.chrome_h;
+                        self.map.fit_slug = Some(self.map.selected.clone());
+                        self.map.fit_chrome = [self.map.chrome_w, self.map.chrome_h];
                         ([w, h], Condition::Always)
                     } else {
                         (size, Condition::FirstUseEver)
@@ -1965,12 +2028,12 @@ impl App {
         // font's built-in glyphs read too small).
         // Sidebar anchors to the Map window's right edge.
         if kind == ViewKind::MapSidebar {
-            if let Some(m) = self.map_window_rect {
+            if let Some(m) = self.map.window_rect {
                 pos[0] = (m.x as f32 + m.width as f32).min((disp[0] - 80.0).max(0.0));
                 pos[1] = m.y as f32;
             }
         }
-        let pos_cond = if kind == ViewKind::MapSidebar && self.map_window_rect.is_some() {
+        let pos_cond = if kind == ViewKind::MapSidebar && self.map.window_rect.is_some() {
             Condition::Always
         } else {
             Condition::FirstUseEver
@@ -2032,10 +2095,10 @@ impl App {
                 ViewKind::Teach => self.teach(ui, gl, images),
                 ViewKind::Settings => self.settings(ui, gl, images),
                 ViewKind::Debug => self.debug(ui, gl, images),
-                ViewKind::Detail => match self.selected {
+                ViewKind::Detail => match self.search_state.selected {
                     Some(index) => {
                         if small_btn(ui, "Close") {
-                            self.selected = None;
+                            self.search_state.selected = None;
                         }
                         self.detail(ui, index, gl, images)
                     }
@@ -2116,7 +2179,7 @@ impl App {
                 } else {
                     None
                 };
-                let ver_w = ui.calc_text_size(&version_label())[0];
+                let ver_w = ui.calc_text_size(version_label())[0];
                 let upd_x = wp[0] + ws[0] - ver_w - 40.0;
                 let upd_hovered = kind == ViewKind::Launcher
                     && matches!(
@@ -2333,7 +2396,7 @@ impl App {
             };
         });
         if kind == ViewKind::Map {
-            self.map_window_rect = Some(rect);
+            self.map.window_rect = Some(rect);
         }
         if pin_requested {
             let pinned = self.view_pinned(kind);
@@ -2360,14 +2423,14 @@ impl App {
         }
         if close_requested {
             if kind == ViewKind::Detail {
-                self.selected = None;
+                self.search_state.selected = None;
             } else {
                 self.set_view_open(kind, false);
             }
         }
         self.ui_rects.push((kind, rect));
         if kind == ViewKind::Map {
-            self.map_last_size = [rect.width as f32, rect.height as f32];
+            self.map.last_size = [rect.width as f32, rect.height as f32];
         }
         if kind == ViewKind::Launcher {
             self.launcher_last_size = [rect.width as f32, rect.height as f32];
@@ -2419,1804 +2482,6 @@ impl App {
         })
     }
 
-    fn launcher_content(&mut self, ui: &Ui, _gl: &glow::Context, _images: &mut UiImages) {
-        if let Some(error) = &self.startup_error {
-            ui.text_colored([1.0, 0.35, 0.28, 1.0], error);
-            ui.separator();
-        }
-        // Window toggles as a two-column button grid; open windows
-        // get the accent fill. Teach carries its inbox count.
-        // (Debug lives on the smaller row with Exit below.)
-        let theme = self.theme();
-        let teach_count = self.learn.inbox().len();
-        let gap = ui.clone_style().item_spacing[0];
-        let bw = ((ui.content_region_avail()[0] - gap) / 2.0).max(60.0);
-        let grid_kinds = [
-            ViewKind::Search,
-            ViewKind::Quests,
-            ViewKind::Keep,
-            ViewKind::Map,
-            ViewKind::Teach,
-            ViewKind::Settings,
-        ];
-        for (i, kind) in grid_kinds.iter().enumerate() {
-            let open = self.view_open(*kind);
-            let suffix = if *kind == ViewKind::Teach && teach_count > 0 {
-                format!(" ({teach_count})")
-            } else {
-                String::new()
-            };
-            let label = format!("{} {}{}", kind.glyph(), kind.title(), suffix);
-            let _c = ui.push_style_color(
-                StyleColor::Button,
-                if open {
-                    theme.button_open
-                } else {
-                    [0.13, 0.16, 0.20, 1.0]
-                },
-            );
-            let _c2 = ui.push_style_color(StyleColor::ButtonActive, theme.button_active);
-            let _c3 = ui.push_style_color(StyleColor::ButtonHovered, theme.button_hovered);
-            let _align = ui.push_style_var(StyleVar::ButtonTextAlign([0.08, 0.5]));
-            if ui.button_with_size(label, [bw, 30.0]) {
-                self.set_view_open(*kind, !open);
-                if *kind == ViewKind::Map && !open {
-                    self.set_view_open(ViewKind::MapSidebar, true);
-                }
-            }
-            if i % 2 == 0 && i + 1 < grid_kinds.len() {
-                ui.same_line_with_spacing(0.0, gap);
-            }
-        }
-        if self.selected.is_some() {
-            if small_btn(ui, "Close detail") {
-                self.selected = None;
-            }
-        }
-        // Debug + Exit share a compact row under the grid.
-        {
-            let debug_open = self.view_open(ViewKind::Debug);
-            let _c = ui.push_style_color(
-                StyleColor::Button,
-                if debug_open {
-                    theme.button_open
-                } else {
-                    [0.13, 0.16, 0.20, 1.0]
-                },
-            );
-            let _c2 = ui.push_style_color(StyleColor::ButtonActive, theme.button_active);
-            let _c3 = ui.push_style_color(StyleColor::ButtonHovered, theme.button_hovered);
-            let _align = ui.push_style_var(StyleVar::ButtonTextAlign([0.08, 0.5]));
-            if ui.button_with_size(format!("{} Debug", ViewKind::Debug.glyph()), [bw, 26.0]) {
-                self.toggle_view(ViewKind::Debug);
-            }
-            ui.same_line_with_spacing(0.0, gap);
-            let _c4 = ui.push_style_color(StyleColor::ButtonHovered, [0.45, 0.18, 0.15, 1.0]);
-            if ui.button_with_size(format!("\u{f52a} Exit overlay"), [bw, 26.0]) {
-                self.quit_requested = true;
-            }
-        }
-        // (Version lives in the title bar, drawn in view_window.)
-    }
-
-    fn search(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
-        ui.input_text("##search-query", &mut self.query)
-            .hint("Items, creatures, NPCs, quests...")
-            .build();
-
-        if let Some(db) = &self.db {
-            let current = self.active_section.as_deref().unwrap_or("All categories");
-            ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
-            if let Some(combo) = ui.begin_combo("##category", current) {
-                if ui
-                    .selectable_config("All categories")
-                    .selected(self.active_section.is_none())
-                    .build()
-                {
-                    self.active_section = None;
-                }
-                for section in &db.section_names {
-                    let selected = self.active_section.as_deref() == Some(section.as_str());
-                    if ui.selectable_config(section).selected(selected).build() {
-                        self.active_section = Some(section.clone());
-                    }
-                }
-                drop(combo);
-            }
-        }
-        ui.separator();
-
-        let Some(db) = &self.db else {
-            ui.text_disabled("No game data loaded.");
-            return;
-        };
-        let hits = db.search(&self.query, self.active_section.as_deref(), 200);
-        if self.query.trim().is_empty() && self.active_section.is_none() {
-            ui.text_disabled("Type a name or choose a category to search the local game database.");
-        } else if hits.is_empty() {
-            ui.text_disabled("No matching entries.");
-        } else {
-            ui.text_disabled(format!("{} results (up to 200)", hits.len()));
-            let mut selected = None;
-            ui.child_window("search-results")
-                .size([0.0, 0.0])
-                .child_flags(imgui::ChildFlags::BORDERS)
-                .build(|| {
-                    for index in hits {
-                        let r = &db.records[index];
-                        if let Some(texture) = r
-                            .image
-                            .as_deref()
-                            .and_then(|path| images.get(gl, &self.data_dir, path, 64))
-                        {
-                            Image::new(texture, [32.0, 32.0]).build(ui);
-                            ui.same_line();
-                        }
-                        let rarity = r
-                            .rarity
-                            .as_deref()
-                            .map(|s| format!(" · {s}"))
-                            .unwrap_or_default();
-                        if ui
-                            .selectable_config(format!(
-                                "{}  —  {}{}##search-{index}",
-                                r.title, r.section, rarity
-                            ))
-                            .build()
-                        {
-                            selected = Some(index);
-                        }
-                    }
-                });
-            if let Some(index) = selected {
-                self.selected = Some(index);
-            }
-        }
-    }
-
-    fn detail(&mut self, ui: &Ui, index: usize, gl: &glow::Context, images: &mut UiImages) {
-        let Some(db) = self.db.clone() else {
-            return;
-        };
-        let Some(record) = db.records.get(index) else {
-            self.selected = None;
-            return;
-        };
-        let record = record.clone();
-        if ui.button("< Back") {
-            self.selected = None;
-            return;
-        }
-        ui.same_line();
-        ui.text_disabled(format!("{} / {}", record.section, record.id));
-        ui.separator();
-        if let Some(texture) = record
-            .image
-            .as_deref()
-            .and_then(|path| images.get(gl, &self.data_dir, path, 256))
-        {
-            Image::new(texture, [96.0, 96.0]).build(ui);
-            ui.same_line();
-        }
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], &record.title);
-        let meta = [
-            record.kind.as_deref(),
-            record.rarity.as_deref(),
-            record.record_type.as_deref(),
-            record.difficulty.as_deref(),
-            record.giver_name.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-        if !meta.is_empty() {
-            ui.text_disabled(meta);
-        }
-        if let Some(lore) = &record.lore {
-            ui.text_wrapped(lore);
-        }
-        if let Some(location) = &record.location {
-            ui.text(format!("Location: {location}"));
-        }
-        if let Some(map) = &record.map {
-            ui.text(format!("Map: {}", map.replace('-', " ")));
-        }
-        self.map_pin_bar(ui, &record);
-
-        // Quest pin toggle + derived priority (detail views have no pin
-        // bar otherwise).
-        if record.section == "quests" {
-            let pinned_ids = self.pinned_ids();
-            let pinned = pinned_ids.contains(&record.id);
-            let character = self.current_character().cloned().unwrap_or_default();
-            let all_quests: Vec<Record> = db.quests().cloned().collect();
-            let available_ids: Vec<String> =
-                progress::available_quests(&all_quests, &character.done)
-                    .iter()
-                    .map(|q| q.id.clone())
-                    .collect();
-            let standalone = record.record_type.as_deref() == Some("Standalone");
-            let priority = Self::quest_status_label(
-                &record.id,
-                &pinned_ids,
-                &available_ids,
-                &character.done,
-                standalone,
-            );
-            if ui.button(if pinned { "Unpin quest" } else { "Pin quest" }) {
-                self.toggle_pin(&record.id);
-            }
-            ui.same_line();
-            ui.text_disabled(priority);
-        }
-
-        if !record.facts.is_empty() {
-            ui.spacing();
-            ui.text_colored([0.6, 0.8, 1.0, 1.0], "Details");
-            for (key, value) in &record.facts {
-                ui.bullet_text(format!("{key}: {}", db::value_to_display(value)));
-            }
-        }
-        if !record.highlights.is_empty() {
-            ui.spacing();
-            for h in &record.highlights {
-                ui.bullet_text(h);
-            }
-        }
-
-        let mut navigate_to = None;
-        if !record.objectives.is_empty() {
-            self.ensure_map_markers();
-            ui.spacing();
-            ui.text_colored([0.6, 0.8, 1.0, 1.0], "Objectives");
-            // Staged quests (any non-Collect step): story steps unlock
-            // in list order; Collect objectives stay available always.
-            let is_collect = |o: &crate::db::QuestObjective| {
-                o.kind
-                    .as_deref()
-                    .is_some_and(|k| k.eq_ignore_ascii_case("collect"))
-            };
-            let staged =
-                record.objectives.len() > 1 && record.objectives.iter().any(|o| !is_collect(o));
-            let obj_done_keys: Vec<String> = self
-                .current_character()
-                .map(|c| c.obj_done.clone())
-                .unwrap_or_default();
-            let current_stage = if staged {
-                record.objectives.iter().position(|o| {
-                    !is_collect(o)
-                        && !o
-                            .key
-                            .as_ref()
-                            .is_some_and(|k| crate::progress::obj_done_contains(&obj_done_keys, k))
-                })
-            } else {
-                None
-            };
-            if staged {
-                ui.text_disabled(
-                    "Staged quest: story steps advance in order; collect objectives can be gathered anytime.",
-                );
-            }
-            for (i, o) in record.objectives.iter().enumerate() {
-                let done = self.current_character().is_some_and(|c| {
-                    o.key
-                        .as_ref()
-                        .is_some_and(|k| crate::progress::obj_done_contains(&c.obj_done, k))
-                });
-                let is_current = staged && current_stage == Some(i);
-                // Real checkbox instead of literal "[ ]"/"[x]" text;
-                // toggling persists locally (and unticks imported dones).
-                // Stage order is display-only: steps can be ticked in any
-                // order (branches like per-spring collect+inspect pairs
-                // are parallel in the game).
-                let mut done_now = done;
-                let changed = {
-                    let _disabled = ui.begin_disabled(o.key.is_none());
-                    ui.checkbox(format!("##objective-{i}"), &mut done_now)
-                };
-                if changed {
-                    if let (Some(character), Some(key)) =
-                        (self.prefs.character.clone(), o.key.clone())
-                    {
-                        progress::set_obj_done(&mut self.local, &character, &key, done_now);
-                        self.refresh_progress();
-                        self.save_local_progress();
-                    }
-                }
-                ui.same_line();
-                let kind_suffix = o
-                    .kind
-                    .as_deref()
-                    .map(|k| format!("  ({k})"))
-                    .unwrap_or_default();
-                if staged && !is_collect(o) {
-                    ui.text(format!(
-                        "Stage {}: {}{}{}",
-                        i + 1,
-                        o.text,
-                        kind_suffix,
-                        if is_current { " — current stage" } else { "" }
-                    ));
-                } else {
-                    ui.text(format!("{}{}", o.text, kind_suffix));
-                }
-                if let Some(best) = &o.best {
-                    let label = best.name.as_deref().unwrap_or("Best source");
-                    if let Some(href) = &best.href {
-                        if let Some((target, _)) =
-                            self.db.as_ref().and_then(|d| d.record_by_path(href))
-                        {
-                            if small_btn(ui, format!("{label}##best-{i}")) {
-                                navigate_to = Some(target);
-                            }
-                            ui.same_line();
-                        } else {
-                            ui.same_line();
-                            ui.text_disabled(label);
-                        }
-                    }
-                    if let Some(odds) = &best.odds {
-                        ui.same_line();
-                        ui.text_disabled(db::value_to_display(odds));
-                    }
-                }
-                // Per-item map controls for this objective's items:
-                // pin/unpin that item alone, or hide its pins entirely
-                // (e.g. already collected) without unpinning the quest.
-                for link in &o.items {
-                    let Some(href) = &link.href else { continue };
-                    let path = db::path_of_url(href);
-                    let Some(slug) = path
-                        .strip_prefix("/items/")
-                        .or_else(|| path.strip_prefix("/gathering/"))
-                    else {
-                        continue;
-                    };
-                    let known = self
-                        .map_markers
-                        .as_ref()
-                        .is_some_and(|d| d.items.contains_key(slug));
-                    if !known {
-                        continue;
-                    }
-                    let pin = crate::quest_markers::item_pin(slug);
-                    let pin_label = if self.map_pinned(&pin) {
-                        "Unpin item"
-                    } else {
-                        "Pin item"
-                    };
-                    if small_btn(ui, format!("{pin_label}##obj-pin-{i}-{slug}")) {
-                        self.toggle_map_pin(&pin);
-                    }
-                    if ui.is_item_hovered() {
-                        ui.tooltip_text("Toggle only this item's map pin.");
-                    }
-                    ui.same_line();
-                    let hidden = self.map_hidden(slug);
-                    let hide_label = if hidden { "Show pins" } else { "Hide pins" };
-                    if small_btn(ui, format!("{hide_label}##obj-hide-{i}-{slug}")) {
-                        self.toggle_map_hidden(slug);
-                    }
-                    if ui.is_item_hovered() {
-                        ui.tooltip_text(
-                            "Disable this item's pins everywhere (e.g. already collected).",
-                        );
-                    }
-                    let have = self.stock_for_slug(slug);
-                    if have > 0 {
-                        ui.same_line();
-                        ui.text_disabled(format!("✓ {have} carried"));
-                    } else if hidden {
-                        ui.same_line();
-                        ui.text_disabled("hidden");
-                    }
-                }
-            }
-        }
-
-        if !record.rewards.is_empty() {
-            ui.spacing();
-            ui.text_colored([0.6, 0.8, 1.0, 1.0], "Rewards");
-            for (i, row) in record.rewards.iter().enumerate() {
-                let label = format!(
-                    "{}{}",
-                    row.name,
-                    row.sub
-                        .as_deref()
-                        .map(|s| format!(" · {s}"))
-                        .unwrap_or_default()
-                );
-                if let Some(href) = &row.href {
-                    if let Some((target, _)) = self.db.as_ref().and_then(|d| d.record_by_path(href))
-                    {
-                        if small_btn(ui, format!("{label}##reward-{i}")) {
-                            navigate_to = Some(target);
-                        }
-                    } else {
-                        ui.bullet_text(label);
-                    }
-                } else {
-                    ui.bullet_text(label);
-                }
-            }
-        }
-
-        for (bi, block) in record.essentials.iter().enumerate() {
-            ui.spacing();
-            ui.text_colored([0.6, 0.8, 1.0, 1.0], &block.heading);
-            if let Some(text) = &block.text {
-                ui.text_wrapped(text);
-            }
-            for (ri, row) in block.rows.iter().enumerate() {
-                let mut label = row.title.clone();
-                if let Some(detail) = &row.detail {
-                    label.push_str(" — ");
-                    label.push_str(detail);
-                }
-                if let Some(value) = &row.value {
-                    label.push_str(" · ");
-                    label.push_str(&db::value_to_display(value));
-                }
-                // Essentials rows carry no href, but when the named
-                // record exists in the catalog (exact title match) the
-                // row links to it like the block links below.
-                let target = self.db.as_ref().and_then(|d| {
-                    d.records
-                        .iter()
-                        .position(|r| r.title.eq_ignore_ascii_case(&row.title))
-                });
-                match target {
-                    Some(target) => {
-                        if small_btn(ui, format!("{label}##ess-row-{bi}-{ri}")) {
-                            navigate_to = Some(target);
-                        }
-                    }
-                    None => ui.bullet_text(label),
-                }
-            }
-            // Block links (vendors/containers/recipes) as nav buttons,
-            // like Rewards/tab rows (previously never rendered).
-            for (li, link) in block.links.iter().enumerate() {
-                let mut label = link.name.clone();
-                if let Some(sub) = &link.sub {
-                    label.push_str(" · ");
-                    label.push_str(sub);
-                }
-                if let Some(href) = &link.href {
-                    if let Some((target, _)) = self.db.as_ref().and_then(|d| d.record_by_path(href))
-                    {
-                        if small_btn(ui, format!("{label}##ess-link-{bi}-{li}")) {
-                            navigate_to = Some(target);
-                        }
-                        continue;
-                    }
-                }
-                ui.bullet_text(label);
-            }
-        }
-
-        for (tab, groups) in &record.tabs {
-            ui.spacing();
-            ui.text_colored([0.6, 0.8, 1.0, 1.0], tab);
-            for (group, rows) in groups {
-                if !ui.collapsing_header(group, TreeNodeFlags::empty()) {
-                    continue;
-                }
-                for (i, row) in rows.iter().enumerate() {
-                    let mut label = row.name.clone();
-                    if let Some(sub) = &row.sub {
-                        label.push_str(" · ");
-                        label.push_str(sub);
-                    }
-                    if let Some(odds) = &row.odds {
-                        if let Some(s) = odds.format_text() {
-                            label.push_str(" · ");
-                            label.push_str(&s);
-                        }
-                    }
-                    if let Some(qty) = &row.qty {
-                        label.push_str(" · ");
-                        label.push_str(&db::value_to_display(qty));
-                    }
-                    if let Some(href) = &row.href {
-                        if let Some((target, _)) =
-                            self.db.as_ref().and_then(|d| d.record_by_path(href))
-                        {
-                            if small_btn(ui, format!("{label}##{tab}-{group}-{i}")) {
-                                navigate_to = Some(target);
-                            }
-                        } else {
-                            ui.bullet_text(label);
-                        }
-                    } else {
-                        ui.bullet_text(label);
-                    }
-                }
-            }
-        }
-        if let Some(target) = navigate_to {
-            self.selected = Some(target);
-        }
-    }
-
-    fn quests(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        self.character_picker(ui);
-        let syncing = matches!(
-            *self
-                .journal_sync_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-            JournalSyncUiState::Running
-        );
-        if ui.button(if syncing {
-            "Syncing..."
-        } else {
-            "Sync Journal"
-        }) {
-            self.sync_journal();
-        }
-        ui.same_line();
-        if let Some(status) = &self.journal_status {
-            ui.text_disabled(status);
-        }
-        let Some(db) = &self.db else {
-            ui.text_disabled("Game data is unavailable.");
-            return;
-        };
-        let quests: Vec<Record> = db.quests().cloned().collect();
-        let character = self.current_character().cloned().unwrap_or_default();
-        let done: HashSet<&str> = character.done.iter().map(String::as_str).collect();
-        let available: Vec<usize> = progress::available_quests(&quests, &character.done)
-            .iter()
-            .filter_map(|q| db.quests_by_id.get(&q.id).copied())
-            .collect();
-        let pinned_ids = self.pinned_ids();
-        let pinned: Vec<usize> = pinned_ids
-            .iter()
-            .filter_map(|id| db.quests_by_id.get(id).copied())
-            .filter(|&idx| !done.contains(db.records[idx].id.as_str()))
-            .collect();
-        let story_available: Vec<usize> = available
-            .iter()
-            .copied()
-            .filter(|&i| db.records[i].record_type.as_deref() != Some("Standalone"))
-            .collect();
-        let standalone_available: Vec<usize> = available
-            .iter()
-            .copied()
-            .filter(|&i| db.records[i].record_type.as_deref() == Some("Standalone"))
-            .collect();
-
-        ui.text(format!(
-            "{} of {} quests done",
-            character.done.len(),
-            quests.len()
-        ));
-        if let Some(at) = self.progress.imported_at.as_deref() {
-            ui.same_line();
-            ui.text_disabled(format!(" · updated {at}"));
-        }
-        ui.separator();
-
-        let mut actions = Vec::new();
-        let mut selected = None;
-        ui.child_window("quest-progress")
-            .size([0.0, 0.0])
-            .child_flags(imgui::ChildFlags::BORDERS)
-            .build(|| {
-                // Collapsible sections (gold = pinned, blue = the rest).
-                let pinned_open = {
-                    let _c = ui.push_style_color(StyleColor::Text, [0.96, 0.79, 0.4, 1.0]);
-                    ui.collapsing_header("Pinned##section-pinned", TreeNodeFlags::empty())
-                };
-                if pinned_open {
-                    if pinned.is_empty() {
-                        ui.text_disabled("Pin a quest to keep it at the top of this list.");
-                    } else {
-                        self.quest_rows(
-                            ui,
-                            db,
-                            gl,
-                            images,
-                            "pinned",
-                            &pinned,
-                            &pinned_ids,
-                            &mut selected,
-                            &mut actions,
-                        );
-                    }
-                }
-                ui.spacing();
-                let available_open = {
-                    let _c = ui.push_style_color(StyleColor::Text, [0.6, 0.8, 1.0, 1.0]);
-                    ui.collapsing_header(
-                        format!(
-                            "Available now ({})##section-available",
-                            story_available.len()
-                        ),
-                        TreeNodeFlags::empty(),
-                    )
-                };
-                if available_open {
-                    self.quest_rows(
-                        ui,
-                        db,
-                        gl,
-                        images,
-                        "available",
-                        &story_available,
-                        &pinned_ids,
-                        &mut selected,
-                        &mut actions,
-                    );
-                }
-                if !standalone_available.is_empty() {
-                    ui.spacing();
-                    let standalone_open = {
-                        let _c = ui.push_style_color(StyleColor::Text, [0.6, 0.8, 1.0, 1.0]);
-                        ui.collapsing_header(
-                            format!(
-                                "Standalone and repeatable ({})##section-standalone",
-                                standalone_available.len()
-                            ),
-                            TreeNodeFlags::empty(),
-                        )
-                    };
-                    if standalone_open {
-                        self.quest_rows(
-                            ui,
-                            db,
-                            gl,
-                            images,
-                            "standalone",
-                            &standalone_available,
-                            &pinned_ids,
-                            &mut selected,
-                            &mut actions,
-                        );
-                    }
-                }
-                ui.spacing();
-                let givers_open = {
-                    let _c = ui.push_style_color(StyleColor::Text, [0.6, 0.8, 1.0, 1.0]);
-                    ui.collapsing_header(
-                        "Quest giver progress##section-givers",
-                        TreeNodeFlags::empty(),
-                    )
-                };
-                if givers_open {
-                    let mut givers: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-                    for q in &quests {
-                        let name = q
-                            .giver_name
-                            .as_deref()
-                            .or(q.giver.as_deref())
-                            .unwrap_or("Unknown");
-                        let entry = givers.entry(name.to_string()).or_default();
-                        entry.1 += 1;
-                        if done.contains(q.id.as_str()) {
-                            entry.0 += 1;
-                        }
-                    }
-                    for (giver, (n_done, total)) in givers {
-                        ui.bullet_text(format!("{giver}: {n_done}/{total}"));
-                    }
-                }
-            });
-
-        for action in actions {
-            match action {
-                QuestAction::MarkDone(index) => {
-                    let id = self.db.as_ref().unwrap().records[index].id.clone();
-                    let is_done = self
-                        .current_character()
-                        .is_some_and(|c| c.done.contains(&id));
-                    if let Some(character) = &self.prefs.character {
-                        progress::set_marked(&mut self.local, character, &id, !is_done);
-                        self.refresh_progress();
-                        self.save_local_progress();
-                    }
-                }
-                QuestAction::TogglePin(index) => {
-                    let id = self.db.as_ref().unwrap().records[index].id.clone();
-                    self.toggle_pin(&id);
-                }
-            }
-        }
-        if let Some(index) = selected {
-            self.selected = Some(index);
-        }
-    }
-
-    // A row needs both the shared UI context and the per-frame action collectors.
-    #[allow(clippy::too_many_arguments)]
-    fn quest_rows(
-        &self,
-        ui: &Ui,
-        db: &Database,
-        gl: &glow::Context,
-        images: &mut UiImages,
-        section: &str,
-        rows: &[usize],
-        pinned_ids: &[String],
-        selected: &mut Option<usize>,
-        actions: &mut Vec<QuestAction>,
-    ) {
-        if rows.is_empty() {
-            ui.text_disabled("None.");
-            return;
-        }
-        for &idx in rows {
-            // The same quest can appear in several sections at once (e.g.
-            // pinned *and* available): scope every widget in the row to
-            // this section+record so their IDs can't collide (ImGui
-            // "2 visible items with conflicting ID!" warning).
-            let _row_id = ui.push_id(format!("{section}-{idx}"));
-            let q = &db.records[idx];
-            let meta = [
-                q.giver_name.as_deref().or(q.giver.as_deref()),
-                q.difficulty.as_deref(),
-                q.location.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-            if let Some(texture) = q
-                .image
-                .as_deref()
-                .and_then(|path| images.get(gl, &self.data_dir, path, 64))
-            {
-                Image::new(texture, [24.0, 24.0]).build(ui);
-                ui.same_line();
-            }
-            // The full-width selectable underlaps the row buttons.
-            // ALLOW_OVERLAP lets hit-testing fall through to the buttons
-            // submitted after it (without it, the selectable captures the
-            // mouse press and the buttons never fire — Unpin appeared
-            // dead while the row still opened the quest detail).
-            // Suppress the selection when a button fired, as a belt-and-
-            // braces guard.
-            let row_label = format!("{}##quest-{}", q.title, q.id);
-            let mut row_clicked = ui
-                .selectable_config(row_label)
-                .flags(SelectableFlags::ALLOW_OVERLAP)
-                .build();
-            if !meta.is_empty() {
-                ui.same_line();
-                ui.text_disabled(meta);
-            }
-            ui.same_line();
-            if small_btn(ui, format!("Done##done-{}", q.id)) {
-                actions.push(QuestAction::MarkDone(idx));
-                row_clicked = false;
-            }
-            ui.same_line();
-            let pin_label = if pinned_ids.contains(&q.id) {
-                "Unpin"
-            } else {
-                "Pin"
-            };
-            if small_btn(ui, format!("{pin_label}##pin-{}", q.id)) {
-                actions.push(QuestAction::TogglePin(idx));
-                row_clicked = false;
-            }
-            if row_clicked {
-                *selected = Some(idx);
-            }
-            if ui.is_item_hovered() {
-                ui.tooltip_text("Quest actions are saved locally to this character.");
-            }
-        }
-    }
-
-    fn keep_items(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        self.character_picker(ui);
-        let Some(db) = self.db.clone() else {
-            ui.text_disabled("Game data is unavailable.");
-            return;
-        };
-        let keep = self.keep_map();
-        let stock = self
-            .prefs
-            .character
-            .as_ref()
-            .and_then(|c| self.prefs.stock.get(c))
-            .cloned()
-            .unwrap_or_default();
-
-        let (mut pinned_count, mut story_count, mut repeat_count) = (0usize, 0usize, 0usize);
-        for entry in keep.values() {
-            if entry.quests.iter().any(|q| q.pinned) {
-                pinned_count += 1;
-            }
-            if entry.quests.iter().any(|q| q.group == "story") {
-                story_count += 1;
-            }
-            if entry.quests.iter().any(|q| q.group == "repeat") {
-                repeat_count += 1;
-            }
-        }
-        ui.text(format!("{} items needed by unfinished quests", keep.len()));
-        for tab in [
-            KeepTab::All,
-            KeepTab::Pinned,
-            KeepTab::Story,
-            KeepTab::Repeat,
-        ] {
-            let n = match tab {
-                KeepTab::All => keep.len(),
-                KeepTab::Pinned => pinned_count,
-                KeepTab::Story => story_count,
-                KeepTab::Repeat => repeat_count,
-            };
-            if ui
-                .selectable_config(format!("{} ({n})##keep-tab-{}", tab.name(), tab.key()))
-                .selected(self.keep_tab == tab)
-                .build()
-            {
-                self.keep_tab = tab;
-                self.prefs.set_keep_tab(tab);
-                self.save_prefs();
-            }
-            ui.same_line();
-        }
-        ui.new_line();
-        ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
-        ui.input_text("##keep-filter", &mut self.keep_query)
-            .hint("Filter by item name...")
-            .build();
-        ui.same_line();
-        if ui.checkbox("Hide complete", &mut self.keep_hide_complete) {
-            self.prefs.keep_hide_complete = self.keep_hide_complete;
-            self.save_prefs();
-        }
-        ui.separator();
-
-        // Precompute lowercased titles once: sorting/filtering with a
-        // per-comparison database lookup recomputed them O(n log n) times.
-        let mut rows: Vec<(KeepTabEntry, String)> = keep::keep_tab(&keep, self.keep_tab.key())
-            .into_iter()
-            .map(|row| {
-                let title = item_title(&db, &row.path).to_lowercase();
-                (row, title)
-            })
-            .collect();
-        rows.sort_by(|a, b| {
-            keep_rank(&a.0)
-                .cmp(&keep_rank(&b.0))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        let query = self.keep_query.trim().to_lowercase();
-        rows.retain(|(row, title)| {
-            (query.is_empty() || title.contains(&query))
-                && (!self.keep_hide_complete
-                    || stock.get(&row.path).copied().unwrap_or(0) < row.need)
-        });
-
-        let mut stock_updates = Vec::new();
-        let mut selected = None;
-        ui.child_window("items-to-keep")
-            .size([0.0, 0.0])
-            .child_flags(imgui::ChildFlags::BORDERS)
-            .build(|| {
-                if rows.is_empty() {
-                    ui.text_disabled(
-                        "No items match, or your unfinished quests don't require any items.",
-                    );
-                }
-                for (row, title) in &rows {
-                    self.keep_row(
-                        ui,
-                        &db,
-                        row,
-                        title,
-                        &stock,
-                        &mut stock_updates,
-                        &mut selected,
-                        gl,
-                        images,
-                    );
-                }
-            });
-        let stock_changed = !stock_updates.is_empty();
-        for (path, value) in stock_updates {
-            if let Some(character) = &self.prefs.character {
-                self.prefs
-                    .stock
-                    .entry(character.clone())
-                    .or_default()
-                    .insert(path, value.max(0));
-            }
-        }
-        if stock_changed {
-            self.live_badges_dirty = true;
-            self.save_prefs();
-        }
-        if let Some(index) = selected {
-            self.selected = Some(index);
-        }
-    }
-
-    // A row needs shared image access plus the stock-update and detail-selection outputs.
-    #[allow(clippy::too_many_arguments)]
-    fn keep_row(
-        &self,
-        ui: &Ui,
-        db: &Database,
-        row: &KeepTabEntry,
-        title: &str,
-        stock: &BTreeMap<String, i32>,
-        updates: &mut Vec<(String, i32)>,
-        selected: &mut Option<usize>,
-        gl: &glow::Context,
-        images: &mut UiImages,
-    ) {
-        let have = stock.get(&row.path).copied().unwrap_or(0);
-        // Same kind priority as keep::badge_map/badge_for for a single row,
-        // without building a throwaway map per row per frame.
-        let left = (row.need - have.max(0)).max(0);
-        let badge_text = if left == 0 {
-            "✓".to_string()
-        } else if row.quests.iter().any(|q| q.pinned) {
-            format!("\u{f005} {left}")
-        } else if row.quests.iter().any(|q| q.group == "story") {
-            left.to_string()
-        } else {
-            format!("R {left}")
-        };
-        if let Some(image_path) = db
-            .record_by_path(&row.path)
-            .and_then(|(_, item)| item.image.as_deref())
-        {
-            match images.get(gl, &self.data_dir, image_path, 64) {
-                Some(texture) => {
-                    Image::new(texture, [40.0, 40.0]).build(ui);
-                }
-                None => {
-                    // Thumbnail still decoding on a loader thread; reserve
-                    // the space so the row layout doesn't jump when it lands.
-                    ui.dummy([40.0, 40.0]);
-                }
-            }
-            ui.same_line();
-        }
-        ui.text_colored([0.93, 0.87, 0.7, 1.0], title);
-        if !badge_text.is_empty() {
-            ui.same_line();
-            ui.text_disabled(format!("[{badge_text}]"));
-        }
-        ui.same_line();
-        if small_btn(ui, format!("-##stock-down-{}", row.path)) {
-            updates.push((row.path.clone(), have.saturating_sub(1)));
-        }
-        ui.same_line();
-        ui.text(format!("{have}/{}", row.need));
-        ui.same_line();
-        if small_btn(ui, format!("+##stock-up-{}", row.path)) {
-            updates.push((row.path.clone(), have.saturating_add(1)));
-        }
-        ui.same_line();
-        if small_btn(ui, format!("Open##item-detail-{}", row.path)) {
-            if let Some((index, _)) = db.record_by_path(&row.path) {
-                *selected = Some(index);
-            }
-        }
-        if ui.is_item_hovered() {
-            let quests = row
-                .quests
-                .iter()
-                .map(|q| format!("{}: {}", q.title, q.qty))
-                .collect::<Vec<_>>()
-                .join("\n");
-            ui.tooltip_text(quests);
-        }
-    }
-
-    fn ensure_map_markers(&mut self) {
-        if !self.map_markers_loaded {
-            self.map_markers = crate::quest_markers::load_quest_markers(
-                &self.data_dir.join("maps").join("raw"),
-                &self.data_dir.join("db.json"),
-            );
-            self.map_markers_loaded = true;
-        }
-    }
-
-    fn map_pinned(&self, pin: &str) -> bool {
-        self.prefs.map_pins.iter().any(|p| p == pin)
-    }
-
-    fn toggle_map_pin(&mut self, pin: &str) {
-        if let Some(position) = self.prefs.map_pins.iter().position(|p| p == pin) {
-            self.prefs.map_pins.remove(position);
-        } else {
-            self.prefs.map_pins.push(pin.to_string());
-        }
-        self.save_prefs();
-        // Refresh the live config so in-game map pins follow immediately.
-        self.live_badges_dirty = true;
-    }
-
-    fn map_hidden(&self, slug: &str) -> bool {
-        self.prefs.map_hidden.iter().any(|s| s == slug)
-    }
-
-    /// Disable/enable an item's pins (e.g. already collected). Persisted
-    /// in `map_hidden`; applies to both the Map tab and the in-game map.
-    fn toggle_map_hidden(&mut self, slug: &str) {
-        if let Some(position) = self.prefs.map_hidden.iter().position(|s| s == slug) {
-            self.prefs.map_hidden.remove(position);
-        } else {
-            self.prefs.map_hidden.push(slug.to_string());
-        }
-        self.save_prefs();
-        self.live_badges_dirty = true;
-    }
-
-    /// Carried-stock count for an item slug (0 if unknown/not tracked).
-    fn stock_for_slug(&self, slug: &str) -> i32 {
-        let character = self.prefs.character.as_deref().unwrap_or("");
-        let path = format!("/items/{slug}");
-        self.prefs
-            .stock
-            .get(character)
-            .and_then(|m| m.get(&path))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// "Pin on map" bar for item/container detail views (mirrors upstream):
-    /// toggles this record's Map Pin and summarises where it can be found.
-    fn map_pin_bar(&mut self, ui: &Ui, record: &Record) {
-        self.ensure_map_markers();
-        let (pin, summary) = {
-            let Some(data) = &self.map_markers else {
-                return;
-            };
-            match record.section.as_str() {
-                "containers" => {
-                    let n = data
-                        .containers
-                        .get(&record.id)
-                        .map(|c| c.spots.values().map(|s| s.len()).sum::<usize>())
-                        .unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    (record.id.clone(), format!("{n} spots"))
-                }
-                "items" | "gathering" => {
-                    let Some(entry) = data.items.get(&record.id) else {
-                        return;
-                    };
-                    let n: usize = entry.spots.values().map(|s| s.len()).sum();
-                    let d = entry.drops.len();
-                    let likely = entry.drops.iter().filter(|x| x.chance >= 0.1).count();
-                    let mut parts = Vec::new();
-                    if n > 0 {
-                        parts.push(format!("{n} spots"));
-                    }
-                    if d > 0 {
-                        parts.push(format!(
-                            "in {d} container{} ({likely} at ≥ 10%)",
-                            if d == 1 { "" } else { "s" }
-                        ));
-                    }
-                    if parts.is_empty() {
-                        return;
-                    }
-                    (
-                        crate::quest_markers::item_pin(&record.id),
-                        parts.join(" · "),
-                    )
-                }
-                _ => return,
-            }
-        };
-        let label = if self.map_pinned(&pin) {
-            "Unpin from map"
-        } else {
-            "Pin on map"
-        };
-        if ui.button(label) {
-            self.toggle_map_pin(&pin);
-        }
-        // Per-item disable (e.g. already collected), for item pins.
-        if let Some(slug) = pin.strip_prefix("item:") {
-            ui.same_line();
-            let hidden = self.map_hidden(slug);
-            let hide_label = if hidden { "Show pins" } else { "Hide pins" };
-            if ui.button(hide_label) {
-                self.toggle_map_hidden(slug);
-            }
-            if ui.is_item_hovered() {
-                ui.tooltip_text(
-                    "Disable this item's pins everywhere without unpinning (useful once collected).",
-                );
-            }
-        }
-        ui.same_line();
-        ui.text_disabled(summary);
-    }
-
-    fn map(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        self.ensure_map_markers();
-        let quest_file = self
-            .data_dir
-            .join("maps")
-            .join("raw")
-            .join("expedition")
-            .join("quests.en.json");
-        let Some(markers) = &self.map_markers else {
-            ui.text_disabled("No captured quest map data found yet.");
-            ui.text_disabled(format!("Expected {}", quest_file.display()));
-            return;
-        };
-        if !markers.maps.iter().any(|map| map.slug == self.map_selected) {
-            self.map_selected = markers
-                .maps
-                .first()
-                .map(|map| map.slug.clone())
-                .unwrap_or_default();
-        }
-
-        let Some(map) = markers
-            .maps
-            .iter()
-            .find(|map| map.slug == self.map_selected)
-        else {
-            return;
-        };
-        let (map_w, map_h) = (map.w.max(1.0) as f32, map.h.max(1.0) as f32);
-        let slug = map.slug.clone();
-        let texture = map
-            .image
-            .as_deref()
-            .and_then(|path| images.get(gl, &self.data_dir, path, 4096));
-        let image_path = map.image.clone();
-        let entries = self.build_map_entries(markers, &slug);
-        // Item thumbnails next to markers at high zoom (when the
-        // show-images setting is on).
-        let show_images = self.prefs.show_marker_images && self.map_zoom >= 2.0;
-        let mut entry_tex: Vec<Option<imgui::TextureId>> = Vec::with_capacity(entries.len());
-        for e in &entries {
-            let tex = if show_images {
-                e.img
-                    .as_deref()
-                    .and_then(|p| images.get(gl, &self.data_dir, p, 96))
-            } else {
-                None
-            };
-            entry_tex.push(tex);
-        }
-
-        let avail = ui.content_region_avail();
-        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
-        // Current outer window size (before entering the child):
-        // chrome must be measured against THIS frame's size, not
-        // last frame's, or the fit alternates between two sizes.
-        let parent_size = ui.window_size();
-        // Loose (quick-mode) map: transparent child background so
-        // only the map texture shows through.
-        let _child_bg = if self.loose_map_now() {
-            Some(ui.push_style_color(StyleColor::ChildBg, [0.0, 0.0, 0.0, 0.0]))
-        } else {
-            None
-        };
-        match texture {
-            Some(texture) => {
-                ui.child_window("map-viewport")
-                    .size([avail[0], avail[1]])
-                    .scroll_bar(false)
-                    .scrollable(false)
-                    .build(|| {
-                        let avail = ui.content_region_avail();
-                        let origin = ui.cursor_screen_pos();
-                        // Chrome = this frame's outer window size
-                        // minus this viewport.
-                        if parent_size[0] > 0.0 && parent_size[1] > 0.0 {
-                            self.map_chrome_w = (parent_size[0] - avail[0]).clamp(0.0, 500.0);
-                            self.map_chrome_h = (parent_size[1] - avail[1]).clamp(0.0, 400.0);
-                        }
-                        self.draw_map_contents(
-                            ui,
-                            texture,
-                            &entries,
-                            &entry_tex,
-                            map_w,
-                            map_h,
-                            origin,
-                            avail,
-                            true,
-                            self.map_alpha(),
-                        );
-                    });
-            }
-            None if image_path
-                .as_deref()
-                .is_some_and(|path| images.is_pending(&self.data_dir, path, 4096)) =>
-            {
-                // Loading spinner: eight dots pulsing around a circle
-                // (this imgui version has no arc primitive), with a
-                // label beneath.
-                let origin = ui.cursor_screen_pos();
-                let center = [origin[0] + avail[0] / 2.0, origin[1] + avail[1] / 2.0];
-                let radius = 13.0 * fs;
-                self.map_spinner_t += ui.io().delta_time;
-                let t = self.map_spinner_t;
-                let dl = ui.get_window_draw_list();
-                for i in 0..8 {
-                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                    let pulse = 0.5 + 0.5 * (t * 4.0 - a).cos();
-                    let alpha = 0.15 + 0.85 * pulse;
-                    let p = [center[0] + a.cos() * radius, center[1] + a.sin() * radius];
-                    dl.add_circle(p, 2.4 * fs, [0.85, 0.85, 0.85, alpha])
-                        .filled(true)
-                        .build();
-                }
-                let label = "Loading map…";
-                let ts = ui.calc_text_size(label);
-                dl.add_text(
-                    [center[0] - ts[0] / 2.0, center[1] + radius + 8.0],
-                    [0.7, 0.7, 0.7, 1.0],
-                    label,
-                );
-            }
-            None => {
-                ui.text_disabled("Map image isn't in data/images yet.");
-            }
-        }
-    }
-
-    /// Map sidebar contents (own window growing on the right side
-    /// of the Map window, toggled from its header button):
-    /// selector/zoom, marker layers + size, legend of current
-    /// pins, and the Minimap settings/keybind (duplicated from
-    /// Settings).
-    fn map_sidebar(&mut self, ui: &Ui, _gl: &glow::Context, _images: &mut UiImages) {
-        self.ensure_map_markers();
-        let map_list: Vec<(String, String)> = self
-            .map_markers
-            .as_ref()
-            .map(|markers| {
-                markers
-                    .maps
-                    .iter()
-                    .map(|map| (map.slug.clone(), map.name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let map_name = map_list
-            .iter()
-            .find(|(slug, _)| slug == &self.map_selected)
-            .map(|(_, name)| name.clone())
-            .unwrap_or_else(|| "No map selected".to_string());
-        if map_list.is_empty() {
-            ui.text_disabled("No captured quest map data found yet.");
-            return;
-        }
-
-        ui.text_colored(self.theme().heading, "Map");
-        let _iw = ui.push_item_width((ui.content_region_avail()[0] - 20.0).max(60.0));
-        if let Some(combo) = ui.begin_combo("##map-select", &map_name) {
-            for (slug, name) in &map_list {
-                if ui
-                    .selectable_config(name)
-                    .selected(slug == &self.map_selected)
-                    .build()
-                {
-                    self.map_selected = slug.clone();
-                    self.map_zoom = 1.0;
-                    self.map_pan = [0.0, 0.0];
-                }
-            }
-            drop(combo);
-        }
-        drop(_iw);
-        ui.spacing();
-        if small_btn(ui, "-##map-zoom-out") {
-            self.map_zoom = (self.map_zoom / 1.25).clamp(1.0, 8.0);
-        }
-        ui.same_line();
-        ui.text(format!("{:.0}%", self.map_zoom * 100.0));
-        ui.same_line();
-        if small_btn(ui, "+##map-zoom-in") {
-            self.map_zoom = (self.map_zoom * 1.25).clamp(1.0, 8.0);
-        }
-        ui.same_line();
-        if small_btn(ui, "Fit##map-zoom-fit") {
-            self.map_zoom = 1.0;
-            self.map_pan = [0.0, 0.0];
-        }
-        ui.separator();
-        ui.text_colored(self.theme().heading, "Markers");
-        let mut show_quest = self.prefs.show_quest_markers;
-        if ui.checkbox("Quest steps", &mut show_quest) {
-            self.prefs.show_quest_markers = show_quest;
-            self.save_prefs();
-        }
-        let mut show_pins = self.prefs.show_gold_pins;
-        if ui.checkbox("Gold pins", &mut show_pins) {
-            self.prefs.show_gold_pins = show_pins;
-            self.save_prefs();
-        }
-        let mut show_images_sb = self.prefs.show_marker_images;
-        if ui.checkbox("Item images", &mut show_images_sb) {
-            self.prefs.show_marker_images = show_images_sb;
-            self.live_badges_dirty = true;
-            self.save_prefs();
-        }
-        let mut show_legends = self.prefs.show_legends;
-        if ui.checkbox("Legends", &mut show_legends) {
-            self.prefs.show_legends = show_legends;
-            self.save_prefs();
-        }
-        let mut marker_size = self.prefs.marker_size.clamp(0.5, 2.5);
-        if ui
-            .slider_config("Marker size", 0.5, 2.5)
-            .display_format("%.1f")
-            .build(&mut marker_size)
-        {
-            self.prefs.marker_size = snap_to(marker_size, 0.1);
-            self.save_prefs();
-        }
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "●");
-        ui.same_line_with_spacing(0.0, 3.0);
-        ui.text("Map Pin");
-        ui.text_colored(crate::quest_markers::PALETTE[0], "●");
-        ui.same_line_with_spacing(0.0, 3.0);
-        ui.text("Quest step");
-        ui.text_colored([0.52, 0.52, 0.55, 1.0], "●");
-        ui.same_line_with_spacing(0.0, 3.0);
-        ui.text("Next stage");
-        ui.separator();
-        ui.text_colored(self.theme().heading, "Quests");
-        let quest_rows: Vec<(usize, String, String)> = {
-            let character = self.current_character().cloned().unwrap_or_default();
-            let numbered = crate::quest_markers::active_quests(
-                self.map_markers.as_ref(),
-                &self.pinned_ids(),
-                &character.tracked,
-                &character.done,
-            );
-            numbered
-                .iter()
-                .map(|q| {
-                    let title = self
-                        .map_markers
-                        .as_ref()
-                        .and_then(|m| m.quests.get(&q.slug))
-                        .map(|info| info.title.clone())
-                        .unwrap_or_else(|| q.slug.clone());
-                    (q.n, q.slug.clone(), title)
-                })
-                .collect()
-        };
-        if quest_rows.is_empty() {
-            ui.text_disabled("No active quests — pin or track quests to show them here.");
-        }
-        for (n, slug, title) in &quest_rows {
-            let mut shown = !self.prefs.hidden_quests.contains(slug);
-            if ui.checkbox(format!("{n}. {title}"), &mut shown) {
-                if shown {
-                    self.prefs.hidden_quests.retain(|k| k != slug);
-                } else {
-                    self.prefs.hidden_quests.push(slug.clone());
-                }
-                self.save_prefs();
-            }
-        }
-
-        ui.separator();
-        ui.text_colored(self.theme().heading, "Pins");
-        // Editable pin list: ✕ removes, search below adds (items and
-        // containers from the marker data). Mutations apply after the
-        // markers borrow ends.
-        let mut remove_idx: Option<usize> = None;
-        let mut add_pin: Option<String> = None;
-        if let Some(markers) = &self.map_markers {
-            for (idx, pin) in self.prefs.map_pins.iter().enumerate() {
-                if let Some(info) = crate::quest_markers::pin_info(markers, pin) {
-                    let spots = crate::quest_markers::pin_spots(
-                        markers,
-                        &self.map_selected,
-                        pin,
-                        0.0,
-                    )
-                    .len();
-                    if small_btn(ui, format!("✕##pin-remove-{idx}")) {
-                        remove_idx = Some(idx);
-                    }
-                    ui.same_line_with_spacing(0.0, 3.0);
-                    ui.text_colored([0.96, 0.79, 0.4, 1.0], "●");
-                    ui.same_line_with_spacing(0.0, 3.0);
-                    if spots > 0 {
-                        ui.text(format!("{} ({spots})", info.label));
-                    } else {
-                        ui.text(&info.label);
-                    }
-                }
-            }
-            if self.prefs.map_pins.is_empty() {
-                ui.text_disabled("No pins yet — search below to add one.");
-            }
-            ui.spacing();
-            ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
-            ui.input_text("##pin-filter", &mut self.map_pin_query)
-                .hint("Search items/containers to pin…")
-                .build();
-            let query = self.map_pin_query.trim().to_lowercase();
-            if !query.is_empty() {
-                let mut shown = 0usize;
-                for (slug, entry) in &markers.items {
-                    if shown >= 6 {
-                        break;
-                    }
-                    let pin = crate::quest_markers::item_pin(slug);
-                    if self.prefs.map_pins.contains(&pin) {
-                        continue;
-                    }
-                    if entry.label.to_lowercase().contains(&query) {
-                        if small_btn(ui, format!("Pin##pin-add-{pin}")) {
-                            add_pin = Some(pin.clone());
-                        }
-                        ui.same_line_with_spacing(0.0, 3.0);
-                        ui.text(&entry.label);
-                        shown += 1;
-                    }
-                }
-                for (ns, container) in &markers.containers {
-                    if shown >= 12 {
-                        break;
-                    }
-                    if self.prefs.map_pins.contains(ns) {
-                        continue;
-                    }
-                    if container.label.to_lowercase().contains(&query) {
-                        if small_btn(ui, format!("Pin##pin-add-{ns}")) {
-                            add_pin = Some(ns.clone());
-                        }
-                        ui.same_line_with_spacing(0.0, 3.0);
-                        ui.text(format!("{} (container)", container.label));
-                        shown += 1;
-                    }
-                }
-                if shown == 0 {
-                    ui.text_disabled("No matches.");
-                }
-            }
-        }
-        if let Some(idx) = remove_idx {
-            if idx < self.prefs.map_pins.len() {
-                self.prefs.map_pins.remove(idx);
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-        }
-        if let Some(pin) = add_pin {
-            if !self.prefs.map_pins.contains(&pin) {
-                self.prefs.map_pins.push(pin);
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-        }
-        ui.separator();
-        ui.text_colored(self.theme().heading, "Minimap");
-        self.quick_map_controls(ui, "##map-sidebar");
-        self.quick_hold_key_control(ui, true);
-        ui.spacing();
-        if small_btn(ui, "\u{f013} Settings##map-sidebar-settings") {
-            self.set_view_open(ViewKind::Settings, true);
-        }
-        if ui.is_item_hovered() {
-            ui.tooltip_text("Open the full Settings window.");
-        }
-    }
-
-    /// Marker entries (quest steps + pins) for a map slug, in map
-    /// coordinates, for the loose Map window (shown, pinned while
-    /// hidden, or quick-activated).
-    fn build_map_entries(
-        &self,
-        markers: &crate::quest_markers::QuestMarkersData,
-        slug: &str,
-    ) -> Vec<MapEntry> {
-        let character = self.current_character().cloned().unwrap_or_default();
-        let numbered = crate::quest_markers::active_quests(
-            Some(markers),
-            &self.pinned_ids(),
-            &character.tracked,
-            &character.done,
-        );
-        let mut entries: Vec<MapEntry> = Vec::new();
-        for group in crate::quest_markers::markers_for(
-            markers,
-            slug,
-            &numbered,
-            self.prefs.min_chance,
-            120.0,
-            &character.obj_done,
-        ) {
-            if self.prefs.hidden_quests.iter().any(|k| k == &group.quest) {
-                continue;
-            }
-            let label = crate::quest_markers::quest_group_label(markers, &group);
-            if !self.prefs.map_hidden.is_empty() {
-                if let Some(item_slug) =
-                    crate::quest_markers::quest_group_item_slug(markers, &group, &label)
-                {
-                    if self.map_hidden(&item_slug) {
-                        continue;
-                    }
-                }
-            }
-            let title = markers
-                .quests
-                .get(&group.quest)
-                .map(|q| q.title.clone())
-                .unwrap_or_else(|| group.quest.clone());
-            entries.push(MapEntry {
-                x: group.x,
-                y: group.y,
-                pin: false,
-                n: group.n,
-                dimmed: group.dimmed,
-                label: format!(
-                    "{}. {} ({}{})",
-                    group.n,
-                    title,
-                    group.how,
-                    if group.dimmed { " · next stage" } else { "" }
-                ),
-                img: crate::quest_markers::quest_group_image(markers, &group, &label),
-            });
-        }
-        for group in crate::quest_markers::pinned_for(
-            markers,
-            slug,
-            &self.prefs.map_pins,
-            self.prefs.min_chance,
-            60.0,
-        ) {
-            if let Some(item_slug) = group.pin.strip_prefix("item:") {
-                if self.map_hidden(item_slug) {
-                    continue;
-                }
-            }
-            entries.push(MapEntry {
-                x: group.x,
-                y: group.y,
-                pin: true,
-                n: 0,
-                dimmed: false,
-                label: format!(
-                    "{}\n{}",
-                    group.label,
-                    crate::quest_markers::pin_lines(&group, &markers.gathering_nodes).join("\n")
-                ),
-                img: group.img.clone(),
-            });
-        }
-        // Marker layer toggles (Map sidebar).
-        if !self.prefs.show_quest_markers || !self.prefs.show_gold_pins {
-            entries.retain(|e| {
-                (!e.pin && self.prefs.show_quest_markers)
-                    || (e.pin && self.prefs.show_gold_pins)
-            });
-        }
-        entries
-    }
-
-    /// Draws the map image + markers into the given rect.
-    /// `interactive` enables drag-pan, wheel zoom, and hover
-    /// tooltips (Map window); the pinned-map picture passes
-    /// false and just renders the current framing. `alpha` is
-    /// applied explicitly to the
-    /// image and every marker colour: ImGui's style alpha only
-    /// affects widget/style colours, never explicit draw-list
-    /// colours, so without this the picture ignores all opacity
-    /// settings.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_map_contents(
-        &mut self,
-        ui: &Ui,
-        texture: imgui::TextureId,
-        entries: &[MapEntry],
-        entry_tex: &[Option<imgui::TextureId>],
-        map_w: f32,
-        map_h: f32,
-        origin: [f32; 2],
-        avail: [f32; 2],
-        interactive: bool,
-        alpha: f32,
-    ) {
-        let fit_scale = (avail[0] / map_w).min(avail[1] / map_h);
-        let fit_size = [map_w * fit_scale, map_h * fit_scale];
-        let mouse_pos = ui.io().mouse_pos;
-        let hovered = interactive
-            && mouse_pos[0] >= origin[0]
-            && mouse_pos[0] <= origin[0] + avail[0]
-            && mouse_pos[1] >= origin[1]
-            && mouse_pos[1] <= origin[1] + avail[1];
-        if !interactive {
-            self.map_dragging = false;
-        }
-        if hovered && ui.io().mouse_down[0] {
-            self.map_dragging = true;
-        }
-        if interactive && ui.io().mouse_down[0] && self.map_dragging {
-            let delta = ui.io().mouse_delta;
-            self.map_pan[0] += delta[0];
-            self.map_pan[1] += delta[1];
-        }
-        if !ui.io().mouse_down[0] {
-            self.map_dragging = false;
-        }
-        if hovered {
-            let wheel = ui.io().mouse_wheel;
-            if wheel != 0.0 {
-                let old_zoom = self.map_zoom;
-                let new_zoom = (old_zoom * 1.15f32.powf(wheel)).clamp(1.0, 8.0);
-                if (new_zoom - old_zoom).abs() > f32::EPSILON {
-                    let rel = [mouse_pos[0] - origin[0], mouse_pos[1] - origin[1]];
-                    self.map_pan = [
-                        rel[0] - (rel[0] - self.map_pan[0]) * (new_zoom / old_zoom),
-                        rel[1] - (rel[1] - self.map_pan[1]) * (new_zoom / old_zoom),
-                    ];
-                    self.map_zoom = new_zoom;
-                }
-            }
-        }
-        let img_size = [fit_size[0] * self.map_zoom, fit_size[1] * self.map_zoom];
-        let m = self.prefs.marker_size.clamp(0.5, 2.5);
-        for axis in 0..2 {
-            self.map_pan[axis] = if img_size[axis] <= avail[axis] {
-                (avail[axis] - img_size[axis]) / 2.0
-            } else {
-                self.map_pan[axis].clamp(avail[axis] - img_size[axis], 0.0)
-            };
-        }
-        let img_min = [origin[0] + self.map_pan[0], origin[1] + self.map_pan[1]];
-        let mut hover_text: Option<String> = None;
-        {
-            let draw_list = ui.get_window_draw_list();
-            draw_list.with_clip_rect(origin, [origin[0] + avail[0], origin[1] + avail[1]], || {
-                draw_list
-                    .add_image(
-                        texture,
-                        img_min,
-                        [img_min[0] + img_size[0], img_min[1] + img_size[1]],
-                    )
-                    .col([1.0, 1.0, 1.0, alpha])
-                    .build();
-                for (e, tex) in entries.iter().zip(entry_tex.iter()) {
-                    let p = [
-                        img_min[0] + e.x as f32 / map_w * img_size[0],
-                        img_min[1] + e.y as f32 / map_h * img_size[1],
-                    ];
-                    if e.pin {
-                        draw_list
-                            .add_circle(p, 8.0 * m, [0.08, 0.08, 0.08, 0.9 * alpha])
-                            .filled(true)
-                            .build();
-                        draw_list
-                            .add_circle(p, 6.0 * m, [0.96, 0.79, 0.4, alpha])
-                            .filled(true)
-                            .build();
-                        draw_list
-                            .add_circle(p, (2.5 * m).max(1.5), [0.1, 0.1, 0.1, alpha])
-                            .filled(true)
-                            .build();
-                    } else {
-                        let (color, outline_a) = if e.dimmed {
-                            ([0.52, 0.52, 0.55, 0.5], 0.5)
-                        } else {
-                            (
-                                crate::quest_markers::PALETTE
-                                    [(e.n.max(1) - 1) % crate::quest_markers::PALETTE.len()],
-                                0.92,
-                            )
-                        };
-                        draw_list
-                            .add_circle(p, 11.5 * m, [0.08, 0.08, 0.08, outline_a * alpha])
-                            .filled(true)
-                            .build();
-                        draw_list
-                            .add_circle(p, 9.0 * m, [color[0], color[1], color[2], color[3] * alpha])
-                            .filled(true)
-                            .build();
-                        let number = e.n.to_string();
-                        let text_size = ui.calc_text_size(&number);
-                        let text_pos = [p[0] - text_size[0] / 2.0, p[1] - text_size[1] / 2.0];
-                        draw_list.add_text(
-                            [text_pos[0] + 1.0, text_pos[1] + 1.0],
-                            [0.0, 0.0, 0.0, 0.85 * alpha],
-                            &number,
-                        );
-                        draw_list.add_text(text_pos, [1.0, 1.0, 1.0, alpha], &number);
-                    }
-                    if let Some(tex) = tex {
-                        draw_list
-                            .add_rect(
-                                [p[0] + 9.0 * m, p[1] - 14.0 * m],
-                                [p[0] + 38.0 * m, p[1] + 15.0 * m],
-                                [0.08, 0.08, 0.08, 0.85 * alpha],
-                            )
-                            .rounding(4.0)
-                            .filled(true)
-                            .build();
-                        draw_list
-                            .add_image(*tex, [p[0] + 10.5 * m, p[1] - 12.5 * m], [p[0] + 36.5 * m, p[1] + 13.5 * m])
-                            .col([1.0, 1.0, 1.0, alpha])
-                            .build();
-                    }
-                    if hovered && (mouse_pos[0] - p[0]).hypot(mouse_pos[1] - p[1]) < 14.0 * m {
-                        hover_text = Some(e.label.clone());
-                    }
-                }
-            });
-        }
-        if let Some(text) = hover_text {
-            ui.tooltip_text(text);
-        }
-    }
-
-
-    /// Live video-replay preview (only populated in `HUNGER_VIDEO_REPLAY`
-    /// mode): the latest replayed frame with recognised grid cells boxed —
-    /// green for recognised items, amber for unrecognised cells.
-    fn video_preview(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        let Some(preview) = self.live.latest_preview() else {
-            return;
-        };
-        let frame_w = preview.frame.width.max(1) as f32;
-        let frame_h = preview.frame.height.max(1) as f32;
-        let Some(texture) = images.upsert_dynamic(
-            gl,
-            "video-replay",
-            preview.generation,
-            &preview.frame.data,
-            preview.frame.width as u32,
-            preview.frame.height as u32,
-        ) else {
-            return;
-        };
-        ui.separator();
-        ui.text("Video replay preview");
-        let avail_w = ui.content_region_avail()[0].max(1.0);
-        let size = [avail_w, avail_w * frame_h / frame_w];
-        let origin = ui.cursor_screen_pos();
-        Image::new(texture, size).build(ui);
-        {
-            let draw_list = ui.get_window_draw_list();
-            for cell in &preview.cells {
-                let min = [
-                    origin[0] + cell.x as f32 * size[0] / frame_w,
-                    origin[1] + cell.y as f32 * size[1] / frame_h,
-                ];
-                let max = [
-                    origin[0] + (cell.x + cell.w) as f32 * size[0] / frame_w,
-                    origin[1] + (cell.y + cell.h) as f32 * size[1] / frame_h,
-                ];
-                let color = if cell.recognised {
-                    [0.3, 1.0, 0.4, 0.9]
-                } else {
-                    [1.0, 0.85, 0.3, 0.55]
-                };
-                draw_list.add_rect(min, max, color).thickness(1.5).build();
-            }
-        }
-        let recognised = preview.cells.iter().filter(|cell| cell.recognised).count();
-        ui.text_disabled(format!(
-            "{} cells · {} recognised",
-            preview.cells.len(),
-            recognised
-        ));
-    }
 
     fn check_for_update(&mut self) {
         *self.update_state.lock().unwrap_or_else(|e| e.into_inner()) = UpdateUiState::Checking;
@@ -4332,41 +2597,6 @@ impl App {
                     ),
                 );
             }
-        }
-    }
-
-    fn playback_controls(&mut self, ui: &Ui) {
-        let state = self.live.video_playback();
-        ui.separator();
-        ui.text("Video replay controls");
-        if ui.button(if state.paused { "Resume" } else { "Pause" }) {
-            self.live.set_video_paused(!state.paused);
-        }
-        ui.same_line();
-        if ui.button("Restart") {
-            self.live.seek_video(0.0);
-        }
-        ui.same_line();
-        let mut loop_it = state.loop_it;
-        if ui.checkbox("Loop", &mut loop_it) {
-            self.live.set_video_loop(loop_it);
-        }
-        if let Some(duration) = state.duration_secs {
-            // While dragging, show the drag position instead of the live
-            // playback position, and only seek (respawning ffmpeg) on release.
-            let was_dragging = self.video_seek_drag.is_some();
-            let mut position = self
-                .video_seek_drag
-                .unwrap_or(state.position_secs)
-                .clamp(0.0, duration);
-            let _changed = ui.slider("Seek", 0.0, duration.max(0.01), &mut position);
-            if ui.is_item_active() {
-                self.video_seek_drag = Some(position);
-            } else if was_dragging {
-                self.live.seek_video(position);
-                self.video_seek_drag = None;
-            }
-            ui.text_disabled(format!("{:.1}s / {:.1}s", state.position_secs, duration));
         }
     }
 
@@ -4487,1238 +2717,6 @@ impl App {
         }
     }
 
-    /// Age label for an inbox crop from its filename timestamp
-    /// (`<now_ms>-<seq>.png`); falls back to the file name.
-    fn inbox_age_label(file: &str) -> String {
-        let Some(ts) = file
-            .split('-')
-            .next()
-            .and_then(|head| head.parse::<u128>().ok())
-        else {
-            return file.to_string();
-        };
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let age_s = now_ms.saturating_sub(ts) / 1000;
-        if age_s < 60 {
-            format!("{age_s}s ago")
-        } else if age_s < 3600 {
-            format!("{}m ago", age_s / 60)
-        } else {
-            format!("{}h ago", age_s / 3600)
-        }
-    }
-
-    /// Teach: name inbox crops of icons the matcher could not recognise
-    /// (collected live by the supervisor). Taught icons join the matcher
-    /// immediately via a reload — this is how weapons and other
-    /// render-only items (excluded from the built-in index) are learned.
-    fn teach(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        // Age out stale inbox crops (also frees their fingerprints).
-        self.learn
-            .prune_inbox(crate::vision::icon_index::INBOX_MAX_AGE);
-        ui.text_colored(self.theme().heading, "Teach icons");
-        ui.text_wrapped(
-            "Unrecognised icons land here automatically — pick a crop and name it to teach it (unnamed crops expire after 5 minutes).",
-        );
-        ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
-        ui.input_text("##teach-query", &mut self.teach_query)
-            .hint("Search items to learn an icon as...")
-            .build();
-        if !self.teach_query.is_empty() {
-            let q = self.teach_query.to_lowercase();
-            // Items first, then gathering records (most exist as both;
-            // dedupe by slug keeping the /items/ path). Shown in a
-            // capped list with the total count so partial matches do
-            // not silently hide behind the cap.
-            let mut matches: Vec<usize> = Vec::new();
-            let mut seen_slugs: HashSet<String> = HashSet::new();
-            if let Some(db) = &self.db {
-                for wanted in ["items", "gathering"] {
-                    for (idx, rec) in db.records.iter().enumerate() {
-                        if rec.section != wanted || !rec.title.to_lowercase().contains(&q) {
-                            continue;
-                        }
-                        let slug = crate::vision::icon_index::slug_of(&rec.path()).to_string();
-                        if seen_slugs.insert(slug) {
-                            matches.push(idx);
-                        }
-                    }
-                }
-            }
-            let total = matches.len();
-            let db = self.db.as_ref();
-            for &idx in matches.iter().take(16) {
-                let Some(rec) = db.and_then(|d| d.records.get(idx)) else {
-                    continue;
-                };
-                let path = rec.path();
-                let selected = self.teach_pick.as_ref().is_some_and(|(p, _)| *p == path);
-                if ui
-                    .selectable_config(format!("{}##teach-pick-{path}", rec.title))
-                    .selected(selected)
-                    .build()
-                {
-                    self.teach_pick = Some((path, rec.title.clone()));
-                }
-            }
-            if total > 16 {
-                ui.text_disabled(format!(
-                    "{total} matches — showing first 16; keep typing to narrow down."
-                ));
-            } else if total == 0 {
-                ui.text_disabled("No items match.");
-            }
-        }
-        if let Some((_, title)) = &self.teach_pick {
-            ui.text(format!("Learning as: {title}"));
-        }
-        ui.separator();
-
-        let inbox_files = self.learn.inbox();
-        let learned_files = self.learn.learned();
-        ui.child_window("teach-scroll").size([0.0, 0.0]).build(|| {
-            ui.text_colored(
-                self.theme().heading,
-                format!("To name ({})", inbox_files.len()),
-            );
-            if inbox_files.is_empty() {
-                ui.text_disabled(
-                    "Inbox is empty. Play with in-game markers on and unrecognised items (e.g. weapons in the weapon stash tab) will appear here.",
-                );
-            }
-            for (i, file) in inbox_files.iter().enumerate() {
-                let path = self.learn.dirs.inbox.join(file);
-                let key = format!("{}#96", path.display());
-                match images.get_file(gl, &path, 96, &key) {
-                    Some(tex) => {
-                        Image::new(tex, [56.0, 56.0]).build(ui);
-                    }
-                    None => {
-                        ui.dummy([56.0, 56.0]);
-                    }
-                }
-                ui.same_line();
-                ui.text(Self::inbox_age_label(file));
-                if ui.is_item_hovered() {
-                    ui.tooltip_text(file.clone());
-                }
-                ui.same_line();
-                // Hover-OCR suggestion: one-click confirmation.
-                if let Some(suggested) = self.learn.suggestion(file) {
-                    let title = match &self.db {
-                        Some(db) => db
-                            .by_path
-                            .get(&suggested)
-                            .map(|&idx| db.records[idx].title.clone())
-                            .unwrap_or_else(|| suggested.clone()),
-                        None => suggested.clone(),
-                    };
-                    ui.text_disabled(format!("Suggested: {title}"));
-                    ui.same_line();
-                    if ui.button(format!("Confirm##teach-confirm-{i}")) {
-                        if self.learn.label(file, &suggested).is_ok() {
-                            self.live.reload_index();
-                        }
-                        if self.teach_selected_file.as_deref() == Some(file.as_str()) {
-                            self.teach_selected_file = None;
-                        }
-                    }
-                    ui.same_line();
-                }
-                let selected = self.teach_selected_file.as_deref() == Some(file.as_str());
-                if ui.button(format!("{}##teach-sel-{i}", if selected { "Selected" } else { "Select" })) {
-                    self.teach_selected_file = if selected {
-                        None
-                    } else {
-                        Some(file.clone())
-                    };
-                }
-                if selected {
-                    ui.same_line();
-                    match &self.teach_pick {
-                        Some((item_path, title)) => {
-                            if ui.button(format!("Teach as {title}##teach-save-{i}")) {
-                                if self.learn.label(file, item_path).is_ok() {
-                                    self.live.reload_index();
-                                }
-                                self.teach_selected_file = None;
-                            }
-                        }
-                        None => ui.text_disabled("Pick an item above first"),
-                    }
-                    ui.same_line();
-                    if ui.button(format!("Not an item##teach-ignore-{i}")) {
-                        let _ = self.learn.ignore(file);
-                        self.teach_selected_file = None;
-                    }
-                }
-            }
-
-            ui.separator();
-            ui.text_colored(
-                self.theme().heading,
-                format!("Taught ({})", learned_files.len()),
-            );
-            // Near-duplicate learned variants of the same item
-            // (highlight/cursor/shifted crops taught before dedupe):
-            // keep the most typical crop per cluster, delete the rest.
-            let dupes = self.learn.learned_duplicate_count();
-            if dupes > 0 {
-                ui.same_line();
-                if small_btn(ui, format!("Clean up {dupes} duplicates##teach-dedup")) {
-                    if self.learn.dedup_learned() > 0 {
-                        self.live.reload_index();
-                    }
-                }
-                if ui.is_item_hovered() {
-                    ui.tooltip_text(
-                        "Removes duplicate learned crops of the same item (highlight/cursor/shifted variants), keeping the most typical one per item.",
-                    );
-                }
-            }
-            for (i, file) in learned_files.iter().enumerate() {
-                let path = self.learn.dirs.learned.join(file);
-                let key = format!("{}#96", path.display());
-                match images.get_file(gl, &path, 96, &key) {
-                    Some(tex) => {
-                        Image::new(tex, [48.0, 48.0]).build(ui);
-                    }
-                    None => {
-                        ui.dummy([48.0, 48.0]);
-                    }
-                }
-                ui.same_line();
-                let item_path = crate::vision::icon_index::learned_item_path(file);
-                let title = match (&self.db, &item_path) {
-                    (Some(db), Some(p)) => db
-                        .by_path
-                        .get(p)
-                        .map(|&idx| db.records[idx].title.clone())
-                        .unwrap_or_else(|| p.clone()),
-                    _ => item_path.clone().unwrap_or_else(|| file.clone()),
-                };
-                ui.text(title);
-                ui.same_line();
-                if ui.button(format!("Forget##teach-forget-{i}")) {
-                    if self.learn.unlearn(file).is_ok() {
-                        self.live.reload_index();
-                    }
-                }
-            }
-        });
-    }
-
-    /// Debug/diagnostics window: capture pipeline, inventory
-    /// recognition, map tracking and UI state. All values come from
-    /// the supervisor's published `DebugStats` snapshot plus App-side
-    /// state; reading them is read-only apart from the two action
-    /// buttons (index reload / open Teach).
-    fn debug(&mut self, ui: &Ui, _gl: &glow::Context, _images: &mut UiImages) {
-        let dbg = self.live.debug_stats();
-        let status = self.live_status();
-        let inbox_count = self.learn.inbox().len();
-        let learned_count = self.learn.learned().len();
-        let frame = self.live_visible_frame();
-        let theme = self.theme();
-
-        if ui.collapsing_header("Status & actions", TreeNodeFlags::DEFAULT_OPEN) {
-            // Moved from the launcher Status section.
-            let found = self.game_window_found || status.game_found;
-            ui.text_colored(
-                if found {
-                    [0.45, 0.85, 0.45, 1.0]
-                } else {
-                    [0.85, 0.55, 0.45, 1.0]
-                },
-                if found {
-                    format!("● Game window: \"{}\" found", self.prefs.window_title)
-                } else {
-                    format!("● Game window: \"{}\" not found", self.prefs.window_title)
-                },
-            );
-            let markers_on = self.prefs.in_game_markers;
-            ui.text_colored(
-                if markers_on {
-                    [0.45, 0.85, 0.45, 1.0]
-                } else {
-                    [0.65, 0.65, 0.65, 1.0]
-                },
-                if markers_on {
-                    "● Markers on"
-                } else {
-                    "● Markers off"
-                },
-            );
-            ui.same_line();
-            if small_btn(ui, if markers_on { "Turn off" } else { "Turn on" }) {
-                self.toggle_markers_bind();
-            }
-            let qmode = if self.prefs.quick_map_toggle_mode {
-                "toggle"
-            } else {
-                "hold"
-            };
-            let qkey = if self.prefs.quick_map_hold_vk == 0 {
-                "—".to_string()
-            } else {
-                crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
-            };
-            ui.text(format!("Quick map: {qkey} ({qmode})"));
-            if inbox_count > 0 {
-                ui.text(format!("Teach inbox: {inbox_count} waiting"));
-                ui.same_line();
-                // Distinct ##id: the same label in the Item
-                // recognition section below would otherwise share
-                // this button's ImGui ID (collapsing headers do not
-                // push a new ID scope for their contents).
-                if small_btn(ui, "Open Teach##open-teach-status") {
-                    self.set_view_open(ViewKind::Teach, true);
-                }
-            }
-            let syncing = matches!(
-                *self
-                    .journal_sync_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-                JournalSyncUiState::Running
-            );
-            if ui.button(if syncing {
-                "Syncing…"
-            } else {
-                "Sync Journal"
-            }) && !syncing
-            {
-                self.sync_journal();
-            }
-            if let Some(jstatus) = &self.journal_status {
-                ui.text_disabled(jstatus.clone());
-            }
-            {
-                let state = self
-                    .update_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                match &state {
-                    UpdateUiState::Available(offer) => {
-                        ui.text_colored(
-                            theme.heading,
-                            format!("Update v{} available", offer.version),
-                        );
-                        let offer = offer.clone();
-                        if ui.button("Download update") {
-                            self.download_update(&offer);
-                        }
-                    }
-                    UpdateUiState::Checking => {
-                        ui.text_disabled("Checking for updates…");
-                    }
-                    UpdateUiState::Failed(error) => {
-                        ui.text_colored([1.0, 0.55, 0.32, 1.0], format!("Update error: {error}"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if ui.collapsing_header("Pipeline", TreeNodeFlags::DEFAULT_OPEN) {
-            ui.text_wrapped(format!("Status: {}", status.message));
-            ui.text(format!(
-                "Markers: {} · supervisor running: {}",
-                if self.prefs.in_game_markers {
-                    "on"
-                } else {
-                    "off"
-                },
-                dbg.enabled
-            ));
-            ui.text(format!(
-                "Game window \"{}\": supervisor {} · title poll {}",
-                self.prefs.window_title,
-                if dbg.game_found { "found" } else { "not found" },
-                if self.game_window_found {
-                    "found"
-                } else {
-                    "not found"
-                }
-            ));
-            ui.text(format!(
-                "Frame: {}x{} · processed {} · last frame {} ago",
-                dbg.frame_width,
-                dbg.frame_height,
-                dbg.frames_processed,
-                match dbg.last_frame_age_ms {
-                    Some(ms) => format!("{ms} ms"),
-                    None => "never".to_string(),
-                }
-            ));
-            ui.text(format!(
-                "Scans: {} (relayout {}, region {}) · recogniser matched {} / reused {} / waited {}",
-                dbg.scans,
-                dbg.relayouts,
-                dbg.region_searches,
-                dbg.recogniser_matched,
-                dbg.recogniser_reused,
-                dbg.recogniser_waited
-            ));
-            ui.text(format!(
-                "Timings: scan {:.1} ms · process {:.1} ms · map {:.1} ms",
-                dbg.last_scan_ms, dbg.last_process_ms, dbg.last_map_ms
-            ));
-            if self.frame_ms_history.len() > 4 {
-                let vals: Vec<f32> = self.frame_ms_history.iter().copied().collect();
-                ui.plot_lines("##frame_ms", &vals)
-                    .overlay_text("frame ms")
-                    .graph_size([ui.content_region_avail()[0], 40.0])
-                    .scale_min(0.0)
-                    .build();
-            }
-            if self.scan_ms_history.len() > 4 {
-                let vals: Vec<f32> = self.scan_ms_history.iter().copied().collect();
-                ui.plot_lines("##scan_ms", &vals)
-                    .overlay_text("scan ms")
-                    .graph_size([ui.content_region_avail()[0], 40.0])
-                    .scale_min(0.0)
-                    .build();
-            }
-            ui.text(format!(
-                "Published frame: {} badges · {} quest markers · quick map {}",
-                frame.as_ref().map_or(0, |f| f.badges.len()),
-                frame.as_ref().map_or(0, |f| f.quests.len()),
-                if self.quick_map_active_now() {
-                    "shown"
-                } else {
-                    "off"
-                }
-            ));
-            if ui.button("Reload icon index") {
-                self.live.reload_index();
-            }
-        }
-
-        if ui.collapsing_header("Item recognition", TreeNodeFlags::DEFAULT_OPEN) {
-            ui.text(format!(
-                "Inventory screen: {} · menu box sides [{:.2}, {:.2}, {:.2}, {:.2}]",
-                if dbg.inventory_open { "open" } else { "closed" },
-                dbg.menu_sides[0],
-                dbg.menu_sides[1],
-                dbg.menu_sides[2],
-                dbg.menu_sides[3]
-            ));
-            ui.text(format!(
-                "Cells: {} item · {} shared · {} unknown · {} empty · {} pending",
-                dbg.cells_item,
-                dbg.cells_shared,
-                dbg.cells_unknown,
-                dbg.cells_empty,
-                dbg.cells_pending
-            ));
-            ui.text(format!(
-                "Badges published: {} · icon index: {} icons{}",
-                dbg.badges_published,
-                dbg.index_icons,
-                match &dbg.index_built_at {
-                    Some(built) => format!(" (built {built})"),
-                    None => String::new(),
-                }
-            ));
-            ui.text(format!(
-                "Teach: {} learned · {} in inbox · {} pending OCR · {} cells tracked for collection · {} hover-OCR attempts",
-                learned_count,
-                inbox_count,
-                dbg.pending_teach,
-                dbg.collect_tracked,
-                dbg.hover_attempted
-            ));
-            if inbox_count > 0 {
-                if small_btn(ui, "Open Teach##open-teach-recognition") {
-                    self.set_view_open(ViewKind::Teach, true);
-                }
-            }
-            // Per-cell detail for the last scan (non-empty cells).
-            let shown: Vec<_> = dbg
-                .cells
-                .iter()
-                .filter(|c| c.status != "empty")
-                .take(150)
-                .collect();
-            if shown.is_empty() {
-                ui.text_disabled("No non-empty cells in the last scan.");
-            } else {
-                ui.text_disabled(format!("Last scan cells ({} shown):", shown.len()));
-                ui.child_window("debug-cells").size([0.0, 240.0]).build(|| {
-                    for cell in &shown {
-                        let col = match cell.status.as_str() {
-                            "item" => [0.45, 0.85, 0.45, 1.0],
-                            "shared" => [0.55, 0.75, 1.0, 1.0],
-                            "unknown" => [0.96, 0.65, 0.35, 1.0],
-                            _ => [0.75, 0.75, 0.75, 1.0],
-                        };
-                        ui.text_colored(
-                            col,
-                            format!(
-                                "{} @{},{} {}x{} score {:.2} margin {:.2}",
-                                cell.status,
-                                cell.x,
-                                cell.y,
-                                cell.w,
-                                cell.h,
-                                cell.score,
-                                cell.margin
-                            ),
-                        );
-                        let what = cell.items.join(", ");
-                        let img = cell.image.clone().unwrap_or_default();
-                        if !what.is_empty() || !img.is_empty() {
-                            ui.text_wrapped(format!("  {img} {what}"));
-                        }
-                        if let Some(runner) = &cell.runner_up {
-                            if !runner.is_empty() {
-                                ui.text_disabled(format!("  runner-up: {runner}"));
-                            }
-                        }
-                    }
-                });
-            }
-        }
-
-        if ui.collapsing_header("Map tracking", TreeNodeFlags::DEFAULT_OPEN) {
-            ui.text(format!(
-                "Prepared maps loaded: {} · in-game map: {}",
-                dbg.maps_loaded,
-                if dbg.map_open { "open" } else { "closed" }
-            ));
-            match &dbg.map_slug {
-                Some(slug) => ui.text(format!(
-                    "Map: {slug} · score {:.3} · scale {:.4} · {} markers",
-                    dbg.map_score, dbg.map_scale, dbg.map_markers
-                )),
-                None => ui.text_disabled("No map identified yet."),
-            }
-            match &dbg.player_slug {
-                Some(slug) => {
-                    ui.text(format!(
-                        "Player ({slug}): {:.0}, {:.0} · candidate pending: {} · marker {} · detect {} ago",
-                        dbg.player_x,
-                        dbg.player_y,
-                        if dbg.player_candidate {
-                            "yes"
-                        } else {
-                            "no"
-                        },
-                        if dbg.player_found_recently {
-                            "seen"
-                        } else {
-                            "not seen"
-                        },
-                        match dbg.player_detect_age_ms {
-                            Some(ms) => format!("{ms} ms"),
-                            None => "never".to_string(),
-                        }
-                    ));
-                }
-                None => ui.text_disabled("Player position unknown (open the in-game map once)."),
-            }
-            ui.text(format!(
-                "Quick map: {}",
-                if dbg.quick_map_active {
-                    "active (key held / toggled on)"
-                } else {
-                    "inactive"
-                }
-            ));
-        }
-
-        if ui.collapsing_header("UI & hotkeys", TreeNodeFlags::DEFAULT_OPEN) {
-            let io = ui.io();
-            ui.text(format!(
-                "ImGui: {:.1} fps · frame {:.2} ms",
-                io.framerate.min(240.0),
-                io.delta_time * 1000.0
-            ));
-            ui.text(format!(
-                "Canvas rate: {} · capture forward: {} fps",
-                match self.prefs.canvas_fps_mode.as_str() {
-                    "60" => "fixed 60",
-                    "30" => "fixed 30",
-                    _ => "auto",
-                },
-                self.live.capture_fps()
-            ));
-            // Per-thread CPU (% of one core), sampled 1/s while
-            // Debug is open.
-            {
-                let now = Instant::now();
-                if self
-                    .thread_cpu_at
-                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
-                {
-                    let cur = crate::platform::thread_cpu_times();
-                    if let Some(prev_at) = self.thread_cpu_at {
-                        let elapsed = now.duration_since(prev_at).as_secs_f64();
-                        if elapsed > 0.0 {
-                            let prev: HashMap<u32, f64> =
-                                self.thread_cpu_prev.iter().copied().collect();
-                            let mut rows: Vec<(String, f64)> = cur
-                                .iter()
-                                .filter_map(|(tid, cpu)| {
-                                    prev.get(tid).map(|p| {
-                                        (
-                                            crate::platform::thread_name(*tid),
-                                            ((cpu - p).max(0.0) / elapsed * 100.0),
-                                        )
-                                    })
-                                })
-                                .collect();
-                            rows.sort_by(|a, b| {
-                                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                            });
-                            rows.truncate(6);
-                            self.thread_cpu_rows = rows;
-                        }
-                    }
-                    self.thread_cpu_prev = cur;
-                    self.thread_cpu_at = Some(now);
-                }
-                for (name, pct) in &self.thread_cpu_rows {
-                    ui.text(format!("{name}: {pct:.0}%"));
-                }
-            }
-            ui.text(format!(
-                "Overlay hidden: {} · canvas visible: {}",
-                if self.ui_hidden { "yes" } else { "no" },
-                if self.canvas_visible() { "yes" } else { "no" }
-            ));
-            let pinned: Vec<&str> = std::iter::once(ViewKind::Launcher)
-                .chain(ViewKind::SECONDARY)
-                .filter(|k| self.view_pinned(*k))
-                .map(|k| k.key())
-                .collect();
-            ui.text(format!(
-                "Open windows: {} · pinned: {}",
-                self.prefs.open_views.join(", "),
-                if pinned.is_empty() {
-                    "—".to_string()
-                } else {
-                    pinned.join(", ")
-                }
-            ));
-            if self.hotkey_failures.is_empty() {
-                ui.text_disabled("Hotkeys: all registered.");
-            } else {
-                for failure in &self.hotkey_failures {
-                    ui.text_colored([1.0, 0.55, 0.32, 1.0], failure.clone());
-                }
-            }
-        }
-
-        if ui.collapsing_header("Data", TreeNodeFlags::DEFAULT_OPEN) {
-            ui.text(format!(
-                "Database: {} · {} quests · {} items",
-                if self.db.is_some() {
-                    "loaded"
-                } else {
-                    "MISSING"
-                },
-                self.quest_records.len(),
-                self.item_records.len()
-            ));
-            ui.text_wrapped(format!("Data dir: {}", self.data_dir.display()));
-            ui.text(format!(
-                "Video replay mode: {}",
-                if self.video_mode { "yes" } else { "no" }
-            ));
-            if let Some(error) = &self.startup_error {
-                ui.text_colored(theme.heading, "Startup error:");
-                ui.text_wrapped(error.clone());
-            }
-        }
-
-        if ui.collapsing_header("Log", TreeNodeFlags::empty()) {
-            match crate::platform::log_file_path() {
-                Some(path) => {
-                    ui.text_wrapped(format!("Log file: {}", path.display()));
-                    if small_btn(ui, "Open log folder") {
-                        if let Some(parent) = path.parent() {
-                            let _ = crate::platform::hidden_command("explorer")
-                                .arg(parent)
-                                .spawn();
-                        }
-                    }
-                    let lines = log_tail(path, 40);
-                    if lines.is_empty() {
-                        ui.text_disabled("(log is empty)");
-                    } else {
-                        ui.child_window("debug-log").size([0.0, 180.0]).build(|| {
-                            for line in &lines {
-                                ui.text_disabled(line.clone());
-                            }
-                        });
-                    }
-                }
-                None => ui.text_disabled("File logging is unavailable."),
-            }
-        }
-    }
-
-    /// Pinned-opacity slider (shared by Panel & display and the Minimap section).
-    fn pinned_opacity_control(&mut self, ui: &Ui, id_suffix: &str) {
-        let mut pinned_opacity = self.prefs.pinned_opacity.clamp(0.05, 1.0);
-        if ui
-            .slider_config(&format!("Pinned opacity (when hidden){id_suffix}"), 0.05, 1.0)
-            .display_format("%.2f")
-            .build(&mut pinned_opacity)
-        {
-            self.prefs.pinned_opacity = snap_to(pinned_opacity, 0.05);
-            self.save_prefs();
-        }
-        if ui.is_item_hovered() {
-            ui.tooltip_text(
-                "Opacity used by pinned windows while the overlay is hidden. Pinned windows are click-through while hidden; show the overlay again to interact with them.",
-            );
-        }
-    }
-
-    /// Quick-map controls: key mode, hold/toggle key, opacity
-    /// (shared by In-game markers and the Minimap section).
-    fn quick_map_controls(&mut self, ui: &Ui, id_suffix: &str) {
-        {
-            let current_mode = if self.prefs.quick_map_toggle_mode {
-                "Toggle"
-            } else {
-                "Hold"
-            };
-            if let Some(combo) = ui.begin_combo(&format!("Quick map key mode{id_suffix}"), current_mode) {
-                for (label, toggle) in [
-                    ("Hold (while pressed)", false),
-                    ("Toggle (press to show/hide)", true),
-                ] {
-                    if ui
-                        .selectable_config(label)
-                        .selected(self.prefs.quick_map_toggle_mode == toggle)
-                        .build()
-                    {
-                        if self.prefs.quick_map_toggle_mode != toggle {
-                            self.prefs.quick_map_toggle_mode = toggle;
-                            if !toggle {
-                                self.set_view_pinned(ViewKind::Map, false);
-                            }
-                            self.bindings_dirty = true;
-                            self.live_badges_dirty = true;
-                            self.save_prefs();
-                        }
-                    }
-                }
-                drop(combo);
-            }
-            if ui.is_item_hovered() {
-                ui.tooltip_text(
-                    "Toggle mode registers the key globally with no modifiers — single keys like Tab will be intercepted system-wide while the overlay runs.",
-                );
-            }
-        }
-        ui.text_disabled("Quick map key: set it in the Key binds section.");
-        let mut quick_opacity = self.prefs.quick_map_opacity.clamp(0.05, 1.0);
-        if ui
-            .slider_config(&format!("Quick map opacity{id_suffix}"), 0.05, 1.0)
-            .display_format("%.2f")
-            .build(&mut quick_opacity)
-        {
-            self.prefs.quick_map_opacity = snap_to(quick_opacity, 0.05);
-            self.live_badges_dirty = true;
-            self.save_prefs();
-        }
-    }
-
-    fn settings(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
-        if ui.collapsing_header("Updates", TreeNodeFlags::DEFAULT_OPEN) {
-            ui.text(format!("Version {}", version_label()));
-            {
-                let state = self
-                    .update_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                match &state {
-                    UpdateUiState::Checking => ui.text_disabled("Checking for updates..."),
-                    UpdateUiState::UpToDate => ui.text_disabled("You're up to date."),
-                    UpdateUiState::Available(offer) => {
-                        let size = offer
-                            .size
-                            .map(|bytes| format!(" ({:.1} MB)", bytes as f64 / 1_000_000.0))
-                            .unwrap_or_default();
-                        ui.text(format!("Update available: v{}{size}", offer.version));
-                    }
-                    UpdateUiState::Downloading => ui.text_disabled("Downloading update..."),
-                    UpdateUiState::Ready { .. } => {
-                        ui.text_disabled("Update downloaded and verified.");
-                    }
-                    UpdateUiState::Failed(error) => {
-                        ui.text_colored([1.0, 0.55, 0.32, 1.0], error.clone());
-                    }
-                    UpdateUiState::Idle => {}
-                }
-                match &state {
-                    UpdateUiState::Available(offer) => {
-                        let offer = offer.clone();
-                        if ui.button("Download update") {
-                            self.download_update(&offer);
-                        }
-                        if let Some(page) = &offer.page {
-                            ui.same_line();
-                            let page = page.clone();
-                            if ui.button("Release page") {
-                                open_url(&page);
-                            }
-                        }
-                    }
-                    UpdateUiState::Ready { part, asset_name } => {
-                        let part = part.clone();
-                        let asset_name = asset_name.clone();
-                        if ui.button("Restart to apply update") {
-                            self.apply_update(&part, &asset_name, false);
-                        }
-                        if ui.button("Keep old & launch new") {
-                            self.apply_update(&part, &asset_name, true);
-                        }
-                        ui.text_disabled(
-                            "Both install the new version under its release file name. \
-                             Replace renames this exe to .old first; Keep old leaves \
-                             this exe untouched and runnable alongside.",
-                        );
-                    }
-                    UpdateUiState::Checking | UpdateUiState::Downloading => {}
-                    _ => {
-                        if ui.button("Check for updates") {
-                            self.check_for_update();
-                        }
-                    }
-                }
-            }
-        }
-        // Minimap settings (quick map + pinned picture): duplicated
-        // here as their own section; the same controls also live in
-        // Panel & display (pinned opacity) and In-game markers
-        // (quick map) below.
-        if ui.collapsing_header("Minimap", TreeNodeFlags::DEFAULT_OPEN) {
-            self.pinned_opacity_control(ui, "##minimap");
-            self.quick_map_controls(ui, "##minimap");
-        }
-        if ui.collapsing_header("In-game markers", TreeNodeFlags::DEFAULT_OPEN) {
-            let mut chance_pct = self.prefs.min_chance * 100.0;
-            if ui
-                .slider_config("Drop chance filter (%)", 0.0, 50.0)
-                .display_format("%.0f")
-                .build(&mut chance_pct)
-            {
-                self.prefs.min_chance = (snap_to(chance_pct as f32, 1.0) as f64 / 100.0).clamp(0.0, 0.5);
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            if ui.is_item_hovered() {
-                ui.tooltip_text(
-                    "Quest markers below this chance are hidden; items you pin explicitly always show.",
-                );
-            }
-            let mut marker_opacity = self.prefs.marker_opacity.clamp(0.2, 1.0);
-            if ui
-                .slider_config("Map marker opacity", 0.2, 1.0)
-                .display_format("%.2f")
-                .build(&mut marker_opacity)
-            {
-                self.prefs.marker_opacity = snap_to(marker_opacity, 0.05);
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-            let mut in_game_markers = self.prefs.in_game_markers;
-            if ui.checkbox("In-game item markers", &mut in_game_markers) {
-                self.set_in_game_markers(in_game_markers);
-            }
-            if self.prefs.in_game_markers {
-                let mut pinned = self.prefs.marker_pinned;
-                if ui.checkbox("\u{f005} pinned badges", &mut pinned) {
-                    self.prefs.marker_pinned = pinned;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut story = self.prefs.marker_story;
-                if ui.checkbox("Story badges", &mut story) {
-                    self.prefs.marker_story = story;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut repeat = self.prefs.marker_repeat;
-                if ui.checkbox("Repeatable badges", &mut repeat) {
-                    self.prefs.marker_repeat = repeat;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut done = self.prefs.marker_done;
-                if ui.checkbox("✓ have enough badges", &mut done) {
-                    self.prefs.marker_done = done;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut show_legends = self.prefs.show_legends;
-                if ui.checkbox("Show marker legends", &mut show_legends) {
-                    self.prefs.show_legends = show_legends;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                if self.prefs.show_legends {
-                    let current =
-                        crate::markers::LegendPosition::from_pref(&self.prefs.legend_position);
-                    if let Some(combo) = ui.begin_combo("Legend position", current.label()) {
-                        for pos in [
-                            crate::markers::LegendPosition::Default,
-                            crate::markers::LegendPosition::TopLeft,
-                            crate::markers::LegendPosition::TopRight,
-                            crate::markers::LegendPosition::BottomLeft,
-                            crate::markers::LegendPosition::BottomRight,
-                        ] {
-                            if ui
-                                .selectable_config(pos.label())
-                                .selected(pos == current)
-                                .build()
-                            {
-                                self.prefs.legend_position = pos.as_pref().to_string();
-                                self.live_badges_dirty = true;
-                                self.save_prefs();
-                            }
-                        }
-                        drop(combo);
-                    }
-                }
-                self.quick_map_controls(ui, "");
-                let mut show_marker_images = self.prefs.show_marker_images;
-                if ui.checkbox("Show item image on map markers", &mut show_marker_images) {
-                    self.prefs.show_marker_images = show_marker_images;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut show_item_prices = self.prefs.show_item_prices;
-                if ui.checkbox("Show item prices", &mut show_item_prices) {
-                    self.prefs.show_item_prices = show_item_prices;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut collect_icons = self.prefs.collect_icons;
-                if ui.checkbox("Keep unrecognised icons to teach", &mut collect_icons) {
-                    self.prefs.collect_icons = collect_icons;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                let mut hover_ocr = self.prefs.hover_ocr_teach;
-                if ui.checkbox("Read hovered item names for Teach (OCR)", &mut hover_ocr) {
-                    self.prefs.hover_ocr_teach = hover_ocr;
-                    self.live_badges_dirty = true;
-                    self.save_prefs();
-                }
-                if ui.is_item_hovered() {
-                    ui.tooltip_text(
-                    "While an inventory screen is open, hover an unrecognised item: its tooltip name is OCR-read (twice, for stability) and either taught directly on an exact read or suggested in the Teach tab. The resting icon is named once you move the cursor off it.",
-                );
-                }
-                let status = self.live_status();
-                ui.text_disabled(status.message);
-                if self.video_mode {
-                    let mut show_preview = self.prefs.video_preview;
-                    if ui.checkbox("Show video replay preview", &mut show_preview) {
-                        self.prefs.video_preview = show_preview;
-                        self.save_prefs();
-                    }
-                    if self.prefs.video_preview {
-                        self.video_preview(ui, gl, images);
-                        self.playback_controls(ui);
-                    }
-                }
-            }
-        }
-        if ui.collapsing_header("Game data", TreeNodeFlags::DEFAULT_OPEN) {
-            ui.text_disabled(format!("Data folder: {}", self.data_dir.display()));
-            if let Some(generated) = self.db.as_ref().and_then(|d| d.generated_at.as_deref()) {
-                let date = generated.split('T').next().unwrap_or(generated);
-                ui.text_disabled(format!("Game data dated {date}"));
-            }
-            ui.text("Character");
-            self.character_picker(ui);
-            if self.db.is_none() {
-                ui.text_colored(
-                    [1.0, 0.55, 0.32, 1.0],
-                    "No game data (db.json) found in this folder.",
-                );
-            }
-            let dl_state = self
-                .data_download_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let running = matches!(dl_state, DataDownloadUiState::Running { .. });
-            let _disabled = ui.begin_disabled(running);
-            if ui.button(if running {
-                "Downloading game data…"
-            } else {
-                "Download game data"
-            }) {
-                self.start_data_download();
-            }
-            drop(_disabled);
-            if ui.is_item_hovered() {
-                ui.tooltip_text(
-                    "Downloads the HungerOverlay game data (~270 MB) from GitHub into %APPDATA%\\hunger-overlay\\data. Your progress and taught icons are kept.",
-                );
-            }
-            match &dl_state {
-                DataDownloadUiState::Running { downloaded, total } => {
-                    let text = match total {
-                        Some(t) if *t > 0 => format!(
-                            "Downloading… {:.1} / {:.1} MB ({}%)",
-                            *downloaded as f64 / 1_000_000.0,
-                            *t as f64 / 1_000_000.0,
-                            (*downloaded as f64 / *t as f64 * 100.0).min(100.0) as u64,
-                        ),
-                        _ => format!("Downloading… {:.1} MB", *downloaded as f64 / 1_000_000.0),
-                    };
-                    ui.text_disabled(text);
-                }
-                DataDownloadUiState::Failed(e) => {
-                    ui.text_colored([1.0, 0.55, 0.32, 1.0], e.clone());
-                }
-                _ => {}
-            }
-        }
-
-        if ui.collapsing_header("Panel & display", TreeNodeFlags::DEFAULT_OPEN) {
-            if ui.button("\u{f52a} Exit overlay") {
-                self.quit_requested = true;
-            }
-            ui.same_line();
-            ui.text_disabled(format!(
-                "({} hides/shows unpinned windows; closing the window also exits)",
-                crate::platform::chord_name(
-                    self.prefs.toggle_overlay_mods,
-                    self.prefs.toggle_overlay_vk
-                )
-            ));
-            ui.spacing();
-            let mut opacity = self.prefs.opacity.clamp(0.3, 1.0);
-            if ui
-                .slider_config("Opacity", 0.3, 1.0)
-                .display_format("%.2f")
-                .build(&mut opacity)
-            {
-                self.set_opacity_from_ui(snap_to(opacity, 0.05));
-            }
-            self.pinned_opacity_control(ui, "");
-            if ui.checkbox("Hide completed (Items to Keep)", &mut self.keep_hide_complete) {
-                self.prefs.keep_hide_complete = self.keep_hide_complete;
-                self.save_prefs();
-            }
-            let mut font_scale = self.prefs.font_scale.clamp(0.75, 1.75);
-            if ui
-                .slider_config("Font size", 0.75, 1.75)
-                .display_format("%.2f")
-                .build(&mut font_scale)
-            {
-                self.set_font_scale(snap_to(font_scale, 0.05));
-            }
-            {
-                let current = match self.prefs.accent.as_str() {
-                    "blue" => "Blue",
-                    "green" => "Green",
-                    _ => "Brass",
-                };
-                if let Some(combo) = ui.begin_combo("Accent colour", current) {
-                    for (label, value) in [("Brass", "brass"), ("Blue", "blue"), ("Green", "green")]
-                    {
-                        if ui
-                            .selectable_config(label)
-                            .selected(self.prefs.accent == value)
-                            .build()
-                        {
-                            if self.prefs.accent != value {
-                                self.prefs.accent = value.to_string();
-                                self.save_prefs();
-                            }
-                        }
-                    }
-                    drop(combo);
-                }
-            }
-            {
-                let current = match self.prefs.canvas_fps_mode.as_str() {
-                    "60" => "Fixed 60 fps",
-                    "30" => "Fixed 30 fps",
-                    _ => "Automatic (60 interacting / 30 idle)",
-                };
-                if let Some(combo) = ui.begin_combo("Canvas frame rate", current) {
-                    for (label, value) in [
-                        ("Automatic (60 interacting / 30 idle)", "auto"),
-                        ("Fixed 60 fps", "60"),
-                        ("Fixed 30 fps", "30"),
-                    ] {
-                        if ui
-                            .selectable_config(label)
-                            .selected(self.prefs.canvas_fps_mode == value)
-                            .build()
-                        {
-                            if self.prefs.canvas_fps_mode != value {
-                                self.prefs.canvas_fps_mode = value.to_string();
-                                self.save_prefs();
-                            }
-                        }
-                    }
-                    drop(combo);
-                }
-                if ui.is_item_hovered() {
-                    ui.tooltip_text(
-                        "How often the overlay canvas repaints. Automatic drops to 30 fps when you have not touched the overlay recently; fixed rates hold that pace all the time.",
-                    );
-                }
-            }
-            {
-                let fps = self.prefs.capture_fps;
-                let current = format!("{fps} fps{}", if fps == 10 { " (recommended)" } else { "" });
-                if let Some(combo) = ui.begin_combo("Capture rate", &current) {
-                    for value in [10u32, 20, 5] {
-                        let label = format!(
-                            "{value} fps{}",
-                            if value == 10 { " (recommended)" } else { "" }
-                        );
-                        if ui
-                            .selectable_config(label)
-                            .selected(self.prefs.capture_fps == value)
-                            .build()
-                        {
-                            if self.prefs.capture_fps != value {
-                                self.prefs.capture_fps = value;
-                                self.live.set_capture_fps(value);
-                                self.save_prefs();
-                            }
-                        }
-                    }
-                    drop(combo);
-                }
-                if ui.is_item_hovered() {
-                    ui.tooltip_text(
-                        "How many captured game frames per second reach the recogniser. 10 fps matches the scan rate and is cheapest; 20 fps reacts a little sooner on the map; 5 fps is the most frugal and still tracks fine.",
-                    );
-                }
-            }
-            if ui.checkbox(
-                "Click-through (mouse passes to the game)",
-                &mut self.prefs.click_through,
-            ) {
-                self.click_through_changed = Some(self.prefs.click_through);
-                self.save_prefs();
-            }
-        }
-        self.key_binds_section(ui);
-        if ui.collapsing_header("Game window & data", TreeNodeFlags::empty()) {
-            ui.input_text("Game window title", &mut self.prefs.window_title)
-                .hint("HUNGER")
-                .build();
-            if ui.is_item_deactivated_after_edit() {
-                self.prefs.window_title = self.prefs.window_title.trim().to_string();
-                self.save_prefs();
-                if self.prefs.in_game_markers {
-                    let title = self.prefs.window_title.clone();
-                    self.live.set_window_title(&title);
-                }
-            }
-            ui.text(if self.game_window_found {
-                format!(
-                    "Found a visible window titled \\\"{}\\\".",
-                    self.prefs.window_title
-                )
-            } else {
-                format!(
-                    "No visible window titled \\\"{}\\\" found.",
-                    self.prefs.window_title
-                )
-            });
-
-            ui.separator();
-            ui.text_wrapped(format!("Game data: {}", self.data_dir.display()));
-            ui.text(format!(
-                "Catalog records: {}",
-                self.db.as_ref().map(|d| d.records.len()).unwrap_or(0)
-            ));
-            ui.text(format!(
-                "Imported site progress: {}",
-                if self.imported.is_some() {
-                    "loaded"
-                } else {
-                    "not found"
-                }
-            ));
-            ui.text(format!(
-                "Journal sync records: {}",
-                self.local.characters.len()
-            ));
-            ui.text(format!("Preferences: {}", self.prefs_path.display()));
-        }
-
-        if ui.collapsing_header("Game configuration (read-only)", TreeNodeFlags::empty()) {
-            if let Some(s) = &self.game_saves.settings {
-                ui.text(format!(
-                    "Resolution: {}x{} · Mode: {} · Language: {}",
-                    s.width.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-                    s.height
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "?".into()),
-                    game_saves::mode_name(s.fullscreen_mode).unwrap_or("unknown"),
-                    s.culture.as_deref().unwrap_or("unknown")
-                ));
-                for warning in game_saves::settings_warnings(Some(s)) {
-                    ui.text_colored([1.0, 0.55, 0.32, 1.0], warning);
-                }
-            } else {
-                ui.text_disabled(
-                    "Game settings save not found. The game files are only read, never modified.",
-                );
-            }
-        }
-    }
-
-    fn character_picker(&mut self, ui: &Ui) {
-        self.ensure_character();
-        let chars: Vec<String> = self.progress.characters.keys().cloned().collect();
-        let current = self
-            .prefs
-            .character
-            .as_deref()
-            .unwrap_or(progress::LOCAL_CHARACTER);
-        ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
-        if let Some(combo) = ui.begin_combo("##character", current) {
-            let mut selected = None;
-            for name in &chars {
-                let summary = self
-                    .progress
-                    .characters
-                    .get(name)
-                    .map(|c| c.done.len())
-                    .unwrap_or(0);
-                if ui
-                    .selectable_config(format!("{} · {summary} done", title_case(name)))
-                    .selected(name == current)
-                    .build()
-                {
-                    selected = Some(name.clone());
-                }
-            }
-            drop(combo);
-            if let Some(name) = selected {
-                self.prefs.character = Some(name);
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
-        }
-    }
-
     fn current_character(&self) -> Option<&CharacterProgress> {
         let name = self
             .prefs
@@ -5819,7 +2817,22 @@ impl App {
         self.live_badges_dirty = true;
     }
 
+    /// Mark preferences dirty; the write itself is coalesced by
+    /// `poll_live` (and flushed on quit via `flush_prefs`) so a
+    /// slider drag costs one serialize+rename, not one per frame.
     fn save_prefs(&mut self) {
+        self.prefs_pending = true;
+        self.prefs_changed_at = Some(Instant::now());
+    }
+
+    /// Write pending preferences now, if any. Called by
+    /// `poll_live` once edits settle and by the main loop on quit.
+    pub fn flush_prefs(&mut self) {
+        if !self.prefs_pending {
+            return;
+        }
+        self.prefs_pending = false;
+        self.prefs_changed_at = None;
         match write_json_atomic(&self.prefs_path, &self.prefs) {
             Ok(()) => self.dirty_message = None,
             Err(e) => self.dirty_message = Some(format!("Couldn't save preferences: {e}")),
@@ -5832,6 +2845,15 @@ impl App {
             Err(e) => self.dirty_message = Some(format!("Couldn't save progress: {e}")),
         }
     }
+}
+
+/// Whether coalesced preference writes are due: something changed
+/// and edits have settled for a short idle (slider drags fire
+/// `save_prefs` per change event; one write per drag is enough).
+fn prefs_flush_due(pending: bool, changed_at: Option<Instant>, now: Instant) -> bool {
+    pending
+        && changed_at
+            .is_some_and(|t| now.duration_since(t) >= std::time::Duration::from_millis(400))
 }
 
 fn open_url(url: &str) {
@@ -6025,6 +3047,19 @@ mod tests {
             App::quest_status_label("d", &pinned, &available, &done, false),
             "Done"
         );
+    }
+
+    #[test]
+    fn prefs_flush_due_after_idle_only() {
+        let now = Instant::now();
+        assert!(!prefs_flush_due(false, Some(now), now));
+        assert!(!prefs_flush_due(true, None, now));
+        assert!(!prefs_flush_due(true, Some(now), now));
+        assert!(prefs_flush_due(
+            true,
+            Some(now - std::time::Duration::from_millis(500)),
+            now
+        ));
     }
 
     #[test]

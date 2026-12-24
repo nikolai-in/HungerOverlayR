@@ -183,9 +183,7 @@ fn data_zip_source() -> (String, Option<String>, Option<u64>) {
 /// Best-effort total size of the download URL (HEAD via curl), for
 /// progress reporting when the release asset size is unavailable.
 fn content_length_via_head(url: &str) -> Option<u64> {
-    let out = crate::platform::hidden_command("curl.exe")
-        .args(["-sIL", "--fail", "--connect-timeout", "10", url])
-        .output()
+    let out = crate::platform::curl_output(&["-sIL", "--fail", "--connect-timeout", "10", url])
         .ok()?;
     if !out.status.success() {
         return None;
@@ -256,8 +254,17 @@ pub fn download_game_data(
     for attempt in 0..2 {
         let resume = attempt == 0
             && fs::metadata(&zip).map(|m| m.len() > 0).unwrap_or(false);
-        let mut cmd = crate::platform::hidden_command("curl.exe");
-        cmd.args(["-sSL", "--fail", "--retry", "3", "--connect-timeout", "30"]);
+        // Spawn (not curl_output) so progress can be polled from
+        // the destination file size while curl runs — see
+        // `platform::curl_command`.
+        let mut cmd = crate::platform::curl_command(&[
+            "-sSL",
+            "--fail",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "30",
+        ]);
         if resume {
             cmd.arg("-C").arg("-");
         }

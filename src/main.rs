@@ -44,6 +44,98 @@ fn set_display_size_for_window(imgui: &mut Context, window: &Window) {
     io.display_framebuffer_scale = [scale, scale];
 }
 
+/// Whether the canvas is in its interactive (60 fps) mode: a mouse
+/// button is held, or input arrived very recently (dragging,
+/// typing, scrolling). Extracted from the `AboutToWait` handler so
+/// the cadence decision is unit-testable.
+fn is_interacting(mouse_button_down: bool, since_last_input: Duration) -> bool {
+    mouse_button_down || since_last_input < Duration::from_millis(750)
+}
+
+/// How long the event loop sleeps until the next tick. Visible and
+/// dynamic: the adaptive redraw interval. Visible but static
+/// (damage tracking): wake only for polls. Hidden with the marker
+/// layer or quick map up: 10 Hz so hold/release feels responsive.
+/// Otherwise idle slowly (2 s). Pure; see the `AboutToWait` handler.
+fn redraw_delay(
+    visible: bool,
+    dynamic: bool,
+    redraw_interval: Duration,
+    marker_or_quickmap_active: bool,
+) -> Duration {
+    if visible {
+        if dynamic {
+            redraw_interval
+        } else {
+            Duration::from_millis(50)
+        }
+    } else if marker_or_quickmap_active {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
+/// Side-effecting damage checks, in evaluation order. The handler
+/// supplies them as a closure so `should_redraw` stays pure while
+/// preserving the original lazy consumption semantics: a check runs
+/// only when every cheaper/purer signal before it was false (e.g.
+/// `take_ui_dirty` is not consumed on a tick that is already dynamic
+/// from input, so the flag survives to force a repaint next tick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DamageCheck {
+    UiDirty,
+    ImageResults,
+    UpdateTagChanged,
+}
+
+/// Pure snapshot of everything the redraw decision reads except the
+/// three side-effecting checks (see `DamageCheck`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RedrawState {
+    visible: bool,
+    redraw_interval: Duration,
+    marker_or_quickmap_active: bool,
+    interacting: bool,
+    mouse_moved: bool,
+    became_visible: bool,
+    images_inflight: bool,
+    generation_changed: bool,
+    display_changed: bool,
+    always_dynamic: bool,
+    want_text_input: bool,
+}
+
+/// The full damage-tracking decision: returns `(delay, dynamic)`
+/// where `dynamic` says whether anything could have changed since
+/// the last presented canvas frame (and `delay` is how long the
+/// loop sleeps — see `redraw_delay`). The checks in `side` are
+/// consulted lazily, in `DamageCheck` declaration order, only
+/// until the first one (or an earlier pure signal) fires.
+fn should_redraw(
+    state: RedrawState,
+    mut side: impl FnMut(DamageCheck) -> bool,
+) -> (Duration, bool) {
+    let dynamic = state.interacting
+        || state.mouse_moved
+        || state.became_visible
+        || side(DamageCheck::UiDirty)
+        || side(DamageCheck::ImageResults)
+        || state.images_inflight
+        || side(DamageCheck::UpdateTagChanged)
+        || state.generation_changed
+        || state.display_changed
+        || state.always_dynamic
+        || state.want_text_input;
+    let delay = redraw_delay(
+        state.visible,
+        dynamic,
+        state.redraw_interval,
+        state.marker_or_quickmap_active,
+    );
+    (delay, dynamic)
+}
+
 fn main() {
     // Diagnostics first (the GUI subsystem drops stderr otherwise),
     // so single-instance takeover diagnostics land in the log file
@@ -126,7 +218,7 @@ fn main() {
     // event-loop thread (see spawn_marker_worker).
     let (font_rgba, font_width, font_height) = {
         let atlas = imgui.fonts().build_rgba32_texture();
-        (atlas.data.to_vec(), atlas.width as u32, atlas.height as u32)
+        (atlas.data.to_vec(), atlas.width, atlas.height)
     };
     let marker_worker_tx = spawn_marker_worker(
         marker_context,
@@ -277,8 +369,10 @@ fn main() {
                     // panel is hidden the marker layer may still be
                     // up, so stay responsive at the marker cadence;
                     // only idle slowly when neither needs updates.
-                    let interacting = imgui.io().mouse_down.iter().any(|d| *d)
-                        || last_input_at.elapsed() < Duration::from_millis(750);
+                    let interacting = is_interacting(
+                        imgui.io().mouse_down.iter().any(|d| *d),
+                        last_input_at.elapsed(),
+                    );
                     let redraw_interval =
                         Duration::from_millis(app.canvas_redraw_ms(interacting));
                     // Damage tracking: skip repainting a static
@@ -291,31 +385,36 @@ fn main() {
                     let generation = app.live_frame_generation();
                     let mouse_pos = imgui.io().mouse_pos;
                     let became_visible = app.canvas_visible() && !prev_visible;
-                    let dynamic = interacting
-                        || mouse_pos != last_mouse_pos
-                        || became_visible
-                        || app.take_ui_dirty()
-                        || images.poll_results() > 0
-                        || images.has_inflight()
-                        || app.update_tag_changed()
-                        || last_canvas_generation != Some(generation)
-                        || imgui.io().display_size != last_canvas_display
-                        || app.canvas_always_dynamic()
-                        || imgui.io().want_text_input;
-                    let delay = if visible {
-                        if dynamic {
-                            redraw_interval
-                        } else {
-                            Duration::from_millis(50)
-                        }
-                    } else if marker_visible || app.quick_map_active_now() {
-                        // Quick-map picture: poll the hold key at
-                        // 10 Hz so press/release feels responsive
-                        // even with the canvas otherwise hidden.
-                        Duration::from_millis(100)
-                    } else {
-                        Duration::from_secs(2)
-                    };
+                    // Hidden with markers/quick map up: poll at
+                    // 10 Hz so hold/release feels responsive even
+                    // with the canvas otherwise hidden (the
+                    // short-circuit keeps the hold-key poll lazy
+                    // while markers already keep the loop awake).
+                    // This is a pure poll (key state + foreground
+                    // checks), so reading it before the damage
+                    // checks below cannot change their outcomes.
+                    let marker_or_quickmap_active =
+                        marker_visible || app.quick_map_active_now();
+                    let (delay, dynamic) = should_redraw(
+                        RedrawState {
+                            visible,
+                            redraw_interval,
+                            marker_or_quickmap_active,
+                            interacting,
+                            mouse_moved: mouse_pos != last_mouse_pos,
+                            became_visible,
+                            images_inflight: images.has_inflight(),
+                            generation_changed: last_canvas_generation != Some(generation),
+                            display_changed: imgui.io().display_size != last_canvas_display,
+                            always_dynamic: app.canvas_always_dynamic(),
+                            want_text_input: imgui.io().want_text_input,
+                        },
+                        |check| match check {
+                            DamageCheck::UiDirty => app.take_ui_dirty(),
+                            DamageCheck::ImageResults => images.poll_results() > 0,
+                            DamageCheck::UpdateTagChanged => app.update_tag_changed(),
+                        },
+                    );
                     target.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
                     // Hidden panel gets no draws, so poll here too: applies
                     // dirty badge config (e.g. hotkey toggles pressed while
@@ -341,12 +440,14 @@ fn main() {
                                     "single-instance: replace requested via request file; exiting"
                                 );
                                 platform::clear_replace_request();
+                                app.flush_prefs();
                                 target.exit();
                                 return;
                             }
                         }
                     }
                     if app.take_quit_requested() {
+                        app.flush_prefs();
                         target.exit();
                         return;
                     }
@@ -638,7 +739,7 @@ fn main() {
                                 if !canvas_layer_logged {
                                     canvas_layer_logged = true;
                                     let transparent = canvas_pixels[..needed]
-                                        .chunks_exact(4)
+                                        .as_chunks::<4>().0.iter()
                                         .filter(|px| px[3] == 0)
                                         .count();
                                     eprintln!(
@@ -666,7 +767,10 @@ fn main() {
                 Event::WindowEvent {
                     event: WindowEvent::CloseRequested,
                     ..
-                } => target.exit(),
+                } => {
+                    app.flush_prefs();
+                    target.exit()
+                }
                 Event::WindowEvent {
                     event: WindowEvent::Resized(size),
                     ..
@@ -1192,12 +1296,7 @@ void main() {
 "#;
 
 fn bytes_of<T>(slice: &[T]) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts(
-            slice.as_ptr().cast::<u8>(),
-            slice.len() * std::mem::size_of::<T>(),
-        )
-    }
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
 
 /// Minimal ImGui draw-list renderer for the marker worker thread. The main
@@ -1711,7 +1810,7 @@ fn price_digits_width(ui: &imgui::Ui, price: &str) -> f32 {
     }
     let tokens_w: f32 = parts
         .iter()
-        .map(|(amount, coin)| ui.calc_text_size(&format!("{amount}{coin}"))[0])
+        .map(|(amount, coin)| ui.calc_text_size(format!("{amount}{coin}"))[0])
         .sum();
     tokens_w + 3.0 * (parts.len() - 1) as f32
 }
@@ -2274,4 +2373,157 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
     imgui.io_mut().font_global_scale = (1.0 / platform.hidpi_factor()) as f32;
 
     (platform, imgui)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redraw_delay_matrix() {
+        let interval = Duration::from_millis(16);
+        // Visible + dynamic: adaptive interval, whatever the
+        // marker layer is doing.
+        assert_eq!(redraw_delay(true, true, interval, false), interval);
+        assert_eq!(redraw_delay(true, true, interval, true), interval);
+        // Visible + static (damage tracking): poll-only cadence.
+        assert_eq!(
+            redraw_delay(true, false, interval, false),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            redraw_delay(true, false, interval, true),
+            Duration::from_millis(50)
+        );
+        // Hidden but markers/quick map up: 10 Hz responsiveness.
+        assert_eq!(
+            redraw_delay(false, true, interval, true),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            redraw_delay(false, false, interval, true),
+            Duration::from_millis(100)
+        );
+        // Hidden and idle: slow polls only.
+        assert_eq!(
+            redraw_delay(false, false, interval, false),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            redraw_delay(false, true, interval, false),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn interacting_window() {
+        assert!(is_interacting(true, Duration::from_secs(10)));
+        assert!(is_interacting(false, Duration::from_millis(749)));
+        assert!(!is_interacting(false, Duration::from_millis(750)));
+        assert!(!is_interacting(false, Duration::from_secs(10)));
+    }
+
+    fn base_state() -> RedrawState {
+        RedrawState {
+            visible: true,
+            redraw_interval: Duration::from_millis(16),
+            marker_or_quickmap_active: false,
+            interacting: false,
+            mouse_moved: false,
+            became_visible: false,
+            images_inflight: false,
+            generation_changed: false,
+            display_changed: false,
+            always_dynamic: false,
+            want_text_input: false,
+        }
+    }
+
+    #[test]
+    fn should_redraw_decision_matrix() {
+        let never = |_: DamageCheck| false;
+        // Static visible canvas: not dynamic, poll cadence.
+        let (delay, dynamic) = should_redraw(base_state(), never);
+        assert!(!dynamic);
+        assert_eq!(delay, Duration::from_millis(50));
+        // Any pure signal makes it dynamic at the redraw interval.
+        for mutate in [
+            |s: &mut RedrawState| s.interacting = true,
+            |s: &mut RedrawState| s.mouse_moved = true,
+            |s: &mut RedrawState| s.became_visible = true,
+            |s: &mut RedrawState| s.images_inflight = true,
+            |s: &mut RedrawState| s.generation_changed = true,
+            |s: &mut RedrawState| s.display_changed = true,
+            |s: &mut RedrawState| s.always_dynamic = true,
+            |s: &mut RedrawState| s.want_text_input = true,
+        ] {
+            let mut s = base_state();
+            mutate(&mut s);
+            let (delay, dynamic) = should_redraw(s, never);
+            assert!(dynamic);
+            assert_eq!(delay, Duration::from_millis(16));
+        }
+        // Hidden + idle: 2 s. Hidden + markers: 100 ms (dynamic or not).
+        let mut s = base_state();
+        s.visible = false;
+        assert_eq!(should_redraw(s, never), (Duration::from_secs(2), false));
+        s.marker_or_quickmap_active = true;
+        assert_eq!(
+            should_redraw(s, never),
+            (Duration::from_millis(100), false)
+        );
+    }
+
+    #[test]
+    fn should_redraw_side_checks_are_lazy_and_ordered() {
+        use std::cell::RefCell;
+        // Interacting: no side check runs at all (flags survive).
+        let seen = RefCell::new(Vec::new());
+        let mut s = base_state();
+        s.interacting = true;
+        let (_, dynamic) = should_redraw(s, |c| {
+            seen.borrow_mut().push(c);
+            true
+        });
+        assert!(dynamic);
+        assert!(seen.borrow().is_empty());
+        // UiDirty fires first and short-circuits the rest.
+        let seen = RefCell::new(Vec::new());
+        let (_, dynamic) = should_redraw(base_state(), |c| {
+            seen.borrow_mut().push(c);
+            c == DamageCheck::UiDirty
+        });
+        assert!(dynamic);
+        assert_eq!(*seen.borrow(), [DamageCheck::UiDirty]);
+        // All side checks false + inflight true: UiDirty and
+        // ImageResults run, UpdateTagChanged does not.
+        let seen = RefCell::new(Vec::new());
+        let mut s = base_state();
+        s.images_inflight = true;
+        let (_, dynamic) = should_redraw(s, |c| {
+            seen.borrow_mut().push(c);
+            false
+        });
+        assert!(dynamic);
+        assert_eq!(
+            *seen.borrow(),
+            [DamageCheck::UiDirty, DamageCheck::ImageResults]
+        );
+        // Nothing fires: all three run in order, result static.
+        let seen = RefCell::new(Vec::new());
+        let (delay, dynamic) = should_redraw(base_state(), |c| {
+            seen.borrow_mut().push(c);
+            false
+        });
+        assert!(!dynamic);
+        assert_eq!(delay, Duration::from_millis(50));
+        assert_eq!(
+            *seen.borrow(),
+            [
+                DamageCheck::UiDirty,
+                DamageCheck::ImageResults,
+                DamageCheck::UpdateTagChanged
+            ]
+        );
+    }
 }

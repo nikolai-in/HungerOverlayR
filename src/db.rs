@@ -263,6 +263,12 @@ pub struct Database {
     pub generated_at: Option<String>,
     pub section_names: Vec<String>,
     pub records: Vec<Record>,
+    /// Lowercased titles, parallel to `records`. Built once at load
+    /// so `search` (called every frame while the Search view is
+    /// open) does not re-lowercase every title per query. If
+    /// `records` is mutated after load the lengths diverge and
+    /// `search` falls back to computing them on the fly.
+    pub title_lower: Vec<String>,
     pub by_path: HashMap<String, usize>,
     pub quests_by_id: HashMap<String, usize>,
 }
@@ -274,7 +280,7 @@ impl Database {
     }
 
     pub fn from_json_str(json: &str) -> Option<Self> {
-        let raw: RawDatabase = serde_json::from_str(json).ok()?;
+        let mut raw: RawDatabase = serde_json::from_str(json).ok()?;
         let section_order = [
             "professions",
             "quests",
@@ -301,11 +307,14 @@ impl Database {
             }
         }
         let mut records = Vec::new();
+        let mut title_lower = Vec::new();
         let mut by_path = HashMap::new();
         let mut quests_by_id = HashMap::new();
         for sec in &section_names {
-            if let Some(list) = raw.sections.get(sec) {
-                for mut rec in list.clone() {
+            // Consume the section list instead of cloning every
+            // record just to iterate it.
+            if let Some(list) = raw.sections.remove(sec) {
+                for mut rec in list {
                     if rec.section.is_empty() {
                         rec.section = sec.clone();
                     }
@@ -317,6 +326,7 @@ impl Database {
                     if rec.section == "quests" && !rec.id.is_empty() {
                         quests_by_id.insert(rec.id.clone(), idx);
                     }
+                    title_lower.push(rec.title.to_lowercase());
                     records.push(rec);
                 }
             }
@@ -325,6 +335,7 @@ impl Database {
             generated_at: raw.generated_at,
             section_names,
             records,
+            title_lower,
             by_path,
             quests_by_id,
         })
@@ -335,28 +346,58 @@ impl Database {
         if q.is_empty() && active_section.is_none() {
             return Vec::new();
         }
-        let mut hits: Vec<(usize, usize, String)> = self
-            .records
+        // Cached lowercase titles (see `title_lower`); falls back to
+        // computing one on the fly only if `records` was mutated
+        // after load so the parallel vec no longer lines up.
+        let cached = self.title_lower.len() == self.records.len();
+        let lower_at = |idx: usize| -> std::borrow::Cow<'_, str> {
+            match self.title_lower.get(idx) {
+                Some(s) if cached => std::borrow::Cow::Borrowed(s.as_str()),
+                _ => std::borrow::Cow::Owned(self.records[idx].title.to_lowercase()),
+            }
+        };
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for (idx, r) in self.records.iter().enumerate() {
+            if !active_section.is_none_or(|s| r.section == s) {
+                continue;
+            }
+            if q.is_empty() {
+                hits.push((0, idx));
+            } else if let Some(pos) = lower_at(idx).find(&q) {
+                hits.push((pos, idx));
+            }
+        }
+        if limit == 0 {
+            return Vec::new();
+        }
+        // Ordering: match position, then title. The record index is
+        // the final tie-break, which reproduces the previous stable
+        // sort exactly (hits are collected in record order).
+        let cmp = |a: &(usize, usize), b: &(usize, usize)| {
+            a.0.cmp(&b.0)
+                .then_with(|| lower_at(a.1).cmp(&lower_at(b.1)))
+                .then_with(|| a.1.cmp(&b.1))
+        };
+        // Callers only ever display `limit` hits, so when there are
+        // more, partition the top `limit` out first (O(n)) instead
+        // of sorting every hit (O(n log n)) just to truncate.
+        if hits.len() > limit {
+            hits.select_nth_unstable_by(limit - 1, |a, b| cmp(a, b));
+            hits.truncate(limit);
+        }
+        hits.sort_by(|a, b| cmp(a, b));
+        hits.into_iter().map(|(_, idx)| idx).collect()
+    }
+
+    /// Indices into `records` for one section, in record order.
+    /// Lets callers work with a section's records through the
+    /// shared database instead of cloning them into side vecs.
+    pub fn section_indices(&self, section: &str) -> Vec<usize> {
+        self.records
             .iter()
             .enumerate()
-            .filter(|(_, r)| {
-                active_section.is_none_or(|s| r.section == s)
-                    && (q.is_empty() || r.title.to_lowercase().contains(&q))
-            })
-            .map(|(idx, r)| {
-                let lower = r.title.to_lowercase();
-                let pos = if q.is_empty() {
-                    0
-                } else {
-                    lower.find(&q).unwrap_or(usize::MAX)
-                };
-                (idx, pos, lower)
-            })
-            .collect();
-        hits.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-        hits.into_iter()
-            .take(limit)
-            .map(|(idx, _, _)| idx)
+            .filter(|(_, r)| r.section == section)
+            .map(|(idx, _)| idx)
             .collect()
     }
 

@@ -88,22 +88,47 @@ fn distance(a: &str, b: &str) -> usize {
     prev[b_bytes.len()]
 }
 
-pub fn similarity(a: &str, b: &str) -> f64 {
-    let x = norm(a);
-    let y = norm(b);
+/// Similarity of two already-normalized strings (see `norm`).
+/// `similarity` is the normalizing wrapper; hot loops that compare
+/// one line against many titles/givers use this directly so each
+/// string is normalized once, not once per comparison.
+fn similarity_normed(x: &str, y: &str) -> f64 {
     if x.is_empty() || y.is_empty() {
         return 0.0;
     }
     let max_len = x.len().max(y.len()) as f64;
-    1.0 - (distance(&x, &y) as f64 / max_len)
+    1.0 - (distance(x, y) as f64 / max_len)
+}
+
+pub fn similarity(a: &str, b: &str) -> f64 {
+    similarity_normed(&norm(a), &norm(b))
+}
+
+/// Whether `similarity_normed(x, y)` could reach `min`. The edit
+/// distance is at least the length difference, so similarity is at
+/// most `1 - len_diff/max_len`; when that bound is below `min` the
+/// full distance computation cannot change the outcome. The +1
+/// margin keeps the prune safely away from float boundary cases.
+fn could_reach(x: &str, y: &str, min: f64) -> bool {
+    let max_len = x.len().max(y.len());
+    if max_len == 0 {
+        return min <= 0.0;
+    }
+    let len_diff = x.len().abs_diff(y.len()) as f64;
+    len_diff <= (1.0 - min) * max_len as f64 + 1.0
 }
 
 pub fn journal_heading(lines: &[OcrLine]) -> Option<&'static str> {
+    let headings = [
+        ("active", norm("Active Quests")),
+        ("done", norm("Completed Quests")),
+    ];
     let mut best: Option<&'static str> = None;
     let mut score = HEADING_MIN;
     for l in lines {
-        for (kind, text) in [("active", "Active Quests"), ("done", "Completed Quests")] {
-            let s = similarity(&l.text, text);
+        let line_norm = norm(&l.text);
+        for (kind, text_norm) in &headings {
+            let s = similarity_normed(&line_norm, text_norm);
             if s >= score {
                 best = Some(kind);
                 score = s;
@@ -117,17 +142,25 @@ fn giver_label(q: &Record) -> &str {
     q.giver_name.as_deref().or(q.giver.as_deref()).unwrap_or("")
 }
 
-fn is_giver_line(text: &str, quests: &[Record]) -> bool {
-    quests
-        .iter()
-        .any(|q| similarity(text, giver_label(q)) >= GIVER_MIN)
-}
-
 pub fn match_journal(
     lines: &[OcrLine],
     quests: &[Record],
     known: Option<&HashSet<String>>,
 ) -> JournalMatchResult {
+    // Normalized titles/givers computed once per call instead of
+    // once per (line, quest) comparison.
+    let title_norms: Vec<String> = quests.iter().map(|q| norm(&q.title)).collect();
+    let giver_norms: Vec<String> = quests.iter().map(|q| norm(giver_label(q))).collect();
+    // Distinct non-empty giver labels for the unmatched-line check
+    // (an empty label's similarity is 0, so dropping it is a no-op).
+    let mut unique_givers: Vec<String> = Vec::new();
+    for g in &giver_norms {
+        if !g.is_empty() && !unique_givers.contains(g) {
+            unique_givers.push(g.clone());
+        }
+    }
+    let heading_norms = [norm("Active Quests"), norm("Completed Quests")];
+
     let mut found = Vec::new();
     let mut unmatched = Vec::new();
     let mut seen = HashSet::new();
@@ -136,12 +169,21 @@ pub fn match_journal(
         let mut best: Option<&Record> = None;
         let mut best_score = 0.0;
         let line_norm = norm(&line.text);
-        for q in quests {
+        let above_norm = if i > 0 {
+            Some(norm(&lines[i - 1].text))
+        } else {
+            None
+        };
+        for (qi, q) in quests.iter().enumerate() {
             let is_known = known.is_some_and(|k| k.contains(&q.id));
             let min = if is_known { KNOWN_TITLE_MIN } else { TITLE_MIN };
-            let mut s = similarity(&line.text, &q.title);
-            let title_norm = norm(&q.title);
-            if s < min && title_norm.len() >= 6 && line_norm.starts_with(&title_norm) {
+            let title_norm = &title_norms[qi];
+            let prefix_boost = title_norm.len() >= 6 && line_norm.starts_with(title_norm.as_str());
+            if !prefix_boost && !could_reach(&line_norm, title_norm, min) {
+                continue;
+            }
+            let mut s = similarity_normed(&line_norm, title_norm);
+            if s < min && prefix_boost {
                 s = min;
             }
             if s < min {
@@ -150,9 +192,11 @@ pub fn match_journal(
             if is_known {
                 s += KNOWN_BONUS;
             }
-            if i > 0 {
-                let above = &lines[i - 1].text;
-                if similarity(above, giver_label(q)) >= GIVER_MIN {
+            if let Some(above) = &above_norm {
+                let giver_norm = &giver_norms[qi];
+                if could_reach(above, giver_norm, GIVER_MIN)
+                    && similarity_normed(above, giver_norm) >= GIVER_MIN
+                {
                     s += 0.5;
                 }
             }
@@ -169,10 +213,17 @@ pub fn match_journal(
                     score: best_score.min(1.0),
                 });
             }
-        } else if journal_heading(std::slice::from_ref(line)).is_none()
-            && !is_giver_line(&line.text, quests)
-        {
-            unmatched.push(line.text.clone());
+        } else {
+            let is_heading = heading_norms
+                .iter()
+                .any(|h| similarity_normed(&line_norm, h) >= HEADING_MIN);
+            let is_giver = unique_givers.iter().any(|g| {
+                could_reach(&line_norm, g, GIVER_MIN)
+                    && similarity_normed(&line_norm, g) >= GIVER_MIN
+            });
+            if !is_heading && !is_giver {
+                unmatched.push(line.text.clone());
+            }
         }
     }
 
