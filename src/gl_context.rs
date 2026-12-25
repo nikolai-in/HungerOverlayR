@@ -36,7 +36,7 @@ impl GlVersion {
     pub fn parse(raw: &str) -> Self {
         let (version_string, is_gles) = raw
             .strip_prefix("OpenGL ES ")
-            .map_or_else(|| (raw, false), |version| (version, true));
+            .map_or((raw, false), |version| (version, true));
         let mut parts = version_string.split(|c: char| !c.is_numeric());
         let major = parts.next().unwrap_or("0").parse().unwrap_or(0);
         let minor = parts.next().unwrap_or("0").parse().unwrap_or(0);
