@@ -304,9 +304,10 @@ impl App {
             }
             drop(_disabled);
             if ui.is_item_hovered() {
-                ui.tooltip_text(
-                    "Downloads the HungerOverlay game data (~270 MB) from GitHub into %APPDATA%\\hunger-overlay\\data. Your progress and taught icons are kept.",
-                );
+                ui.tooltip_text(format!(
+                    "Downloads the HungerOverlay game data (~270 MB) from GitHub into {}. Your progress and taught icons are kept.",
+                    crate::data_dir::appdata_data_dir().display()
+                ));
             }
             match &dl_state {
                 DataDownloadUiState::Running { downloaded, total } => {

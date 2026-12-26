@@ -1,8 +1,17 @@
 // Where the overlay keeps data/ and settings.
 //
+// The per-user home is %APPDATA%/hunger-overlay-r — deliberately
+// NOT %APPDATA%/hunger-overlay, which is the Electron app's
+// userData folder: sharing it made the two apps collide over the
+// data/ tree (seed stamps, downloads, user files). On first run
+// under the new name, user-owned files (settings, progress, Teach
+// icons) are copied over from the legacy folder — see
+// migrate_legacy_user_files. Game data is not copied: it re-seeds
+// from the bundled release data (or re-downloads).
+//
 // Resolution order (resolve_data_dir):
 // 1. HUNGER_OVERLAY_DATA env var if set (and it exists)
-// 2. %APPDATA%/hunger-overlay/data, once populated (seeded from
+// 2. %APPDATA%/hunger-overlay-r/data, once populated (seeded from
 //    the bundled release data or downloaded — see below); this is
 //    the long-term home so data survives exe replacement/self-update
 // 3. Development layouts: ./data, ../HungerOverlay/data (sibling
@@ -21,7 +30,15 @@ use std::{
 
 const STAMP: &str = ".seed-version";
 
-/// The long-term per-user data folder: %APPDATA%/hunger-overlay/data.
+/// Per-user folder name under %APPDATA% (this app only — distinct
+/// from the Electron overlay's `hunger-overlay`).
+const APP_DIR: &str = "hunger-overlay-r";
+/// Pre-rename shared folder (the Electron app's userData).
+const LEGACY_APP_DIR: &str = "hunger-overlay";
+/// Sentinel recording that legacy user files were migrated here.
+const MIGRATED_STAMP: &str = ".migrated-from-hunger-overlay";
+
+/// The long-term per-user data folder: %APPDATA%/hunger-overlay-r/data.
 pub fn appdata_data_dir() -> PathBuf {
     user_data_dir().join("data")
 }
@@ -87,6 +104,13 @@ pub fn resolve_data_dir() -> PathBuf {
 /// seeded into %APPDATA% (once per app version) and the seeded
 /// copy is used from then on.
 pub fn resolve_with_seed() -> PathBuf {
+    // One-time migration of user-owned files from the pre-rename
+    // shared folder. Best-effort: a failure must not block startup
+    // (settings simply fall back to defaults and game data seeds
+    // as usual).
+    if let Err(e) = migrate_legacy_user_files(&legacy_user_data_dir(), &user_data_dir()) {
+        eprintln!("legacy user-data migration failed: {e}");
+    }
     if let Some(p) = env_data_dir() {
         return p;
     }
@@ -106,14 +130,79 @@ pub fn resolve_with_seed() -> PathBuf {
     appdata
 }
 
-pub fn user_data_dir() -> PathBuf {
+fn user_dir_named(app_dir: &str, dot_dir: &str) -> PathBuf {
     if let Ok(appdata) = env::var("APPDATA") {
-        return PathBuf::from(appdata).join("hunger-overlay");
+        return PathBuf::from(appdata).join(app_dir);
     }
     if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
-        return PathBuf::from(home).join(".hunger-overlay");
+        return PathBuf::from(home).join(dot_dir);
     }
     PathBuf::from(".")
+}
+
+pub fn user_data_dir() -> PathBuf {
+    user_dir_named(APP_DIR, ".hunger-overlay-r")
+}
+
+/// The pre-rename shared per-user folder (Electron `userData`).
+fn legacy_user_data_dir() -> PathBuf {
+    user_dir_named(LEGACY_APP_DIR, ".hunger-overlay")
+}
+
+/// Copy user-owned files from the legacy shared folder into the
+/// current one, once (guarded by `MIGRATED_STAMP` in `new`):
+/// settings, imported/local progress, and the Teach icon tree.
+/// Copy-if-missing only — files the user already has under the new
+/// name win, and the legacy folder is left untouched (the Electron
+/// app may still use it). Game data is deliberately not copied:
+/// it re-seeds from the bundled release data or re-downloads, and
+/// copying ~270 MB of images for a folder rename would be waste.
+pub fn migrate_legacy_user_files(legacy: &Path, new: &Path) -> io::Result<()> {
+    let stamp = new.join(MIGRATED_STAMP);
+    if stamp.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(new)?;
+    copy_if_missing(
+        &legacy.join("overlay-settings.json"),
+        &new.join("overlay-settings.json"),
+    )?;
+    let legacy_data = legacy.join("data");
+    let new_data = new.join("data");
+    for file in ["progress.json", "journal-progress.json"] {
+        copy_if_missing(&legacy_data.join(file), &new_data.join(file))?;
+    }
+    copy_tree_if_missing(&legacy_data.join("icons"), &new_data.join("icons"))?;
+    fs::write(stamp, "")?;
+    Ok(())
+}
+
+fn copy_if_missing(src: &Path, dst: &Path) -> io::Result<()> {
+    if dst.exists() || !src.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(src, dst)?;
+    Ok(())
+}
+
+fn copy_tree_if_missing(src: &Path, dst: &Path) -> io::Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree_if_missing(&entry.path(), &target)?;
+        } else {
+            copy_if_missing(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn settings_file() -> PathBuf {
@@ -402,6 +491,59 @@ mod tests {
         assert_eq!(
             fs::read_to_string(target.join("progress.json")).unwrap(),
             "mine"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn migrate_legacy_copies_user_files_once_without_overwriting() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = env::temp_dir().join(format!("ho-migrate-{unique}"));
+        let legacy = tmp.join("hunger-overlay");
+        let new = tmp.join("hunger-overlay-r");
+        fs::create_dir_all(legacy.join("data/icons/learned")).unwrap();
+        fs::create_dir_all(new.join("data")).unwrap();
+        fs::write(legacy.join("overlay-settings.json"), "old-settings").unwrap();
+        fs::write(legacy.join("data/progress.json"), "legacy-progress").unwrap();
+        fs::write(legacy.join("data/journal-progress.json"), "legacy-journal").unwrap();
+        fs::write(legacy.join("data/db.json"), "electron-db").unwrap();
+        fs::write(legacy.join("data/icons/learned/a.png"), "png").unwrap();
+        fs::write(legacy.join("data/icons/suggestions.json"), "{}").unwrap();
+        // A file the user already has under the new name must win.
+        fs::write(new.join("data/progress.json"), "mine").unwrap();
+
+        migrate_legacy_user_files(&legacy, &new).unwrap();
+        assert_eq!(
+            fs::read_to_string(new.join("overlay-settings.json")).unwrap(),
+            "old-settings"
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("data/progress.json")).unwrap(),
+            "mine"
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("data/journal-progress.json")).unwrap(),
+            "legacy-journal"
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("data/icons/learned/a.png")).unwrap(),
+            "png"
+        );
+        // Game data is not migrated (it re-seeds/downloads), and the
+        // legacy folder is left untouched for the Electron app.
+        assert!(!new.join("data/db.json").exists());
+        assert!(legacy.join("data/db.json").exists());
+        assert!(new.join(MIGRATED_STAMP).exists());
+
+        // Sentinel: later legacy changes are not picked up again.
+        fs::write(legacy.join("overlay-settings.json"), "changed").unwrap();
+        migrate_legacy_user_files(&legacy, &new).unwrap();
+        assert_eq!(
+            fs::read_to_string(new.join("overlay-settings.json")).unwrap(),
+            "old-settings"
         );
         let _ = fs::remove_dir_all(&tmp);
     }

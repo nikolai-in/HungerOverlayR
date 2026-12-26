@@ -62,13 +62,16 @@ Requires a recent stable Rust toolchain and a working graphics driver:
 cargo run
 ```
 
-Game data (`db.json`, images, map data) lives in `%APPDATA%\hunger-overlay\data` by
-default. A release zip's bundled `data/` is copied there on first run (and refreshed on
-version bump); with no data found anywhere, the app downloads the newest published
-release's `hunger-overlay-data.zip` asset in the background (falling back to the upstream
-HungerOverlay repo until a release carries one) — or use **Settings → Game data →
-Download game data** anytime to refresh it (your progress/teach files are kept).
-`HUNGER_OVERLAY_DATA` still overrides the location for development. See
+Game data (`db.json`, images, map data) lives in `%APPDATA%\hunger-overlay-r\data` by
+default — its own folder, separate from the Electron overlay's `%APPDATA%\hunger-overlay`,
+so the two apps never collide over the data tree. On first run under the new folder, your
+user files (settings, progress, Teach icons) are copied over from the old shared folder;
+game data itself re-seeds instead of being copied. A release zip's bundled `data/` is copied
+there on first run (and refreshed on version bump); with no data found anywhere, the app
+downloads the newest published release's `hunger-overlay-data.zip` asset in the background
+(falling back to the upstream HungerOverlay repo until a release carries one) — or use
+**Settings → Game data → Download game data** anytime to refresh it (your progress/teach
+files are kept). `HUNGER_OVERLAY_DATA` still overrides the location for development. See
 [Releasing](#releasing) for how the data zip is published.
 
 ### Virtual machines and software rendering
