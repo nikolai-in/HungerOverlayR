@@ -2298,7 +2298,13 @@ fn initialize_imgui(window: &Window) -> (WinitPlatform, Context) {
     imgui.io_mut().config_windows_move_from_title_bar_only = true;
 
     let mut platform = WinitPlatform::new(&mut imgui);
-    platform.attach_window(imgui.io_mut(), window, HiDpiMode::Rounded);
+    // Default (true scale factor), not Rounded: the canvas display size
+    // is set from the true scale in set_display_size_for_window, and
+    // Rounded would convert CursorMoved positions with round(scale)
+    // instead — at 125%/150% scaling ImGui would hit-test clicks at
+    // phys/round(scale) while panels draw at phys/scale, so clicks
+    // landed offset from (often far from) the widget under the cursor.
+    platform.attach_window(imgui.io_mut(), window, HiDpiMode::Default);
     // Rasterise the atlas at hidpi size: font_global_scale is
     // user_scale/hidpi (see below), which keeps logical text size right
     // only if glyphs were rasterised at 15*hidpi — at 15px flat, 200%
