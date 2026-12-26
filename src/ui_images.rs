@@ -14,7 +14,7 @@ use imgui::TextureId;
 
 use crate::image_path::image_file;
 
-type ThumbnailJob = (String, PathBuf, u32);
+type ThumbnailJob = (String, PathBuf, u32, bool);
 type ThumbnailResult = (String, Option<(Vec<u8>, u32, u32)>);
 
 const LOADER_THREADS: usize = 4;
@@ -57,6 +57,27 @@ impl UiImages {
             &file,
             max_size,
             &format!("{}|{site_path}#{max_size}", data_dir.display()),
+            false,
+        )
+    }
+
+    /// Dungeon-chart cutout variant: same image with the overworld
+    /// background made transparent (warm flat dungeon fills kept).
+    /// Generated on the background loaders from the chart itself.
+    pub fn get_cutout(
+        &mut self,
+        gl: &glow::Context,
+        data_dir: &Path,
+        site_path: &str,
+        max_size: u32,
+    ) -> Option<TextureId> {
+        let file = image_file(&data_dir.join("images"), site_path);
+        self.get_file(
+            gl,
+            &file,
+            max_size,
+            &format!("{}|cutout|{site_path}#{max_size}", data_dir.display()),
+            true,
         )
     }
 
@@ -70,6 +91,7 @@ impl UiImages {
         file: &Path,
         max_size: u32,
         cache_key: &str,
+        cutout: bool,
     ) -> Option<TextureId> {
         self.drain_loaded(gl);
         if let Some(id) = self.ids.get(cache_key) {
@@ -81,7 +103,12 @@ impl UiImages {
         self.spawn_loaders();
         if let Some(tx) = &self.load_tx {
             if tx
-                .send((cache_key.to_string(), file.to_path_buf(), max_size.max(1)))
+                .send((
+                    cache_key.to_string(),
+                    file.to_path_buf(),
+                    max_size.max(1),
+                    cutout,
+                ))
                 .is_ok()
             {
                 self.loading.insert(cache_key.to_string());
@@ -96,6 +123,11 @@ impl UiImages {
     pub fn is_pending(&self, data_dir: &Path, site_path: &str, max_size: u32) -> bool {
         self.loading
             .contains(&format!("{}|{site_path}#{max_size}", data_dir.display()))
+    }
+
+    pub fn is_pending_cutout(&self, data_dir: &Path, site_path: &str, max_size: u32) -> bool {
+        self.loading
+            .contains(&format!("{}|cutout|{site_path}#{max_size}", data_dir.display()))
     }
 
     /// Drain finished decode results into the ready queue; returns how
@@ -140,12 +172,15 @@ impl UiImages {
                             let queue = job_rx.lock().unwrap_or_else(|e| e.into_inner());
                             queue.recv()
                         };
-                        let Ok((key, file, max_size)) = job else {
+                        let Ok((key, file, max_size, cutout)) = job else {
                             break;
                         };
                         let result = image::open(&file).ok().map(|img| {
-                            let thumb = img.thumbnail(max_size, max_size).to_rgba8();
+                            let mut thumb = img.thumbnail(max_size, max_size).to_rgba8();
                             let (width, height) = thumb.dimensions();
+                            if cutout {
+                                dungeon_cutout(&mut thumb);
+                            }
                             (thumb.into_raw(), width, height)
                         });
                         if result_tx.send((key, result)).is_err() {
@@ -307,5 +342,77 @@ impl UiImages {
 
     pub fn cached_count(&self) -> usize {
         self.textures.len()
+    }
+}
+
+/// Make the overworld background of a dungeon chart transparent,
+/// keeping the warm, flat-coloured dungeon fills. Classification:
+/// warmth (R−B > 24) and luminance (>105), followed by three 3×3
+/// majority passes (≥5 of 9) via an integral image to close the
+/// dark wall outlines inside the fills.
+fn dungeon_cutout(rgba: &mut image::RgbaImage) {
+    let (w, h) = rgba.dimensions();
+    let (wu, hu) = (w as usize, h as usize);
+    let px: &mut [u8] = rgba.as_mut();
+    let mut mask: Vec<u8> = vec![0; wu * hu];
+    for y in 0..hu {
+        for x in 0..wu {
+            let i = (y * wu + x) * 4;
+            let (r, g, b) = (px[i] as i32, px[i + 1] as i32, px[i + 2] as i32);
+            let lum = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+            if r - b > 24 && lum > 105.0 {
+                mask[y * wu + x] = 1;
+            }
+        }
+    }
+    for _ in 0..3 {
+        // Integral image of the current mask.
+        let mut integral = vec![0u32; (wu + 1) * (hu + 1)];
+        for y in 0..hu {
+            let mut row = 0u32;
+            for x in 0..wu {
+                row += mask[y * wu + x] as u32;
+                integral[(y + 1) * (wu + 1) + x + 1] =
+                    integral[y * (wu + 1) + x + 1] + row;
+            }
+        }
+        let mut next = vec![0u8; wu * hu];
+        for y in 0..hu {
+            for x in 0..wu {
+                let (x0, x1) = (x.saturating_sub(1), (x + 2).min(wu));
+                let (y0, y1) = (y.saturating_sub(1), (y + 2).min(hu));
+                let sum = (integral[y1 * (wu + 1) + x1] + integral[y0 * (wu + 1) + x0])
+                    - (integral[y0 * (wu + 1) + x1] + integral[y1 * (wu + 1) + x0]);
+                next[y * wu + x] = if sum >= 5 { 1 } else { 0 };
+            }
+        }
+        mask = next;
+    }
+    for (i, m) in mask.iter().enumerate() {
+        px[i * 4 + 3] = if *m == 1 { 255 } else { 0 };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dungeon_cutout_keeps_warm_fills_drops_grey_background() {
+        // 8x3: left half warm tan fill, right half grey parchment.
+        let mut img = image::RgbaImage::new(8, 3);
+        for y in 0..3 {
+            for x in 0..8 {
+                let c = if x < 4 {
+                    image::Rgba([205, 190, 150, 255])
+                } else {
+                    image::Rgba([150, 145, 135, 255])
+                };
+                img.put_pixel(x, y, c);
+            }
+        }
+        dungeon_cutout(&mut img);
+        assert_eq!(img.get_pixel(1, 1)[3], 255, "warm fill kept");
+        assert_eq!(img.get_pixel(6, 1)[3], 0, "grey background dropped");
     }
 }

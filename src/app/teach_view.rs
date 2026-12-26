@@ -108,7 +108,7 @@ impl App {
             for (i, file) in inbox_files.iter().enumerate() {
                 let path = self.learn.dirs.inbox.join(file);
                 let key = format!("{}#96", path.display());
-                match images.get_file(gl, &path, 96, &key) {
+                match images.get_file(gl, &path, 96, &key, false) {
                     Some(tex) => {
                         Image::new(tex, [56.0, 56.0]).build(ui);
                     }
@@ -197,7 +197,7 @@ impl App {
             for (i, file) in learned_files.iter().enumerate() {
                 let path = self.learn.dirs.learned.join(file);
                 let key = format!("{}#96", path.display());
-                match images.get_file(gl, &path, 96, &key) {
+                match images.get_file(gl, &path, 96, &key, false) {
                     Some(tex) => {
                         Image::new(tex, [48.0, 48.0]).build(ui);
                     }

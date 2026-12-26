@@ -10,7 +10,7 @@ The native app now loads the existing local `data/db.json` and provides:
 - Search across the game catalog with category filters, image thumbnails, and record detail views.
 - Per-character quest progress from imported site progress and read-only game save files.
 - Local quest done/pin controls and Items-to-Keep counts with editable carried stock.
-- An interactive Map tab (quest markers, gold Map Pins, per-item pin/hide, drop-chance filter, zoom/pan) plus live in-game map tracking that places the same markers over the game's own map screen.
+- An interactive Map tab (quest markers, gold Map Pins, per-item pin/hide, drop-chance filter, zoom/pan) plus live in-game map tracking that places the same markers over the game's own map screen. Dungeon maps (The Undercroft, Jacques Folly, The Pit) from hunger-maps.com are bundled as a sidecar; their community loot POIs are merged into the regular container/item spot indexes (keyed by dungeon slug, elevation kept), and companion spots that sit underground are relocated onto the dungeon charts via a fitted overworld→chart transform — so search pins and quest markers work on dungeon maps with no separate POI layer. Refresh with `cargo run --release --example fetch_dungeon_maps` before packaging the data zip.
 - Persistent local preferences, window bounds, font scale, and opacity.
 - Resizable windows with per-window minimum sizes (the launcher auto-fits its height to its content); no fixed maximum size.
 - Transparent, borderless, always-on-top native panel that can be dragged by its header and resized from its borders/corners.
@@ -157,6 +157,9 @@ its SHA-256 digest from the GitHub API, and falls back to the previous release's
 Optional before zipping: refresh `icon-index.json` from a local game-dump export with
 `cargo run --release --example build_icon_index -- --props <dir> --textures <dir> --verify`
 (repeat `--props`/`--textures` for multiple export folders; see the example's header).
+Also refresh the dungeon-map sidecar (charts + POIs from hunger-maps.com, by Warhogy —
+keep the `source` attribution in `dungeons.json`) with
+`cargo run --release --example fetch_dungeon_maps -- --data <stage-root>/data`.
 
 ## Porting plan
 

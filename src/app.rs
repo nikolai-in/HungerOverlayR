@@ -407,6 +407,10 @@ struct NativePrefs {
     show_quest_markers: bool,
     #[serde(default = "default_true")]
     show_gold_pins: bool,
+    /// Dungeon maps: show the overworld background under the dungeon
+    /// fills (off = dungeon-only cutout).
+    #[serde(default = "default_true")]
+    dungeon_background: bool,
     /// Map marker scale (0.5..2.5).
     #[serde(default = "default_one_f32")]
     marker_size: f32,
@@ -528,6 +532,7 @@ impl Default for NativePrefs {
             show_item_prices: true,
             show_quest_markers: true,
             show_gold_pins: true,
+            dungeon_background: true,
             marker_size: 1.0,
             marker_opacity: 1.0,
             toggle_overlay_mods: default_bind_mods(),
@@ -748,6 +753,84 @@ struct TeachState {
     pick: Option<(String, String)>, // (item path, title)
 }
 
+/// A named snapshot of map pins (items/containers only; quest
+/// markers are never part of a preset). Stored in
+/// `map-presets.json` next to the settings file so game-data
+/// refreshes never touch it, and shareable as JSON.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MapPreset {
+    pub name: String,
+    #[serde(default)]
+    pub pins: Vec<String>,
+}
+
+/// Presets live in the game-data dir (`data/map-presets.json`) so
+/// they travel with the data zip; a user-dir file from earlier
+/// builds is still read as a fallback.
+fn map_presets_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("map-presets.json")
+}
+
+fn load_map_presets(data_dir: &Path) -> Vec<MapPreset> {
+    if let Ok(s) = std::fs::read_to_string(map_presets_path(data_dir)) {
+        return parse_preset_json(&s);
+    }
+    let legacy = crate::data_dir::user_data_dir().join("map-presets.json");
+    std::fs::read_to_string(legacy)
+        .map(|s| parse_preset_json(&s))
+        .unwrap_or_default()
+}
+
+fn save_map_presets(data_dir: &Path, presets: &[MapPreset]) {
+    let body = serde_json::json!({ "version": 1, "presets": presets });
+    if let Ok(s) = serde_json::to_string_pretty(&body) {
+        let _ = std::fs::write(map_presets_path(data_dir), s);
+    }
+}
+
+/// Parse preset JSON in any of the accepted shapes: the file format
+/// (`{"presets":[…]}`, optional version), a bare array, or a single
+/// `{"name","pins"}` object (the clipboard export shape).
+fn parse_preset_json(text: &str) -> Vec<MapPreset> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let items: Vec<serde_json::Value> = match &v {
+        serde_json::Value::Array(a) => a.clone(),
+        serde_json::Value::Object(_) => match v.get("presets") {
+            Some(serde_json::Value::Array(a)) => a.clone(),
+            _ => vec![v.clone()],
+        },
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for it in items {
+        let name = it
+            .get("name")
+            .and_then(|n| n.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let pins: Vec<String> = it
+            .get("pins")
+            .and_then(|p| p.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(MapPreset {
+            name: name.to_string(),
+            pins,
+        });
+    }
+    out
+}
+
 /// Map-view state: loaded marker data plus viewport, selection,
 /// and derived-fit state for the Map window.
 struct MapState {
@@ -756,6 +839,13 @@ struct MapState {
     selected: String,
     /// Sidebar pin-search filter text.
     pin_query: String,
+    /// User pin presets (loaded lazily from map-presets.json).
+    presets: Option<Vec<MapPreset>>,
+    /// Preset save row: name input + last action feedback.
+    preset_name: String,
+    /// Preset explorer search filter.
+    preset_query: String,
+    preset_status: Option<String>,
     zoom: f32,
     pan: [f32; 2],
     /// Last Map window size (aspect-lock width source).
@@ -787,6 +877,10 @@ impl Default for MapState {
             markers_loaded: false,
             selected: String::new(),
             pin_query: String::new(),
+            presets: None,
+            preset_name: String::new(),
+            preset_query: String::new(),
+            preset_status: None,
             zoom: 1.0,
             pan: [0.0, 0.0],
             last_size: [0.0, 0.0],
@@ -2914,6 +3008,26 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()
 mod tests {
     use super::*;
     use crate::data_dir::user_data_dir;
+
+    #[test]
+    fn preset_json_parses_all_share_shapes() {
+        let file = r#"{"version":1,"presets":[{"name":"A","pins":["item:x","tooling-bin"]}]}"#;
+        assert_eq!(
+            parse_preset_json(file),
+            vec![MapPreset {
+                name: "A".to_string(),
+                pins: vec!["item:x".to_string(), "tooling-bin".to_string()],
+            }]
+        );
+        let single = r#"{"name":"B","pins":["item:y"]}"#;
+        assert_eq!(parse_preset_json(single).len(), 1);
+        let bare = r#"[{"name":"C","pins":[]},{"pins":["item:z"]},{"name":" ","pins":["x"]}]"#;
+        let parsed = parse_preset_json(bare);
+        assert_eq!(parsed.len(), 1); // nameless entries skipped
+        assert_eq!(parsed[0].name, "C");
+        assert!(parse_preset_json("not json").is_empty());
+        assert!(parse_preset_json(r#"{"name":"D"}"#)[0].pins.is_empty());
+    }
 
     #[test]
     fn scaled_alpha_multiplies_and_clamps() {

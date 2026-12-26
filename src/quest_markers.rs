@@ -37,6 +37,81 @@ pub struct MapInfo {
     pub w: f64,
     pub h: f64,
     pub image: Option<String>,
+    /// Parent overworld slug for dungeon maps (sidecar only; the
+    /// companion expedition maps have no parent).
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
+/// The site emits spawn chances as a list usually, but sometimes a
+/// bare number (or numeric string) â€” accept all three.
+fn de_flex_f64s<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Value::deserialize(deserializer)?;
+    let one = |v: &Value| match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    };
+    Ok(match &v {
+        Value::Array(items) => items.iter().filter_map(one).collect(),
+        Value::Null => Vec::new(),
+        other => one(other).into_iter().collect(),
+    })
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawPoi {
+    #[serde(rename = "typeId", default)]
+    type_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(rename = "elevationCm", default)]
+    elevation_cm: Option<f64>,
+    #[serde(
+        rename = "spawnChances",
+        default,
+        deserialize_with = "de_flex_f64s"
+    )]
+    spawn_chances: Vec<f64>,
+    // lockKey is always null in snapshots and notes are auto
+    // elevation text (covered by elevationCm) â€” not carried over.
+    #[serde(default)]
+    status: Option<String>,
+    x: f64,
+    y: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawRouteStop {
+    kind: String,
+    #[serde(default)]
+    cm: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawRouteDef {
+    #[serde(default)]
+    stops: Vec<RawRouteStop>,
+}
+
+/// Sidecar dungeon routes (`data/maps/routes.json`), scraped by
+/// examples/fetch_dungeon_maps.rs from the site's route guides.
+type RawRoutes = BTreeMap<String, RawRouteDef>;
+
+/// Sidecar dungeon map definition (`data/maps/dungeons.json`), written
+/// by examples/fetch_dungeon_maps.rs from hunger-maps.com charts.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct DungeonDef {
+    slug: String,
+    name: String,
+    #[serde(default)]
+    parent: Option<String>,
+    w: f64,
+    h: f64,
+    image: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -70,10 +145,16 @@ pub struct QuestSpot {
     pub source: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PointXY {
     pub x: i32,
     pub y: i32,
+    /// Elevation (cm) for merged dungeon POIs; `None` for companion spots.
+    #[serde(default)]
+    pub elev_cm: Option<f64>,
+    /// Site POI type id for merged dungeon spots (drives presets).
+    #[serde(default)]
+    pub poi_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -90,6 +171,12 @@ pub struct ItemFixedSpot {
     pub how: String,
     pub chance: Option<f64>,
     pub source: Option<String>,
+    /// Elevation (cm) for merged dungeon POIs; `None` otherwise.
+    #[serde(default)]
+    pub elev_cm: Option<f64>,
+    /// Site POI type id for merged dungeon spots (drives presets).
+    #[serde(default)]
+    pub poi_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -259,13 +346,21 @@ pub fn load_quest_markers(raw_dir: &Path, db_file: &Path) -> Option<QuestMarkers
     let db = fs::read_to_string(db_file)
         .ok()
         .and_then(|s| serde_json::from_str::<RawDatabase>(&s).ok());
-    let mut data = build_quest_markers(&RawQuestMarkerFiles {
+    let files = RawQuestMarkerFiles {
         quests,
         geo,
         str_files,
         points,
         db,
-    });
+    };
+    let mut data = build_quest_markers(&files);
+    // Optional dungeon sidecar (data/maps/dungeons.json + pois/<slug>.json,
+    // written by examples/fetch_dungeon_maps.rs): absent for
+    // upstream-downloaded data, which is fine. POIs merge into the
+    // container/item indexes below â€” one source of truth.
+    if let Some(maps_dir) = raw_dir.parent() {
+        load_dungeon_sidecars(maps_dir, &mut data, files.db.as_ref());
+    }
     // Optional gathering-node sidecar next to db.json (see
     // GatheringNodeInfo); upstream data has none, which is fine.
     if let Some(dir) = db_file.parent() {
@@ -291,6 +386,7 @@ pub fn build_quest_markers(files: &RawQuestMarkerFiles) -> QuestMarkersData {
             w: m.w,
             h: m.h,
             image: clean_image(m.image.as_deref()),
+            parent: None,
         })
         .collect();
     let mut quests = BTreeMap::new();
@@ -403,6 +499,895 @@ pub fn build_quest_markers(files: &RawQuestMarkerFiles) -> QuestMarkersData {
     }
 }
 
+/// Append sidecar dungeon maps to marker data and merge their POIs
+/// into the container/item spot indexes (keyed by dungeon slug), so
+/// pins, quest markers and search see dungeon loot identically to
+/// overworld loot. Tolerant by design: a missing or malformed
+/// sidecar leaves the companion maps untouched.
+fn load_dungeon_sidecars(
+    maps_dir: &Path,
+    data: &mut QuestMarkersData,
+    db: Option<&RawDatabase>,
+) {
+    let Ok(s) = fs::read_to_string(maps_dir.join("dungeons.json")) else {
+        return;
+    };
+    let Ok(defs) = serde_json::from_str::<Vec<DungeonDef>>(&s) else {
+        return;
+    };
+    let routes: RawRoutes = fs::read_to_string(maps_dir.join("routes.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for d in defs {
+        if d.slug.is_empty() || data.maps.iter().any(|m| m.slug == d.slug) {
+            continue;
+        }
+        data.maps.push(MapInfo {
+            key: d.slug.clone(),
+            id: 0,
+            slug: d.slug.clone(),
+            name: d.name.clone(),
+            w: d.w,
+            h: d.h,
+            image: clean_image(d.image.as_deref()),
+            parent: d.parent.clone(),
+        });
+        let path = maps_dir.join("pois").join(format!("{}.json", d.slug));
+        let Ok(s) = fs::read_to_string(&path) else {
+            continue;
+        };
+        // Per-POI decode: one odd entry (new field shape) must not
+        // sink the whole file.
+        let Ok(root) = serde_json::from_str::<Value>(&s) else {
+            continue;
+        };
+        let Some(items) = root.get("pois").and_then(Value::as_array) else {
+            continue;
+        };
+        let pois: Vec<RawPoi> = items
+            .iter()
+            .filter_map(|v| serde_json::from_value::<RawPoi>(v.clone()).ok())
+            .filter(|p| p.status.as_deref().is_none_or(|s| s == "approved"))
+            .collect();
+        let parent = d.parent.clone();
+        merge_pois(data, &d.slug, pois, db);
+        // Relocate underground companion spots (containers, items and
+        // quest geo spots that sit inside the dungeon) from the parent
+        // overworld onto the dungeon chart, via the fitted transform.
+        if let Some(parent) = parent {
+            if let Some(sim) = fit_dungeon_transform(data, &parent, &d.slug) {
+                relocate_dungeon_spots(data, &parent, &d.slug, &sim);
+            }
+        }
+        if let Some(route) = routes.get(&d.slug) {
+            add_route_doors(data, &d.slug, &d.name, route);
+        }
+    }
+}
+
+/// Convert route door stops (world cm) to chart spots and add them as
+/// a "door" container entry, so the Doors preset can pin them like
+/// any other spot. The cmâ†’chart similarity is anchored on the route
+/// entrance/chest stops matched to the relocated place spot and the
+/// dungeon-chest POI, and validated against the key stops.
+fn add_route_doors(data: &mut QuestMarkersData, slug: &str, dungeon_name: &str, route: &RawRouteDef) {
+    let stop_pt = |kind: &str| -> Option<Pt> {
+        route
+            .stops
+            .iter()
+            .find(|s| s.kind == kind && s.cm.len() >= 2)
+            .map(|s| Pt {
+                x: s.cm[0],
+                y: s.cm[1],
+            })
+    };
+    let (Some(entrance), Some(chest_stop)) = (stop_pt("entrance"), stop_pt("chest")) else {
+        return;
+    };
+    let doors: Vec<&RawRouteStop> = route
+        .stops
+        .iter()
+        .filter(|s| s.kind == "door" && s.cm.len() >= 2)
+        .collect();
+    if doors.is_empty() {
+        return;
+    }
+    let place_pt = data.markers.get(slug).and_then(|by_quest| {
+        by_quest
+            .values()
+            .flatten()
+            .find(|s| s.how == "place")
+            .map(|s| Pt { x: s.x, y: s.y })
+    });
+    let chest_pt = data.containers.values().find_map(|c| {
+        c.spots
+            .get(slug)
+            .and_then(|v| v.iter().find(|p| p.poi_type.as_deref() == Some("dungeon-chest")))
+            .map(|p| Pt {
+                x: p.x as f64,
+                y: p.y as f64,
+            })
+    });
+    let mut key_pts: Vec<Pt> = Vec::new();
+    let mut poi_keys: Vec<Pt> = Vec::new();
+    for s in route.stops.iter().filter(|s| s.kind == "key" && s.cm.len() >= 2) {
+        key_pts.push(Pt {
+            x: s.cm[0],
+            y: s.cm[1],
+        });
+    }
+    for c in data.containers.values() {
+        if let Some(v) = c.spots.get(slug) {
+            poi_keys.extend(
+                v.iter()
+                    .filter(|p| p.poi_type.as_deref() == Some("loose-key"))
+                    .map(|p| Pt {
+                        x: p.x as f64,
+                        y: p.y as f64,
+                    }),
+            );
+        }
+    }
+    for e in data.items.values() {
+        if let Some(v) = e.spots.get(slug) {
+            poi_keys.extend(
+                v.iter()
+                    .filter(|p| p.poi_type.as_deref() == Some("loose-key"))
+                    .map(|p| Pt {
+                        x: p.x as f64,
+                        y: p.y as f64,
+                    }),
+            );
+        }
+    }
+    // Candidate correspondences: entrance/chest anchors when present,
+    // plus every key stop × loose-key POI pairing. The route entrance
+    // is inside the dungeon, so it need not match the surface place
+    // spot — let the key hits arbitrate.
+    let mut candidates: Vec<(Pt, Pt)> = Vec::new();
+    if let Some(p) = place_pt {
+        candidates.push((entrance, p));
+    }
+    if let Some(p) = chest_pt {
+        candidates.push((chest_stop, p));
+    }
+    for k in &key_pts {
+        for q in &poi_keys {
+            candidates.push((*k, *q));
+        }
+    }
+    let score = |sim: &Sim| -> (usize, usize) {
+        let hits = key_pts
+            .iter()
+            .filter(|k| {
+                let p = sim.apply(**k);
+                poi_keys
+                    .iter()
+                    .map(|q| (q.x - p.x).hypot(q.y - p.y))
+                    .fold(f64::MAX, f64::min)
+                    <= 80.0
+            })
+            .count();
+        let mut bonus = 0;
+        if let Some(p) = place_pt {
+            let q = sim.apply(entrance);
+            if (q.x - p.x).hypot(q.y - p.y) <= 250.0 {
+                bonus += 1;
+            }
+        }
+        if let Some(p) = chest_pt {
+            let q = sim.apply(chest_stop);
+            if (q.x - p.x).hypot(q.y - p.y) <= 250.0 {
+                bonus += 1;
+            }
+        }
+        (hits, bonus)
+    };
+    let mut best: Option<((usize, usize), Sim)> = None;
+    for reflect in [false, true] {
+        for (a1, b1) in &candidates {
+            for (a2, b2) in &candidates {
+                if (*a1).x == (*a2).x && (*a1).y == (*a2).y {
+                    continue;
+                }
+                let Some(sim) = fit_sim(*a1, *a2, *b1, *b2, reflect) else {
+                    continue;
+                };
+                if !(0.02..=2.0).contains(&sim.scale()) {
+                    continue;
+                }
+                let s = score(&sim);
+                if best.as_ref().is_none_or(|(bs, _)| s > *bs) {
+                    best = Some((s, sim));
+                }
+            }
+        }
+    }
+    let Some((_, mut sim)) = best else {
+        return;
+    };
+    if !key_pts.is_empty() {
+        let need = key_pts.len().min(poi_keys.len()).max(1);
+        let hits = score(&sim).0;
+        if hits * 2 < need {
+            return;
+        }
+        // Refit on the matched key pairs for placement accuracy.
+        let mut pairs: Vec<(Pt, Pt)> = Vec::new();
+        for k in &key_pts {
+            let p = sim.apply(*k);
+            if let Some(q) = poi_keys.iter().min_by(|x, y| {
+                (x.x - p.x)
+                    .hypot(x.y - p.y)
+                    .partial_cmp(&(y.x - p.x).hypot(y.y - p.y))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                if (q.x - p.x).hypot(q.y - p.y) <= 80.0 {
+                    pairs.push((*k, *q));
+                }
+            }
+        }
+        if pairs.len() >= 2 {
+            sim = refit_sim(&pairs, sim.reflect);
+        }
+    }
+    let spots: Vec<PointXY> = doors
+        .iter()
+        .map(|s| {
+            let p = sim.apply(Pt {
+                x: s.cm[0],
+                y: s.cm[1],
+            });
+            PointXY {
+                x: p.x.round() as i32,
+                y: p.y.round() as i32,
+                elev_cm: Some(s.cm.get(2).copied().unwrap_or(0.0)),
+                poi_type: Some("door".to_string()),
+            }
+        })
+        .collect();
+    let e = data.containers.entry("door".to_string()).or_insert_with(|| {
+        ContainerEntry {
+            label: format!("Requires {dungeon_name} Key"),
+            img: None,
+            spots: BTreeMap::new(),
+        }
+    });
+    e.spots.entry(slug.to_string()).or_default().extend(spots);
+}
+
+/// Pin presets for a dungeon map: named groups of map pins covering
+/// the merged POI spots on that slug. Empty groups are omitted.
+pub fn dungeon_presets(data: &QuestMarkersData, slug: &str) -> Vec<(String, Vec<String>)> {
+    const CHEST_TYPES: [&str; 10] = [
+        "dungeon-chest",
+        "strongbox",
+        "large-strongbox",
+        "armour-chest",
+        "bullion-box",
+        "imperial-arsenal",
+        "chest",
+        "large-chest",
+        "small-chest",
+        "small-strongbox",
+    ];
+    let mut keys: Vec<String> = Vec::new();
+    let mut doors: Vec<String> = Vec::new();
+    let mut chests: Vec<String> = Vec::new();
+    let mut gathering: Vec<String> = Vec::new();
+    let mut all: Vec<String> = Vec::new();
+    for (ns, c) in &data.containers {
+        let Some(spots) = c.spots.get(slug) else {
+            continue;
+        };
+        let types: Vec<&str> = spots
+            .iter()
+            .filter_map(|p| p.poi_type.as_deref())
+            .collect();
+        if types.is_empty() {
+            continue;
+        }
+        all.push(ns.clone());
+        if types.iter().any(|t| *t == "loose-key") {
+            keys.push(ns.clone());
+        }
+        if types.iter().any(|t| *t == "door") {
+            doors.push(ns.clone());
+        }
+        if types.iter().any(|t| CHEST_TYPES.contains(t)) {
+            chests.push(ns.clone());
+        }
+    }
+    for (item_slug, e) in &data.items {
+        let Some(spots) = e.spots.get(slug) else {
+            continue;
+        };
+        if !spots.iter().any(|s| s.poi_type.is_some()) {
+            continue;
+        }
+        all.push(item_pin(item_slug));
+        if spots.iter().any(|s| s.how == "poi") {
+            gathering.push(item_pin(item_slug));
+        }
+    }
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for (name, pins) in [
+        ("Keys", keys),
+        ("Doors", doors),
+        ("Chests", chests),
+        ("Gathering", gathering),
+        ("All loot", all),
+    ] {
+        let mut pins: Vec<String> = pins;
+        pins.sort();
+        pins.dedup();
+        if !pins.is_empty() {
+            out.push((name.to_string(), pins));
+        }
+    }
+    out
+}
+
+/// Strip a trailing site count suffix ("Barrel Lathe (x3)") from a
+/// POI title used as a created entry's label.
+fn strip_count_suffix(title: &str) -> String {
+    let t = title.trim();
+    if let Some(open) = t.rfind(" (x") {
+        if t.ends_with(')') && t[open + 3..t.len() - 1].chars().all(|c| c.is_ascii_digit()) {
+            return t[..open].trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+/// Lowercase alphanumeric words joined by single spaces, for
+/// label/title comparison ("Large Amphora" == "large-amphora").
+fn normalize_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = true;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum PoiTarget {
+    Container(String),
+    Item(String),
+}
+
+/// Where a site POI belongs in the companion indexes: exact slug,
+/// then label/title match, then db.json section membership, then a
+/// new container entry keyed by the site type id.
+fn poi_target(data: &QuestMarkersData, poi: &RawPoi, db: Option<&RawDatabase>) -> PoiTarget {
+    let t = poi.type_id.as_str();
+    if data.containers.contains_key(t) {
+        return PoiTarget::Container(t.to_string());
+    }
+    if data.items.contains_key(t) {
+        return PoiTarget::Item(t.to_string());
+    }
+    let title = normalize_label(&poi.title);
+    if !title.is_empty() {
+        // Sorted maps: first key wins ties (e.g. two "Jewellery Box").
+        if let Some((k, _)) = data
+            .containers
+            .iter()
+            .find(|(_, c)| normalize_label(&c.label) == title)
+        {
+            return PoiTarget::Container(k.clone());
+        }
+        if let Some((k, _)) = data
+            .items
+            .iter()
+            .find(|(_, i)| normalize_label(&i.label) == title)
+        {
+            return PoiTarget::Item(k.clone());
+        }
+    }
+    if let Some(db) = db {
+        for (section, records) in &db.sections {
+            if let Some(r) = records.iter().find(|r| r.id == t) {
+                return if section == "containers" {
+                    PoiTarget::Container(t.to_string())
+                } else {
+                    // Any other section with this id is an item-ish record.
+                    let _ = r;
+                    PoiTarget::Item(t.to_string())
+                };
+            }
+        }
+    }
+    PoiTarget::Container(t.to_string())
+}
+
+/// Merge one dungeon's POIs into the container/item spot indexes.
+fn merge_pois(
+    data: &mut QuestMarkersData,
+    slug: &str,
+    pois: Vec<RawPoi>,
+    db: Option<&RawDatabase>,
+) {
+    for poi in pois {
+        let x = poi.x.round() as i32;
+        let y = poi.y.round() as i32;
+        match poi_target(data, &poi, db) {
+            PoiTarget::Container(ns) => {
+                let label = strip_count_suffix(&poi.title);
+                let e = data.containers.entry(ns).or_insert_with(|| ContainerEntry {
+                    label,
+                    img: None,
+                    spots: BTreeMap::new(),
+                });
+                e.spots
+                    .entry(slug.to_string())
+                    .or_default()
+                    .push(PointXY {
+                        x,
+                        y,
+                        elev_cm: poi.elevation_cm,
+                        poi_type: Some(poi.type_id.clone()),
+                    });
+            }
+            PoiTarget::Item(item_slug) => {
+                let label = data
+                    .items
+                    .get(&item_slug)
+                    .map(|e| e.label.clone())
+                    .unwrap_or_else(|| strip_count_suffix(&poi.title));
+                let e = data
+                    .items
+                    .entry(item_slug)
+                    .or_insert_with(|| ItemSpotEntry {
+                        label,
+                        img: None,
+                        spots: BTreeMap::new(),
+                        drops: Vec::new(),
+                    });
+                let source = if poi.title.is_empty() || poi.title == e.label {
+                    None
+                } else {
+                    Some(poi.title.clone())
+                };
+                e.spots.entry(slug.to_string()).or_default().push(ItemFixedSpot {
+                    x,
+                    y,
+                    how: "poi".to_string(),
+                    chance: poi.spawn_chances.first().map(|c| c / 100.0),
+                    source,
+                    elev_cm: poi.elevation_cm,
+                    poi_type: Some(poi.type_id.clone()),
+                });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pt {
+    x: f64,
+    y: f64,
+}
+
+/// Similarity transform (uniform scale + rotation + translation,
+/// optional reflection) mapping parent-overworld px to dungeon
+/// chart logical px. Fitted at load from matched container spots.
+#[derive(Clone, Copy, Debug)]
+struct Sim {
+    kr: f64,
+    ki: f64,
+    tx: f64,
+    ty: f64,
+    reflect: bool,
+}
+
+impl Sim {
+    fn apply(&self, p: Pt) -> Pt {
+        let (x, y) = if self.reflect { (p.x, -p.y) } else { (p.x, p.y) };
+        Pt {
+            x: self.kr * x - self.ki * y + self.tx,
+            y: self.ki * x + self.kr * y + self.ty,
+        }
+    }
+    fn invert(&self, p: Pt) -> Pt {
+        let dx = p.x - self.tx;
+        let dy = p.y - self.ty;
+        let d = self.kr * self.kr + self.ki * self.ki;
+        let x = (self.kr * dx + self.ki * dy) / d;
+        let y = (-self.ki * dx + self.kr * dy) / d;
+        if self.reflect {
+            Pt { x, y: -y }
+        } else {
+            Pt { x, y }
+        }
+    }
+    fn scale(&self) -> f64 {
+        (self.kr * self.kr + self.ki * self.ki).sqrt()
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn pick<'a, T>(&mut self, v: &'a [T]) -> Option<&'a T> {
+        if v.is_empty() {
+            None
+        } else {
+            Some(&v[self.below(v.len())])
+        }
+    }
+}
+
+fn fit_sim(a1: Pt, a2: Pt, b1: Pt, b2: Pt, reflect: bool) -> Option<Sim> {
+    let ra1 = if reflect { Pt { x: a1.x, y: -a1.y } } else { a1 };
+    let ra2 = if reflect { Pt { x: a2.x, y: -a2.y } } else { a2 };
+    let da = Pt {
+        x: ra2.x - ra1.x,
+        y: ra2.y - ra1.y,
+    };
+    let db = Pt {
+        x: b2.x - b1.x,
+        y: b2.y - b1.y,
+    };
+    let denom = da.x * da.x + da.y * da.y;
+    if denom < 200.0 * 200.0 {
+        return None;
+    }
+    let kr = (db.x * da.x + db.y * da.y) / denom;
+    let ki = (db.y * da.x - db.x * da.y) / denom;
+    let mut sim = Sim {
+        kr,
+        ki,
+        tx: 0.0,
+        ty: 0.0,
+        reflect,
+    };
+    let p = sim.apply(ra1);
+    sim.tx = b1.x - p.x;
+    sim.ty = b1.y - p.y;
+    Some(sim)
+}
+
+fn refit_sim(pairs: &[(Pt, Pt)], reflect: bool) -> Sim {
+    let n = pairs.len() as f64;
+    let (mut ax, mut ay, mut bx, mut by) = (0.0, 0.0, 0.0, 0.0);
+    for (a, b) in pairs {
+        let ra = if reflect { Pt { x: a.x, y: -a.y } } else { *a };
+        ax += ra.x;
+        ay += ra.y;
+        bx += b.x;
+        by += b.y;
+    }
+    ax /= n;
+    ay /= n;
+    bx /= n;
+    by /= n;
+    let (mut num_r, mut num_i, mut den) = (0.0, 0.0, 0.0);
+    for (a, b) in pairs {
+        let ra = if reflect { Pt { x: a.x, y: -a.y } } else { *a };
+        let (dx, dy) = (ra.x - ax, ra.y - ay);
+        let (ex, ey) = (b.x - bx, b.y - by);
+        num_r += ex * dx + ey * dy;
+        num_i += ey * dx - ex * dy;
+        den += dx * dx + dy * dy;
+    }
+    let kr = num_r / den;
+    let ki = num_i / den;
+    Sim {
+        kr,
+        ki,
+        tx: bx - (kr * ax - ki * ay),
+        ty: by - (ki * ax + kr * ay),
+        reflect,
+    }
+}
+
+/// Fit parent-overworld -> dungeon-chart similarity from container
+/// spots present in both spaces (RANSAC, deterministic). Returns
+/// None when the fit is weak (too few matched spots / high residual).
+fn fit_dungeon_transform(data: &QuestMarkersData, parent: &str, slug: &str) -> Option<Sim> {
+    let mut types: Vec<(Vec<Pt>, Vec<Pt>)> = Vec::new();
+    for c in data.containers.values() {
+        let a: Vec<Pt> = c
+            .spots
+            .get(parent)
+            .map(|v| {
+                v.iter()
+                    .map(|p| Pt {
+                        x: p.x as f64,
+                        y: p.y as f64,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let b: Vec<Pt> = c
+            .spots
+            .get(slug)
+            .map(|v| {
+                v.iter()
+                    .map(|p| Pt {
+                        x: p.x as f64,
+                        y: p.y as f64,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !a.is_empty() && !b.is_empty() {
+            types.push((a, b));
+        }
+    }
+    if types.len() < 2 {
+        return None;
+    }
+    let seed = slug
+        .bytes()
+        .fold(0x9e37_79b9_7f4a_7c15u64, |h, b| {
+            h.wrapping_mul(0x100000001b3).wrapping_add(b as u64)
+        });
+    let mut rng = Rng(seed);
+    let mut best: Option<(usize, Sim, bool)> = None;
+    for _ in 0..8000 {
+        let reflect = rng.below(2) == 0;
+        let (Some(t1), Some(t2)) = (rng.pick(&types), rng.pick(&types)) else {
+            continue;
+        };
+        let (Some(a1), Some(b1), Some(a2), Some(b2)) = (
+            rng.pick(&t1.0),
+            rng.pick(&t1.1),
+            rng.pick(&t2.0),
+            rng.pick(&t2.1),
+        ) else {
+            continue;
+        };
+        let Some(sim) = fit_sim(*a1, *a2, *b1, *b2, reflect) else {
+            continue;
+        };
+        if !(0.8..=6.0).contains(&sim.scale()) {
+            continue;
+        }
+        let mut inliers = 0usize;
+        for (av, bv) in &types {
+            for bp in bv {
+                let ap = sim.invert(*bp);
+                let d = av
+                    .iter()
+                    .map(|a| (a.x - ap.x).hypot(a.y - ap.y))
+                    .fold(f64::MAX, f64::min);
+                if d < 12.0 {
+                    inliers += 1;
+                }
+            }
+        }
+        if best.as_ref().is_none_or(|(n, _, _)| inliers > *n) {
+            best = Some((inliers, sim, reflect));
+        }
+    }
+    let (inl, sim, reflect) = best?;
+    if inl < 10 {
+        return None;
+    }
+    let mut pairs: Vec<(Pt, Pt)> = Vec::new();
+    for (av, bv) in &types {
+        for bp in bv {
+            let ap = sim.invert(*bp);
+            if let Some(a) = av.iter().min_by(|x, y| {
+                (x.x - ap.x)
+                    .hypot(x.y - ap.y)
+                    .partial_cmp(&(y.x - ap.x).hypot(y.y - ap.y))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                if (a.x - ap.x).hypot(a.y - ap.y) < 12.0 {
+                    pairs.push((*a, *bp));
+                }
+            }
+        }
+    }
+    if pairs.len() < 10 {
+        return None;
+    }
+    let sim = refit_sim(&pairs, reflect);
+    let rms = pairs
+        .iter()
+        .map(|(a, b)| {
+            let p = sim.apply(*a);
+            (p.x - b.x).hypot(p.y - b.y)
+        })
+        .sum::<f64>()
+        / pairs.len() as f64;
+    if rms > 12.0 {
+        return None;
+    }
+    Some(sim)
+}
+
+fn nearest_dist(p: Pt, pts: &[(f64, f64)]) -> f64 {
+    pts.iter()
+        .map(|(x, y)| (x - p.x).hypot(y - p.y))
+        .fold(f64::MAX, f64::min)
+}
+
+/// Move underground spots from the parent overworld onto the dungeon
+/// chart: companion container/item spots that match a dungeon POI
+/// spot (same entry, â‰¤8 chart px after transform), and quest geo
+/// spots classified as dungeon-internal (label-matched container/
+/// gather spots â‰¤60 px; objective/place spots â‰¤150 px from any
+/// dungeon spot), all within chart bounds.
+fn relocate_dungeon_spots(data: &mut QuestMarkersData, parent: &str, slug: &str, sim: &Sim) {
+    // (a) Companion container/item spots with a dungeon twin: drop the
+    // overworld copy (the POI spot on the dungeon chart is the same loot).
+    for c in data.containers.values_mut() {
+        let targets: Vec<(f64, f64)> = c
+            .spots
+            .get(slug)
+            .map(|v| v.iter().map(|p| (p.x as f64, p.y as f64)).collect())
+            .unwrap_or_default();
+        if targets.is_empty() {
+            continue;
+        }
+        let removed_empty;
+        if let Some(list) = c.spots.get_mut(parent) {
+            list.retain(|p| {
+                let q = sim.apply(Pt {
+                    x: p.x as f64,
+                    y: p.y as f64,
+                });
+                nearest_dist(q, &targets) > 8.0
+            });
+            removed_empty = list.is_empty();
+        } else {
+            continue;
+        }
+        if removed_empty {
+            c.spots.remove(parent);
+        }
+    }
+    for e in data.items.values_mut() {
+        let targets: Vec<(f64, f64)> = e
+            .spots
+            .get(slug)
+            .map(|v| v.iter().map(|p| (p.x as f64, p.y as f64)).collect())
+            .unwrap_or_default();
+        if targets.is_empty() {
+            continue;
+        }
+        let removed_empty;
+        if let Some(list) = e.spots.get_mut(parent) {
+            list.retain(|p| {
+                let q = sim.apply(Pt {
+                    x: p.x as f64,
+                    y: p.y as f64,
+                });
+                nearest_dist(q, &targets) > 8.0
+            });
+            removed_empty = list.is_empty();
+        } else {
+            continue;
+        }
+        if removed_empty {
+            e.spots.remove(parent);
+        }
+    }
+    // (b) Quest geo spots.
+    let mut dungeon_containers: Vec<(String, Pt)> = Vec::new();
+    for c in data.containers.values() {
+        if let Some(v) = c.spots.get(slug) {
+            let label = normalize_label(&strip_count_suffix(&c.label));
+            dungeon_containers.extend(v.iter().map(|p| {
+                (
+                    label.clone(),
+                    Pt {
+                        x: p.x as f64,
+                        y: p.y as f64,
+                    },
+                )
+            }));
+        }
+    }
+    let mut dungeon_items: Vec<(String, Pt)> = Vec::new();
+    for e in data.items.values() {
+        if let Some(v) = e.spots.get(slug) {
+            let label = normalize_label(&e.label);
+            dungeon_items.extend(v.iter().map(|p| {
+                (
+                    label.clone(),
+                    Pt {
+                        x: p.x as f64,
+                        y: p.y as f64,
+                    },
+                )
+            }));
+        }
+    }
+    let classify = |spot: &QuestSpot, p: Pt| -> bool {
+        if p.x < -64.0 || p.x > 4160.0 || p.y < -64.0 || p.y > 4160.0 {
+            return false;
+        }
+        let src = spot.source.as_deref().map(normalize_label);
+        match spot.how.as_str() {
+            "container" => src.is_some_and(|s| {
+                dungeon_containers
+                    .iter()
+                    .filter(|(label, _)| *label == s)
+                    .map(|(_, q)| (q.x - p.x).hypot(q.y - p.y))
+                    .fold(f64::MAX, f64::min)
+                    <= 60.0
+            }),
+            "gather" => src.is_some_and(|s| {
+                dungeon_items
+                    .iter()
+                    .filter(|(label, _)| *label == s)
+                    .map(|(_, q)| (q.x - p.x).hypot(q.y - p.y))
+                    .fold(f64::MAX, f64::min)
+                    <= 60.0
+            }),
+            "objective" | "place" | "placed" => {
+                let near_c = dungeon_containers
+                    .iter()
+                    .map(|(_, q)| (q.x - p.x).hypot(q.y - p.y))
+                    .fold(f64::MAX, f64::min);
+                let near_i = dungeon_items
+                    .iter()
+                    .map(|(_, q)| (q.x - p.x).hypot(q.y - p.y))
+                    .fold(f64::MAX, f64::min);
+                near_c.min(near_i) <= 150.0
+            }
+            _ => false,
+        }
+    };
+    let mut moved: Vec<(String, QuestSpot)> = Vec::new();
+    if let Some(by_quest) = data.markers.get_mut(parent) {
+        for (qslug, spots) in by_quest.iter_mut() {
+            let mut kept: Vec<QuestSpot> = Vec::with_capacity(spots.len());
+            for spot in spots.drain(..) {
+                let p = sim.apply(Pt {
+                    x: spot.x,
+                    y: spot.y,
+                });
+                if classify(&spot, p) {
+                    moved.push((
+                        qslug.clone(),
+                        QuestSpot {
+                            x: p.x,
+                            y: p.y,
+                            ..spot
+                        },
+                    ));
+                } else {
+                    kept.push(spot);
+                }
+            }
+            *spots = kept;
+        }
+    }
+    for (qslug, spot) in moved {
+        data.markers
+            .entry(slug.to_string())
+            .or_default()
+            .entry(qslug)
+            .or_default()
+            .push(spot);
+    }
+}
+
 pub fn build_container_spots(
     points: &BTreeMap<i64, RawPointsFile>,
     maps: &[MapInfo],
@@ -436,6 +1421,8 @@ pub fn build_container_spots(
             e.spots.entry(m.slug.clone()).or_default().push(PointXY {
                 x: pt.x.round() as i32,
                 y: pt.y.round() as i32,
+                elev_cm: None,
+                poi_type: None,
             });
         }
     }
@@ -511,6 +1498,8 @@ pub fn build_item_spots(
                         how: how.to_string(),
                         chance,
                         source: None,
+                        elev_cm: None,
+                        poi_type: None,
                     });
             };
             match pt.point_type.as_deref() {
@@ -609,6 +1598,8 @@ pub fn pin_spots(
                         how: "box".to_string(),
                         chance: None,
                         source: None,
+                        elev_cm: s.elev_cm,
+                        poi_type: s.poi_type.clone(),
                     })
                     .collect()
             })
@@ -804,6 +1795,8 @@ pub fn pinned_for(
                                 how: "box".to_string(),
                                 chance: Some(drop.chance),
                                 source: Some(drop.label.clone()),
+                                elev_cm: s.elev_cm,
+                                poi_type: s.poi_type.clone(),
                             });
                         }
                     }
@@ -903,7 +1896,7 @@ pub fn pin_lines(
                     seg.push(format!("{ctext}% spawn"));
                 }
                 let qty = match (node.qty_min, node.qty_max) {
-                    (Some(a), Some(b)) if a != b => Some(format!("yields {a}–{b}")),
+                    (Some(a), Some(b)) if a != b => Some(format!("yields {a}â€“{b}")),
                     (Some(a), _) => Some(format!("yields {a}")),
                     (_, Some(b)) => Some(format!("yields {b}")),
                     (None, None) => None,
@@ -911,7 +1904,7 @@ pub fn pin_lines(
                 if let Some(q) = qty {
                     seg.push(q);
                 }
-                let line = seg.join(" · ");
+                let line = seg.join(" Â· ");
                 if !line.is_empty() && !out.contains(&line) {
                     out.push(line);
                 }
@@ -946,7 +1939,7 @@ fn kind_is_collect(kind: Option<&str>) -> bool {
 
 /// Whether a quest has staged story steps (vs purely parallel collect
 /// objectives). Heuristic from the data: multi-objective quests with
-/// any non-Collect step (Discover/Inspect/Talk/Deposit/…) have a
+/// any non-Collect step (Discover/Inspect/Talk/Deposit/â€¦) have a
 /// sequential story chain; all-Collect quests are parallel gathering.
 /// Collect objectives themselves always stay active (you can gather
 /// any of them at any time); only the non-Collect chain is gated.
@@ -1562,6 +2555,7 @@ mod tests {
             w: 4096.0,
             h: 4096.0,
             image: None,
+            parent: None,
         }];
         let pt_file: RawPointsFile = serde_json::from_str(
             r#"{
@@ -1585,7 +2579,7 @@ mod tests {
             r#"{
                 "sections": {
                     "items": [
-                        { "section": "items", "id": "saltpetre", "title": "Saltpetre", "image": "/media/items/S.png?v=1", "tabs": { "Obtain": { "By chance · Containers": [{ "name": "Tooling Bin", "href": "/containers/tooling-bin", "odds": { "pct": 18.71 } }, { "name": "Rare", "href": "/containers/rare", "odds": { "pct": 2.0 } }] } } },
+                        { "section": "items", "id": "saltpetre", "title": "Saltpetre", "image": "/media/items/S.png?v=1", "tabs": { "Obtain": { "By chance Â· Containers": [{ "name": "Tooling Bin", "href": "/containers/tooling-bin", "odds": { "pct": 18.71 } }, { "name": "Rare", "href": "/containers/rare", "odds": { "pct": 2.0 } }] } } },
                         { "section": "items", "id": "copper-twine", "title": "Copper Twine", "image": "/media/items/C.png", "tabs": {} },
                         { "section": "items", "id": "nowhere", "title": "Nowhere", "tabs": {} }
                     ],
@@ -1640,7 +2634,7 @@ mod tests {
             pin_lines(&twine[0], &nodes),
             vec![
                 "gathering node",
-                "Conservator node · Lv 76+ · 70% spawn · yields 1–7"
+                "Conservator node Â· Lv 76+ Â· 70% spawn Â· yields 1â€“7"
             ]
         );
 
@@ -1851,6 +2845,8 @@ mod tests {
                         how: "loose".to_string(),
                         chance: Some(0.01),
                         source: None,
+                        elev_cm: None,
+                        poi_type: None,
                     }],
                 )]),
                 ..Default::default()
@@ -1886,7 +2882,20 @@ mod tests {
                 label: "Physician's Cabinet".to_string(),
                 spots: BTreeMap::from([(
                     "sarlat-farm".to_string(),
-                    vec![PointXY { x: 10, y: 20 }, PointXY { x: 500, y: 500 }],
+                    vec![
+                        PointXY {
+                            x: 10,
+                            y: 20,
+                            elev_cm: None,
+                            poi_type: None,
+                        },
+                        PointXY {
+                            x: 500,
+                            y: 500,
+                            elev_cm: None,
+                            poi_type: None,
+                        },
+                    ],
                 )]),
                 ..Default::default()
             },
@@ -1949,5 +2958,306 @@ mod tests {
             .len(),
             2
         );
+    }
+
+    #[test]
+    fn dungeon_sidecar_appends_maps_and_approved_pois() {
+        let dir = std::env::temp_dir().join(format!(
+            "hunger-dungeon-sidecar-test-{}",
+            std::process::id()
+        ));
+        let pois_dir = dir.join("pois");
+        fs::create_dir_all(&pois_dir).unwrap();
+        fs::write(
+            dir.join("dungeons.json"),
+            r#"[{ "slug": "the-undercroft", "name": "The Undercroft", "parent": "sarlat-farm", "w": 4096, "h": 4096, "image": "/media/maps/the-undercroft.webp" }]"#,
+        )
+        .unwrap();
+        fs::write(
+            pois_dir.join("the-undercroft.json"),
+            r#"{ "pois": [
+                { "typeId": "amphora", "title": "Large Amphora", "elevationCm": -3262.9, "spawnChances": [25], "lockKey": null, "notes": null, "x": 3685.6, "y": 2368.2, "status": "approved" },
+                { "typeId": "dungeon-chest", "title": "Pending", "x": 1, "y": 2, "status": "pending" },
+                { "typeId": "tooling-bin", "title": "Tooling Bin", "x": 3, "y": 4 },
+                { "typeId": "cinnamon-bark", "title": "Cinnamon Bark", "elevationCm": -3000, "spawnChances": 50, "scene": {"x": 1}, "x": 5, "y": 6, "status": "approved" }
+            ] }"#,
+        )
+        .unwrap();
+        let mut data = build_quest_markers(&sample_files());
+        // Pre-existing companion entries the POIs should merge into.
+        data.containers.insert(
+            "large-amphora".to_string(),
+            ContainerEntry {
+                label: "Large Amphora".to_string(),
+                img: None,
+                spots: BTreeMap::new(),
+            },
+        );
+        data.containers.insert(
+            "tooling-bin".to_string(),
+            ContainerEntry {
+                label: "Tooling Bin".to_string(),
+                img: None,
+                spots: BTreeMap::new(),
+            },
+        );
+        data.items.insert(
+            "cinnamon-bark".to_string(),
+            ItemSpotEntry {
+                label: "Cinnamon Bark".to_string(),
+                img: None,
+                spots: BTreeMap::new(),
+                drops: Vec::new(),
+            },
+        );
+        load_dungeon_sidecars(&dir, &mut data, None);
+        let _ = fs::remove_dir_all(&dir);
+        let m = data
+            .maps
+            .iter()
+            .find(|m| m.slug == "the-undercroft")
+            .expect("dungeon map appended");
+        assert_eq!(m.parent.as_deref(), Some("sarlat-farm"));
+        assert_eq!(m.id, 0);
+        assert_eq!(m.image.as_deref(), Some("/media/maps/the-undercroft.webp"));
+        // Label fuzzy match: amphora -> large-amphora container, elev kept.
+        let amphora = &data.containers["large-amphora"].spots["the-undercroft"];
+        assert_eq!(amphora.len(), 1);
+        assert_eq!((amphora[0].x, amphora[0].y), (3686, 2368));
+        assert_eq!(amphora[0].elev_cm, Some(-3262.9));
+        // Exact container slug match; missing status kept.
+        assert_eq!(data.containers["tooling-bin"].spots["the-undercroft"].len(), 1);
+        // Exact item slug match: spot shape carries chance + elevation.
+        let bark = &data.items["cinnamon-bark"].spots["the-undercroft"];
+        assert_eq!(bark.len(), 1);
+        assert_eq!(bark[0].how, "poi");
+        assert_eq!(bark[0].chance, Some(0.5)); // scalar spawnChances accepted
+        assert_eq!(bark[0].elev_cm, Some(-3000.0));
+        // Pending POI went nowhere.
+        assert!(!data.containers.contains_key("dungeon-chest"));
+        // Search/pin machinery sees dungeon spots through the same paths.
+        assert_eq!(
+            pin_spots(&data, "the-undercroft", "item:cinnamon-bark", 0.1).len(),
+            1
+        );
+        assert_eq!(
+            pin_spots(&data, "the-undercroft", "large-amphora", 0.1).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn dungeon_transform_relocates_underground_spots() {
+        // Synthetic: chart = 2 * overworld + 100 on both axes.
+        let t = |x: i32, y: i32| (2 * x + 100, 2 * y + 100);
+        let mut containers: BTreeMap<String, ContainerEntry> = BTreeMap::new();
+        for i in 0..12 {
+            let (ax, ay) = (800 + i * 137, 900 + i * 211);
+            let (bx, by) = t(ax + 40, ay + 25);
+            let (cx, cy) = t(ax + 90, ay + 70);
+            containers.insert(
+                format!("box-{i}"),
+                ContainerEntry {
+                    label: format!("Box {i}"),
+                    img: None,
+                    spots: BTreeMap::from([
+                        (
+                            "map02".to_string(),
+                            vec![
+                                PointXY {
+                                    x: ax,
+                                    y: ay,
+                                    elev_cm: None,
+                                    poi_type: None,
+                                },
+                                PointXY {
+                                    x: ax + 40,
+                                    y: ay + 25,
+                                    elev_cm: None,
+                                    poi_type: None,
+                                },
+                                PointXY {
+                                    x: ax + 90,
+                                    y: ay + 70,
+                                    elev_cm: None,
+                                    poi_type: None,
+                                },
+                            ],
+                        ),
+                        (
+                            "folly".to_string(),
+                            vec![
+                                PointXY {
+                                    x: bx,
+                                    y: by,
+                                    elev_cm: Some(-1000.0),
+                                    poi_type: None,
+                                },
+                                PointXY {
+                                    x: cx,
+                                    y: cy,
+                                    elev_cm: Some(-1000.0),
+                                    poi_type: None,
+                                },
+                            ],
+                        ),
+                    ]),
+                },
+            );
+        }
+        // Tooling Bin: one underground twin, one surface-only spot.
+        containers.insert(
+            "tooling-bin".to_string(),
+            ContainerEntry {
+                label: "Tooling Bin".to_string(),
+                img: None,
+                spots: BTreeMap::from([
+                    (
+                        "map02".to_string(),
+                        vec![
+                            PointXY {
+                                x: 1000,
+                                y: 1000,
+                                elev_cm: None,
+                                poi_type: None,
+                            },
+                            PointXY {
+                                x: 500,
+                                y: 500,
+                                elev_cm: None,
+                                poi_type: None,
+                            },
+                        ],
+                    ),
+                    (
+                        "folly".to_string(),
+                        vec![PointXY {
+                            x: 2100,
+                            y: 2100,
+                            elev_cm: Some(-2000.0),
+                            poi_type: None,
+                        }],
+                    ),
+                ]),
+            },
+        );
+        let mut markers: BTreeMap<String, BTreeMap<String, Vec<QuestSpot>>> = BTreeMap::new();
+        markers.insert(
+            "map02".to_string(),
+            BTreeMap::from([(
+                "q1".to_string(),
+                vec![
+                    QuestSpot {
+                        okey: None,
+                        x: 1000.0,
+                        y: 1000.0,
+                        how: "container".to_string(),
+                        chance: None,
+                        source: Some("Tooling Bin".to_string()),
+                    },
+                    QuestSpot {
+                        okey: None,
+                        x: 1010.0,
+                        y: 990.0,
+                        how: "objective".to_string(),
+                        chance: None,
+                        source: None,
+                    },
+                    QuestSpot {
+                        okey: None,
+                        x: 500.0,
+                        y: 500.0,
+                        how: "container".to_string(),
+                        chance: None,
+                        source: Some("Tooling Bin".to_string()),
+                    },
+                ],
+            )]),
+        );
+        let mut data = QuestMarkersData {
+            containers,
+            markers,
+            ..Default::default()
+        };
+        let sim = fit_dungeon_transform(&data, "map02", "folly").expect("fit");
+        assert!((sim.scale() - 2.0).abs() < 0.05, "scale {}", sim.scale());
+        relocate_dungeon_spots(&mut data, "map02", "folly", &sim);
+        // Underground twin removed from overworld; surface spot kept.
+        let bins = &data.containers["tooling-bin"].spots["map02"];
+        assert_eq!(bins.len(), 1);
+        assert_eq!((bins[0].x, bins[0].y), (500, 500));
+        // Geo: container + nearby objective moved; surface container stayed.
+        let over = &data.markers["map02"]["q1"];
+        assert_eq!(over.len(), 1);
+        assert_eq!((over[0].x, over[0].y), (500.0, 500.0));
+        let under = &data.markers["folly"]["q1"];
+        assert_eq!(under.len(), 2);
+        assert!(under.iter().any(|s| (s.x - 2100.0).abs() < 6.0 && (s.y - 2100.0).abs() < 6.0));
+    }
+
+    #[test]
+    fn dungeon_presets_split_keys_and_doors() {
+        let spot = |poi_type: &str| PointXY {
+            x: 10,
+            y: 20,
+            elev_cm: None,
+            poi_type: Some(poi_type.to_string()),
+        };
+        let mut data = QuestMarkersData::default();
+        for (ns, t) in [
+            ("loose-key", "loose-key"),
+            ("door", "door"),
+            ("tooling-bin", "tooling-bin"),
+            ("strongbox", "strongbox"),
+        ] {
+            data.containers.insert(
+                ns.to_string(),
+                ContainerEntry {
+                    label: ns.to_string(),
+                    img: None,
+                    spots: BTreeMap::from([("folly".to_string(), vec![spot(t)])]),
+                },
+            );
+        }
+        data.items.insert(
+            "cinnamon-bark".to_string(),
+            ItemSpotEntry {
+                label: "Cinnamon Bark".to_string(),
+                img: None,
+                spots: BTreeMap::from([(
+                    "folly".to_string(),
+                    vec![ItemFixedSpot {
+                        x: 30,
+                        y: 40,
+                        how: "poi".to_string(),
+                        chance: Some(0.5),
+                        source: None,
+                        elev_cm: None,
+                        poi_type: Some("cinnamon-bark".to_string()),
+                    }],
+                )]),
+                drops: Vec::new(),
+            },
+        );
+        let presets = dungeon_presets(&data, "folly");
+        let names: Vec<&str> = presets.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["Keys", "Doors", "Chests", "Gathering", "All loot"]);
+        let by_name = |n: &str| presets.iter().find(|(name, _)| name == n).unwrap().1.clone();
+        assert_eq!(by_name("Keys"), vec!["loose-key"]);
+        assert_eq!(by_name("Doors"), vec!["door"]);
+        assert_eq!(by_name("Chests"), vec!["strongbox"]);
+        assert_eq!(by_name("Gathering"), vec!["item:cinnamon-bark"]);
+        assert_eq!(by_name("All loot").len(), 5);
+        // Other maps see no dungeon presets for these entries.
+        assert!(dungeon_presets(&data, "jacques-bridge").is_empty());
+    }
+
+    #[test]
+    fn missing_dungeon_sidecar_is_a_noop() {
+        let mut data = build_quest_markers(&sample_files());
+        let (maps, containers) = (data.maps.len(), data.containers.len());
+        load_dungeon_sidecars(Path::new("definitely-not-a-real-dir-xyz"), &mut data, None);
+        assert_eq!(data.maps.len(), maps);
+        assert_eq!(data.containers.len(), containers);
     }
 }

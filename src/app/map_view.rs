@@ -3,6 +3,29 @@
 use super::*;
 
 impl App {
+    pub(super) fn ensure_map_presets(&mut self) {
+        if self.map.presets.is_none() {
+            self.map.presets = Some(load_map_presets(&self.data_dir.clone()));
+        }
+    }
+
+    /// Toggle a pin group (preset): if every pin is present, remove
+    /// them all; otherwise add the missing ones.
+    pub(super) fn toggle_pin_group(&mut self, pins: &[String]) {
+        if pins.is_empty() {
+            return;
+        }
+        let active = pins.iter().all(|p| self.map_pinned(p));
+        for pin in pins {
+            let pinned = self.map_pinned(pin);
+            if active && pinned {
+                self.toggle_map_pin(pin);
+            } else if !active && !pinned {
+                self.toggle_map_pin(pin);
+            }
+        }
+    }
+
     pub(super) fn ensure_map_markers(&mut self) {
         if !self.map.markers_loaded {
             self.map.markers = crate::quest_markers::load_quest_markers(
@@ -160,10 +183,14 @@ impl App {
         };
         let (map_w, map_h) = (map.w.max(1.0) as f32, map.h.max(1.0) as f32);
         let slug = map.slug.clone();
-        let texture = map
-            .image
-            .as_deref()
-            .and_then(|path| images.get(gl, &self.data_dir, path, 4096));
+        let cutout = !self.prefs.dungeon_background && map.parent.is_some();
+        let texture = map.image.as_deref().and_then(|path| {
+            if cutout {
+                images.get_cutout(gl, &self.data_dir, path, 4096)
+            } else {
+                images.get(gl, &self.data_dir, path, 4096)
+            }
+        });
         let image_path = map.image.clone();
         let entries = self.build_map_entries(markers, &slug);
         // Item thumbnails next to markers at high zoom (when the
@@ -223,9 +250,13 @@ impl App {
                         );
                     });
             }
-            None if image_path
-                .as_deref()
-                .is_some_and(|path| images.is_pending(&self.data_dir, path, 4096)) =>
+            None if image_path.as_deref().is_some_and(|path| {
+                if cutout {
+                    images.is_pending_cutout(&self.data_dir, path, 4096)
+                } else {
+                    images.is_pending(&self.data_dir, path, 4096)
+                }
+            }) =>
             {
                 // Loading spinner: eight dots pulsing around a circle
                 // (this imgui version has no arc primitive), with a
@@ -273,7 +304,14 @@ impl App {
                 markers
                     .maps
                     .iter()
-                    .map(|map| (map.slug.clone(), map.name.clone()))
+                    .map(|map| {
+                        let label = if map.parent.is_some() {
+                            format!("{} (dungeon)", map.name)
+                        } else {
+                            map.name.clone()
+                        };
+                        (map.slug.clone(), label)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -318,6 +356,242 @@ impl App {
         if small_btn(ui, "Fit##map-zoom-fit") {
             self.map.zoom = 1.0;
             self.map.pan = [0.0, 0.0];
+        }
+        let selected_is_dungeon = self.map.markers.as_ref().is_some_and(|markers| {
+            markers
+                .maps
+                .iter()
+                .any(|m| m.slug == self.map.selected && m.parent.is_some())
+        });
+        if selected_is_dungeon {
+            let mut bg = self.prefs.dungeon_background;
+            if ui.checkbox("Map background", &mut bg) {
+                self.prefs.dungeon_background = bg;
+                self.save_prefs();
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(
+                    "Off: show only the dungeon fills (overworld background hidden).",
+                );
+            }
+        }
+        // Presets: built-in dungeon groups (dungeon maps only) plus
+        // user pin presets, shareable as JSON via the clipboard.
+        self.ensure_map_presets();
+        {
+            let builtin: Vec<(String, Vec<String>)> = if selected_is_dungeon {
+                self.map
+                    .markers
+                    .as_ref()
+                    .map(|markers| {
+                        crate::quest_markers::dungeon_presets(markers, &self.map.selected)
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let user_presets: Vec<MapPreset> =
+                self.map.presets.clone().unwrap_or_default();
+            enum PresetAction {
+                Toggle(Vec<String>),
+                Delete(usize),
+                Copy(MapPreset),
+                ExportAll,
+                Save,
+                Import,
+            }
+            let mut action: Option<PresetAction> = None;
+            ui.text_colored(self.theme().heading, "Presets");
+            if !user_presets.is_empty() {
+                ui.same_line();
+                if small_btn(ui, "Export all##preset-export-all") {
+                    action = Some(PresetAction::ExportAll);
+                }
+                if ui.is_item_hovered() {
+                    ui.tooltip_text("Copy all saved presets as one JSON to the clipboard.");
+                }
+            }
+            for (name, pins) in &builtin {
+                let active = pins.iter().all(|p| self.map_pinned(p));
+                let label = format!(
+                    "{}{} ({})##preset-builtin-{name}",
+                    if active { "✓ " } else { "" },
+                    name,
+                    pins.len()
+                );
+                if small_btn(ui, &label) {
+                    action = Some(PresetAction::Toggle(pins.clone()));
+                }
+                ui.same_line_with_spacing(0.0, 4.0);
+                ui.text_disabled(if active { "on" } else { "off" });
+            }
+            // Saved-preset explorer: searchable scrollable list.
+            if !user_presets.is_empty() {
+                ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
+                ui.input_text("##preset-explorer-filter", &mut self.map.preset_query)
+                    .hint("Search saved presets…")
+                    .build();
+                let query = self.map.preset_query.trim().to_lowercase();
+                let filtered: Vec<(usize, &MapPreset)> = user_presets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        query.is_empty() || p.name.to_lowercase().contains(&query)
+                    })
+                    .collect();
+                let list_h = 116.0;
+                let list_w = ui.content_region_avail()[0];
+                ui.child_window("preset-explorer")
+                    .size([list_w, list_h])
+                    .build(|| {
+                        if filtered.is_empty() {
+                            ui.text_disabled("No matching presets.");
+                        }
+                        for (idx, preset) in &filtered {
+                            let active = !preset.pins.is_empty()
+                                && preset.pins.iter().all(|p| self.map_pinned(p));
+                            let shown: String = if preset.name.chars().count() > 22 {
+                                let cut: String =
+                                    preset.name.chars().take(21).collect();
+                                format!("{cut}…")
+                            } else {
+                                preset.name.clone()
+                            };
+                            let label = format!(
+                                "{}{} ({})##preset-user-{idx}",
+                                if active { "✓ " } else { "" },
+                                shown,
+                                preset.pins.len()
+                            );
+                            if small_btn(ui, &label) {
+                                action = Some(PresetAction::Toggle(preset.pins.clone()));
+                            }
+                            if ui.is_item_hovered() && shown != preset.name {
+                                ui.tooltip_text(&preset.name);
+                            }
+                            ui.same_line_with_spacing(0.0, 2.0);
+                            if small_btn(ui, format!("⧉##preset-copy-{idx}")) {
+                                action = Some(PresetAction::Copy((*preset).clone()));
+                            }
+                            if ui.is_item_hovered() {
+                                ui.tooltip_text("Copy preset JSON to clipboard (shareable).");
+                            }
+                            ui.same_line_with_spacing(0.0, 2.0);
+                            if small_btn(ui, format!("✕##preset-del-{idx}")) {
+                                action = Some(PresetAction::Delete(*idx));
+                            }
+                        }
+                    });
+            }
+            if user_presets.is_empty() && builtin.is_empty() {
+                ui.text_disabled("No presets yet.");
+            }
+            ui.spacing();
+            ui.set_next_item_width((ui.content_region_avail()[0] * 0.55).max(60.0));
+            ui.input_text("##preset-name", &mut self.map.preset_name)
+                .hint("Preset name…")
+                .build();
+            ui.same_line_with_spacing(0.0, 4.0);
+            if small_btn(ui, "Save pins##preset-save") {
+                action = Some(PresetAction::Save);
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text("Save the current gold pins (not quest markers) as a preset.");
+            }
+            ui.same_line_with_spacing(0.0, 2.0);
+            if small_btn(ui, "Import##preset-import") {
+                action = Some(PresetAction::Import);
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text("Import preset JSON from the clipboard.");
+            }
+            if let Some(status) = &self.map.preset_status {
+                ui.text_disabled(status);
+            }
+            match action {
+                Some(PresetAction::Toggle(pins)) => self.toggle_pin_group(&pins),
+                Some(PresetAction::Delete(idx)) => {
+                    if let Some(list) = &mut self.map.presets {
+                        if idx < list.len() {
+                            let removed = list.remove(idx);
+                            self.map.preset_status =
+                                Some(format!("Deleted preset '{}'.", removed.name));
+                        }
+                    }
+                    if let Some(list) = &self.map.presets {
+                        save_map_presets(&self.data_dir, list);
+                    }
+                }
+                Some(PresetAction::ExportAll) => {
+                    let n = user_presets.len();
+                    let body = serde_json::json!({ "version": 1, "presets": user_presets });
+                    if let Ok(s) = serde_json::to_string_pretty(&body) {
+                        ui.set_clipboard_text(&s);
+                        self.map.preset_status =
+                            Some(format!("Copied {n} preset(s) to clipboard."));
+                    }
+                }
+                Some(PresetAction::Copy(preset)) => {
+                    if let Ok(s) = serde_json::to_string_pretty(&preset) {
+                        ui.set_clipboard_text(&s);
+                        self.map.preset_status =
+                            Some(format!("Copied '{}' JSON to clipboard.", preset.name));
+                    }
+                }
+                Some(PresetAction::Save) => {
+                    let name = self.map.preset_name.trim().to_string();
+                    let pins = self.prefs.map_pins.clone();
+                    if name.is_empty() {
+                        self.map.preset_status = Some("Name the preset first.".to_string());
+                    } else if pins.is_empty() {
+                        self.map.preset_status =
+                            Some("No pins to save — pin some items first.".to_string());
+                    } else {
+                        let list = self.map.presets.get_or_insert_with(Vec::new);
+                        let entry = MapPreset {
+                            name: name.clone(),
+                            pins: pins.clone(),
+                        };
+                        if let Some(existing) =
+                            list.iter_mut().find(|p| p.name == entry.name)
+                        {
+                            *existing = entry;
+                        } else {
+                            list.push(entry);
+                        }
+                        if let Some(list) = &self.map.presets {
+                            save_map_presets(&self.data_dir, list);
+                        }
+                        self.map.preset_status =
+                            Some(format!("Saved '{name}' ({} pins).", pins.len()));
+                    }
+                }
+                Some(PresetAction::Import) => {
+                    let text = ui.clipboard_text().unwrap_or_default();
+                    let imported = parse_preset_json(&text);
+                    if imported.is_empty() {
+                        self.map.preset_status =
+                            Some("Clipboard has no preset JSON.".to_string());
+                    } else {
+                        let n = imported.len();
+                        let list = self.map.presets.get_or_insert_with(Vec::new);
+                        for inc in imported {
+                            if let Some(existing) =
+                                list.iter_mut().find(|p| p.name == inc.name)
+                            {
+                                *existing = inc;
+                            } else {
+                                list.push(inc);
+                            }
+                        }
+                        if let Some(list) = &self.map.presets {
+                            save_map_presets(&self.data_dir, list);
+                        }
+                        self.map.preset_status = Some(format!("Imported {n} preset(s)."));
+                    }
+                }
+                None => {}
+            }
         }
         ui.separator();
         ui.text_colored(self.theme().heading, "Markers");
@@ -753,3 +1027,4 @@ impl App {
     }
 
 }
+
