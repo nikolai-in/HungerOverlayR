@@ -552,9 +552,9 @@ fn load_dungeon_sidecars(
             .collect();
         let parent = d.parent.clone();
         merge_pois(data, &d.slug, pois, db);
-        // Relocate underground companion spots (containers, items and
-        // quest geo spots that sit inside the dungeon) from the parent
-        // overworld onto the dungeon chart, via the fitted transform.
+        // Mirror underground quest geo spots onto the dungeon chart
+        // (copy, not move: the parent overworld keeps its spots), via
+        // the fitted transform.
         if let Some(parent) = parent {
             if let Some(sim) = fit_dungeon_transform(data, &parent, &d.slug) {
                 relocate_dungeon_spots(data, &parent, &d.slug, &sim);
@@ -1219,74 +1219,15 @@ fn fit_dungeon_transform(data: &QuestMarkersData, parent: &str, slug: &str) -> O
     Some(sim)
 }
 
-fn nearest_dist(p: Pt, pts: &[(f64, f64)]) -> f64 {
-    pts.iter()
-        .map(|(x, y)| (x - p.x).hypot(y - p.y))
-        .fold(f64::MAX, f64::min)
-}
-
-/// Move underground spots from the parent overworld onto the dungeon
-/// chart: companion container/item spots that match a dungeon POI
-/// spot (same entry, â‰¤8 chart px after transform), and quest geo
-/// spots classified as dungeon-internal (label-matched container/
-/// gather spots â‰¤60 px; objective/place spots â‰¤150 px from any
-/// dungeon spot), all within chart bounds.
+/// Mirror dungeon-internal quest geo spots onto the dungeon chart:
+/// spots classified as underground (label-matched container/
+/// gather spots within 60 px after transform; objective/place
+/// spots within 150 px of any dungeon spot; all within chart
+/// bounds) are COPIED to the dungeon slug. The parent overworld
+/// keeps its spots untouched, so quest locations draw on both maps.
 fn relocate_dungeon_spots(data: &mut QuestMarkersData, parent: &str, slug: &str, sim: &Sim) {
-    // (a) Companion container/item spots with a dungeon twin: drop the
-    // overworld copy (the POI spot on the dungeon chart is the same loot).
-    for c in data.containers.values_mut() {
-        let targets: Vec<(f64, f64)> = c
-            .spots
-            .get(slug)
-            .map(|v| v.iter().map(|p| (p.x as f64, p.y as f64)).collect())
-            .unwrap_or_default();
-        if targets.is_empty() {
-            continue;
-        }
-        let removed_empty;
-        if let Some(list) = c.spots.get_mut(parent) {
-            list.retain(|p| {
-                let q = sim.apply(Pt {
-                    x: p.x as f64,
-                    y: p.y as f64,
-                });
-                nearest_dist(q, &targets) > 8.0
-            });
-            removed_empty = list.is_empty();
-        } else {
-            continue;
-        }
-        if removed_empty {
-            c.spots.remove(parent);
-        }
-    }
-    for e in data.items.values_mut() {
-        let targets: Vec<(f64, f64)> = e
-            .spots
-            .get(slug)
-            .map(|v| v.iter().map(|p| (p.x as f64, p.y as f64)).collect())
-            .unwrap_or_default();
-        if targets.is_empty() {
-            continue;
-        }
-        let removed_empty;
-        if let Some(list) = e.spots.get_mut(parent) {
-            list.retain(|p| {
-                let q = sim.apply(Pt {
-                    x: p.x as f64,
-                    y: p.y as f64,
-                });
-                nearest_dist(q, &targets) > 8.0
-            });
-            removed_empty = list.is_empty();
-        } else {
-            continue;
-        }
-        if removed_empty {
-            e.spots.remove(parent);
-        }
-    }
-    // (b) Quest geo spots.
+    // Quest geo spots (copy, never move): the parent overworld keeps
+    // its spots untouched so the same locations draw on both maps.
     let mut dungeon_containers: Vec<(String, Pt)> = Vec::new();
     for c in data.containers.values() {
         if let Some(v) = c.spots.get(slug) {
@@ -1354,28 +1295,24 @@ fn relocate_dungeon_spots(data: &mut QuestMarkersData, parent: &str, slug: &str,
         }
     };
     let mut moved: Vec<(String, QuestSpot)> = Vec::new();
-    if let Some(by_quest) = data.markers.get_mut(parent) {
-        for (qslug, spots) in by_quest.iter_mut() {
-            let mut kept: Vec<QuestSpot> = Vec::with_capacity(spots.len());
-            for spot in spots.drain(..) {
+    if let Some(by_quest) = data.markers.get(parent) {
+        for (qslug, spots) in by_quest.iter() {
+            for spot in spots {
                 let p = sim.apply(Pt {
                     x: spot.x,
                     y: spot.y,
                 });
-                if classify(&spot, p) {
+                if classify(spot, p) {
                     moved.push((
                         qslug.clone(),
                         QuestSpot {
                             x: p.x,
                             y: p.y,
-                            ..spot
+                            ..spot.clone()
                         },
                     ));
-                } else {
-                    kept.push(spot);
                 }
             }
-            *spots = kept;
         }
     }
     for (qslug, spot) in moved {
@@ -3182,14 +3119,13 @@ mod tests {
         let sim = fit_dungeon_transform(&data, "map02", "folly").expect("fit");
         assert!((sim.scale() - 2.0).abs() < 0.05, "scale {}", sim.scale());
         relocate_dungeon_spots(&mut data, "map02", "folly", &sim);
-        // Underground twin removed from overworld; surface spot kept.
+        // Copy-not-move: every overworld spot stays put.
         let bins = &data.containers["tooling-bin"].spots["map02"];
-        assert_eq!(bins.len(), 1);
-        assert_eq!((bins[0].x, bins[0].y), (500, 500));
-        // Geo: container + nearby objective moved; surface container stayed.
+        assert_eq!(bins.len(), 2);
         let over = &data.markers["map02"]["q1"];
-        assert_eq!(over.len(), 1);
-        assert_eq!((over[0].x, over[0].y), (500.0, 500.0));
+        assert_eq!(over.len(), 3);
+        assert!(over.iter().any(|s| (s.x, s.y) == (500.0, 500.0)));
+        // Geo: container + nearby objective mirrored to the dungeon.
         let under = &data.markers["folly"]["q1"];
         assert_eq!(under.len(), 2);
         assert!(under.iter().any(|s| (s.x - 2100.0).abs() < 6.0 && (s.y - 2100.0).abs() < 6.0));
