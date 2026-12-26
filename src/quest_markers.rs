@@ -688,7 +688,7 @@ fn add_route_doors(data: &mut QuestMarkersData, slug: &str, dungeon_name: &str, 
     for reflect in [false, true] {
         for (a1, b1) in &candidates {
             for (a2, b2) in &candidates {
-                if (*a1).x == (*a2).x && (*a1).y == (*a2).y {
+                if a1.x == a2.x && a1.y == a2.y {
                     continue;
                 }
                 let Some(sim) = fit_sim(*a1, *a2, *b1, *b2, reflect) else {
@@ -789,10 +789,10 @@ pub fn dungeon_presets(data: &QuestMarkersData, slug: &str) -> Vec<(String, Vec<
             continue;
         }
         all.push(ns.clone());
-        if types.iter().any(|t| *t == "loose-key") {
+        if types.contains(&"loose-key") {
             keys.push(ns.clone());
         }
-        if types.iter().any(|t| *t == "door") {
+        if types.contains(&"door") {
             doors.push(ns.clone());
         }
         if types.iter().any(|t| CHEST_TYPES.contains(t)) {

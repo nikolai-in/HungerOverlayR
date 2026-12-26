@@ -17,10 +17,7 @@ impl App {
         }
         let active = pins.iter().all(|p| self.map_pinned(p));
         for pin in pins {
-            let pinned = self.map_pinned(pin);
-            if active && pinned {
-                self.toggle_map_pin(pin);
-            } else if !active && !pinned {
+            if active == self.map_pinned(pin) {
                 self.toggle_map_pin(pin);
             }
         }
