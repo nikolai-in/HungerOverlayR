@@ -73,7 +73,7 @@ impl App {
             }
             if ui
                 .add(
-                    Button::new("\u{f52a} Exit overlay")
+                    Button::new("\u{e9ba} Exit overlay")
                         .min_size(Vec2::new(bw, 26.0))
                         .fill(c32([0.13, 0.16, 0.20, 1.0])),
                 )

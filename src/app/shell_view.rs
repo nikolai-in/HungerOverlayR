@@ -1,0 +1,960 @@
+//! Single-pane shell (v1 design): one window with a nav rail,
+//! top bar (global search + quick actions) and a content area
+//! that swaps views in place. Multi-window mode (the floating
+//! per-view windows in `view_window`) is unchanged when the
+//! Interface setting chooses it.
+
+use super::*;
+
+/// Design tokens (Penpot v1): rail/card surfaces and gold.
+const RAIL_BG: [f32; 4] = [0.059, 0.063, 0.075, 1.0]; // #0F1013
+const CARD_BG: [f32; 4] = [0.086, 0.094, 0.114, 1.0]; // #16181D
+const CARD_STROKE: [f32; 4] = [0.149, 0.157, 0.180, 1.0]; // #26282E
+const PILL_BG: [f32; 4] = [0.20, 0.153, 0.059, 1.0]; // #33270F
+const GOLD: [f32; 4] = [0.89, 0.714, 0.333, 1.0]; // #E3B655
+
+impl App {
+    /// Switch character to the next in the roster (rail card click).
+    pub(super) fn cycle_character(&mut self) {
+        let mut names: Vec<String> = self.progress.characters.keys().cloned().collect();
+        if names.len() < 2 {
+            return;
+        }
+        names.sort();
+        let current = self
+            .prefs
+            .character
+            .as_deref()
+            .unwrap_or(progress::LOCAL_CHARACTER)
+            .to_string();
+        let next = match names.iter().position(|n| *n == current) {
+            Some(i) => names[(i + 1) % names.len()].clone(),
+            None => names[0].clone(),
+        };
+        self.prefs.character = Some(next);
+        self.live_badges_dirty = true;
+        self.save_prefs();
+    }
+
+    /// One nav row (rail + settings section nav share it):
+    /// icon, optional label, optional right badge. Returns true
+    /// when clicked. `width` is the row width in points.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn nav_row(
+        &self,
+        ui: &mut Ui,
+        width: f32,
+        fs: f32,
+        glyph: &str,
+        label: &str,
+        active: bool,
+        collapsed: bool,
+        badge: Option<String>,
+    ) -> bool {
+        let h = 40.0 * fs;
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
+        let painter = ui.painter().clone();
+        if active {
+            painter.rect_filled(rect, CornerRadius::same(6), c32(PILL_BG));
+            painter.rect_filled(
+                Rect::from_min_size(rect.min, Vec2::new(3.0 * fs, h)),
+                CornerRadius::same(2),
+                c32(GOLD),
+            );
+        } else if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(6), c32([0.122, 0.129, 0.149, 1.0]));
+        }
+        let icon_color = if active { c32(GOLD) } else { c32([0.655, 0.671, 0.702, 1.0]) };
+        let icon_x = if collapsed {
+            rect.center().x
+        } else {
+            rect.min.x + 14.0 * fs
+        };
+        let align = if collapsed {
+            Align2::CENTER_CENTER
+        } else {
+            Align2::LEFT_CENTER
+        };
+        painter.text(
+            Pos2::new(icon_x, rect.center().y),
+            align,
+            glyph,
+            FontId::new(21.0 * fs, FontFamily::Proportional),
+            icon_color,
+        );
+        if !collapsed {
+            painter.text(
+                Pos2::new(rect.min.x + 46.0 * fs, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::new(13.0 * fs, FontFamily::Proportional),
+                if active {
+                    c32([0.949, 0.949, 0.941, 1.0])
+                } else {
+                    c32([0.655, 0.671, 0.702, 1.0])
+                },
+            );
+        }
+        if let Some(badge) = badge {
+            let bw = painter
+                .layout_no_wrap(
+                    badge.clone(),
+                    FontId::new(11.0 * fs, FontFamily::Proportional),
+                    c32(GOLD),
+                )
+                .size()
+                .x
+                + 14.0 * fs;
+            let bx = if collapsed {
+                icon_x + 10.0 * fs
+            } else {
+                rect.max.x - bw - 10.0 * fs
+            };
+            let by = if collapsed {
+                rect.min.y + 4.0 * fs
+            } else {
+                rect.center().y - 9.0 * fs
+            };
+            let brect = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, 18.0 * fs));
+            painter.rect_filled(brect, CornerRadius::same(9), c32(PILL_BG));
+            painter.text(
+                brect.center(),
+                Align2::CENTER_CENTER,
+                badge.as_str(),
+                FontId::new(11.0 * fs, FontFamily::Proportional),
+                c32(GOLD),
+            );
+        }
+        resp.clicked()
+    }
+
+    /// One rail nav item; clicking switches the single-pane view.
+    fn nav_item(
+        &mut self,
+        ui: &mut Ui,
+        width: f32,
+        fs: f32,
+        kind: ViewKind,
+        collapsed: bool,
+        badge: Option<String>,
+    ) {
+        let active = self.single_view() == kind;
+        if self.nav_row(ui, width, fs, kind.glyph(), kind.title(), active, collapsed, badge) {
+            self.set_single_view(kind);
+        }
+    }
+
+    /// Square icon button for the top bar / rail footers.
+    fn icon_button(
+        &self,
+        ui: &mut Ui,
+        glyph: &str,
+        size: f32,
+        active: bool,
+        tooltip: &str,
+    ) -> bool {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+        let painter = ui.painter().clone();
+        let bg = if active {
+            PILL_BG
+        } else if resp.hovered() {
+            [0.122, 0.129, 0.149, 1.0]
+        } else {
+            CARD_BG
+        };
+        painter.rect_filled(rect, CornerRadius::same(8), c32(bg));
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::new(size * 0.55, FontFamily::Proportional),
+            if active {
+                c32(GOLD)
+            } else {
+                c32([0.949, 0.949, 0.941, 1.0])
+            },
+        );
+        let clicked = resp.clicked();
+        if !tooltip.is_empty() {
+            resp.on_hover_text(tooltip.to_string());
+        }
+        clicked
+    }
+
+    /// Draw the single-pane shell (or the loose quick-map picture
+    /// when the quick map is active while hidden/holding).
+    pub(super) fn draw_shell(
+        &mut self,
+        ctx: &egui::Context,
+        images: &mut UiImages,
+        egui_state: &mut egui_winit::State,
+        canvas_alpha: f32,
+    ) {
+        self.suppress_picker = true;
+        // Quick-map rising edge (same as multi mode): switch to
+        // the player's last map; toggle mode also jumps to Map.
+        let quick_active = self.quick_map_active_now();
+        if quick_active && !self.quick_map_was_active {
+            if let Some(pos) = &self.prefs.quick_map_last {
+                if pos.slug != self.map.selected {
+                    self.map.selected = pos.slug.clone();
+                }
+                self.map.zoom = 1.0;
+                self.map.pan = [0.0, 0.0];
+            }
+            if self.prefs.quick_map_toggle_mode {
+                self.prefs.single_view = "map".to_string();
+                self.save_prefs();
+            }
+        }
+        self.quick_map_was_active = quick_active;
+        if self.ui_hidden && !quick_active {
+            self.suppress_picker = false;
+            return;
+        }
+        let loose = self.loose_map_now()
+            && (self.ui_hidden || self.quick_hold_active_now());
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+        let theme = self.theme();
+        let window_alpha = if loose {
+            self.map_alpha()
+        } else {
+            canvas_alpha
+        };
+        // Shell rect: saved panel bounds, defaults to the design
+        // board size, clamped to stay reachable on screen.
+        let screen = ctx
+            .input(|i| i.raw.screen_rect)
+            .unwrap_or_else(|| Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)));
+        let saved = self.prefs.bounds;
+        let def_pos = Pos2::new(
+            saved.map(|r| r.x as f32).unwrap_or(24.0),
+            saved.map(|r| r.y as f32).unwrap_or(24.0),
+        );
+        // A saved size below the shell minimums is treated as
+        // absent (older launcher bounds are much smaller). The
+        // persisted size (not the live rect) floors the window,
+        // so a layout measurement quirk cannot ratchet the size
+        // up frame by frame; user resizes persist via save_bounds.
+        let def_size = match saved {
+            Some(r) if r.width as f32 >= 880.0 * fs && r.height as f32 >= 560.0 * fs => {
+                Vec2::new(r.width as f32, r.height as f32)
+            }
+            _ => Vec2::new(1280.0 * fs, 800.0 * fs),
+        };
+        let pos = self.shell_pos.unwrap_or(def_pos);
+        let clamped_pos = Pos2::new(
+            pos.x.clamp(-(def_size.x - 80.0), (screen.width() - 80.0).max(0.0)),
+            pos.y.clamp(0.0, (screen.height() - 40.0).max(0.0)),
+        );
+        let frame = if loose {
+            Frame::new().fill(Color32::TRANSPARENT)
+        } else {
+            Frame::new()
+                .fill(c32([0.043, 0.047, 0.055, window_alpha]))
+                .stroke(Stroke::new(
+                    1.5,
+                    c32([
+                        theme.border[0],
+                        theme.border[1],
+                        theme.border[2],
+                        theme.border[3] * window_alpha,
+                    ]),
+                ))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::ZERO)
+                .shadow(egui::Shadow::NONE)
+        };
+        let mut window = egui::Window::new("shell")
+            .title_bar(false)
+            .collapsible(false)
+            .movable(false)
+            .resizable(true)
+            .frame(frame)
+            .min_size(Vec2::new(880.0 * fs, 560.0 * fs))
+            .fixed_pos(clamped_pos)
+            .default_size(def_size);
+        if loose {
+            window = window.resizable(false);
+        }
+        let resp = window.show(ctx, |ui| {
+            ui.set_opacity(window_alpha);
+            if ui.is_sizing_pass() {
+                ui.set_max_width((def_size.x - 4.0).max(60.0));
+            }
+            // Floor the measured content size at the shell size
+            // so the window does not collapse to the tallest
+            // column's natural height (rail allocation alone
+            // measured 519 in the sizing pass). Skip the floor
+            // while the user drags a resize edge/corner so
+            // shrink-drags are not fought.
+            let near_edge = self.shell_rect_live.is_some_and(|r| {
+                let (down, pos) = ctx.input(|i| {
+                    (
+                        i.pointer.button_down(egui::PointerButton::Primary),
+                        i.pointer.latest_pos(),
+                    )
+                });
+                down && pos.is_some_and(|p| r.expand(10.0).contains(p) && !r.shrink(14.0).contains(p))
+            });
+            if !near_edge {
+                ui.set_min_size(def_size);
+            }
+            if loose {
+                self.map(ui, images);
+            } else {
+                ui.horizontal(|ui| {
+                    // The rail must allocate its space in the
+                    // parent layout (a bare new_child would leave
+                    // the cursor at x=0 and the content column
+                    // would paint over the rail).
+                    let collapsed = self.prefs.rail_collapsed;
+                    let rail_w = (if collapsed { 72.0 } else { 216.0 }) * fs;
+                    // Fixed rail height from the shell size (not
+                    // available_height(), whose placer feedback
+                    // ratcheted the window +3px/frame).
+                    let rail_h = def_size.y;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(rail_w, rail_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_width(rail_w);
+                            self.rail_contents(ui, fs);
+                        },
+                    );
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        self.topbar(ui, clamped_pos);
+                        ui.separator();
+                        self.shell_content(ui, images, egui_state);
+                    });
+                });
+            }
+        });
+        self.suppress_picker = false;
+        let Some(resp) = resp else { return };
+        let outer = resp.response.rect;
+        let rect = crate::window_bounds::Rect {
+            x: outer.min.x.round() as i32,
+            y: outer.min.y.round() as i32,
+            width: outer.width().round() as i32,
+            height: outer.height().round() as i32,
+        };
+        self.shell_rect_live = Some(outer);
+        self.ui_rects.push((ViewKind::Launcher, rect));
+        // Persist shell bounds (debounced, like view windows).
+        // The outer rect is consistently the floored content
+        // size + 3px (frame stroke/margins); persist the
+        // content size so the saved bounds are a fixed point
+        // instead of ratcheting +3px per save.
+        let content_rect = crate::window_bounds::Rect {
+            width: (rect.width - 3).max(1),
+            height: (rect.height - 3).max(1),
+            ..rect
+        };
+        let pointer_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+        if self.prefs.bounds != Some(content_rect)
+            && !pointer_down
+            && self
+                .last_view_save
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250))
+        {
+            self.last_view_save = Some(std::time::Instant::now());
+            self.save_bounds(content_rect);
+        }
+    }
+
+    fn rail_contents(&mut self, ui: &mut Ui, fs: f32) {
+        let collapsed = self.prefs.rail_collapsed;
+        let rail_w = if collapsed { 72.0 } else { 216.0 } * fs;
+        // rail background (covers the allocated rail rect)
+        let bg_rect = ui.max_rect();
+        ui.painter()
+            .rect_filled(bg_rect, CornerRadius::ZERO, c32(RAIL_BG));
+        let child = ui;
+        // logo row
+        child.add_space(12.0 * fs);
+        child.horizontal(|ui| {
+            ui.add_space(if collapsed { 22.0 * fs } else { 12.0 * fs });
+            let (tile, _tr) = ui.allocate_exact_size(Vec2::splat(28.0 * fs), Sense::hover());
+            ui.painter().rect_filled(tile, CornerRadius::same(7), c32(PILL_BG));
+            ui.painter().text(
+                tile.center(),
+                Align2::CENTER_CENTER,
+                "\u{e9b2}",
+                FontId::new(17.0 * fs, FontFamily::Proportional),
+                c32(GOLD),
+            );
+            if !collapsed {
+                ui.add_space(8.0 * fs);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("HUNGER").size(15.0 * fs).color(c32([0.949, 0.949, 0.941, 1.0])));
+                    text_disabled(ui, "Overlay - v1 concept");
+                });
+            }
+        });
+        child.add_space(18.0 * fs);
+        let teach_count = self.learn.inbox().len();
+        for kind in [
+            ViewKind::Search,
+            ViewKind::Quests,
+            ViewKind::Keep,
+            ViewKind::Map,
+            ViewKind::Teach,
+        ] {
+            child.horizontal(|ui| {
+                ui.add_space(12.0 * fs);
+                let badge = if kind == ViewKind::Teach && teach_count > 0 {
+                    Some(teach_count.to_string())
+                } else {
+                    None
+                };
+                self.nav_item(ui, rail_w - 24.0 * fs, fs, kind, collapsed, badge);
+            });
+        }
+        child.add_space(10.0 * fs);
+        child.separator();
+        child.add_space(10.0 * fs);
+        for kind in [ViewKind::Settings, ViewKind::Debug] {
+            child.horizontal(|ui| {
+                ui.add_space(12.0 * fs);
+                self.nav_item(ui, rail_w - 24.0 * fs, fs, kind, collapsed, None);
+            });
+        }
+        // footer: character card + collapse toggle, pinned to bottom
+        let footer_h = (if collapsed { 148.0 } else { 104.0 }) * fs;
+        let spare = (child.available_height() - footer_h).max(0.0);
+        child.add_space(spare);
+        self.rail_footer(child, fs, collapsed);
+    }
+
+    fn rail_footer(&mut self, ui: &mut Ui, fs: f32, collapsed: bool) {
+        // Indent the footer like the nav rows (12px expanded,
+        // centered 36px card when collapsed).
+        let indent = if collapsed { 18.0 } else { 12.0 } * fs;
+        ui.horizontal(|ui| {
+            ui.add_space(indent);
+            ui.vertical(|ui| self.rail_footer_inner(ui, fs, collapsed));
+        });
+    }
+
+    fn rail_footer_inner(&mut self, ui: &mut Ui, fs: f32, collapsed: bool) {
+        // character card (click = switch character; sync icon syncs)
+        let card_w = (if collapsed { 36.0 } else { 192.0 }) * fs;
+        let card_h = 44.0 * fs;
+        let (rect, card_resp) = ui.allocate_exact_size(
+            Vec2::new(card_w, card_h),
+            Sense::click(),
+        );
+        let painter = ui.painter().clone();
+        painter.rect_filled(rect, CornerRadius::same(8), c32(CARD_BG));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, c32(CARD_STROKE)),
+            egui::StrokeKind::Inside,
+        );
+        let avatar_c = Pos2::new(
+            if collapsed {
+                rect.center().x
+            } else {
+                rect.min.x + 22.0 * fs
+            },
+            rect.center().y,
+        );
+        painter.circle_filled(avatar_c, 13.0 * fs, c32(PILL_BG));
+        let initial = self
+            .prefs
+            .character
+            .as_deref()
+            .unwrap_or(progress::LOCAL_CHARACTER)
+            .chars()
+            .next()
+            .unwrap_or('h')
+            .to_string()
+            .to_uppercase();
+        painter.text(
+            avatar_c,
+            Align2::CENTER_CENTER,
+            initial.as_str(),
+            FontId::new(13.0 * fs, FontFamily::Proportional),
+            c32(GOLD),
+        );
+        let card_clicked = card_resp.clicked();
+        card_resp.on_hover_text("Switch character");
+        let name = self
+            .prefs
+            .character
+            .clone()
+            .unwrap_or_else(|| progress::LOCAL_CHARACTER.to_string());
+        let display_name = title_case(&name);
+        let done_count = self
+            .progress
+            .characters
+            .get(&name)
+            .map(|c| c.done.len())
+            .unwrap_or(0);
+        let total_quests = self.db.as_ref().map(|d| d.quests().count()).unwrap_or(0);
+        if !collapsed {
+            painter.text(
+                Pos2::new(rect.min.x + 42.0 * fs, rect.min.y + 13.0 * fs),
+                Align2::LEFT_CENTER,
+                display_name.as_str(),
+                FontId::new(13.0 * fs, FontFamily::Proportional),
+                c32([0.949, 0.949, 0.941, 1.0]),
+            );
+            painter.text(
+                Pos2::new(rect.min.x + 42.0 * fs, rect.min.y + 31.0 * fs),
+                Align2::LEFT_CENTER,
+                format!("{done_count} of {total_quests} quests done").as_str(),
+                FontId::new(11.0 * fs, FontFamily::Proportional),
+                c32([0.655, 0.671, 0.702, 1.0]),
+            );
+        }
+        // Sync affordance inside the card (expanded only; when
+        // collapsed it gets its own button below the card).
+        let mut sync_clicked = false;
+        if !collapsed {
+            let sync_rect = Rect::from_min_size(
+                Pos2::new(rect.max.x - 32.0 * fs, rect.center().y - 14.0 * fs),
+                Vec2::splat(28.0 * fs),
+            );
+            let sync_resp =
+                ui.interact(sync_rect, ui.auto_id_with("rail-sync"), Sense::click());
+            painter.text(
+                sync_rect.center(),
+                Align2::CENTER_CENTER,
+                "\u{e627}",
+                FontId::new(18.0 * fs, FontFamily::Proportional),
+                c32([0.655, 0.671, 0.702, 1.0]),
+            );
+            sync_clicked = sync_resp.clicked();
+            sync_resp.on_hover_text("Sync Journal");
+        }
+        if sync_clicked {
+            self.sync_journal();
+        } else if card_clicked {
+            self.cycle_character();
+        }
+        ui.add_space(8.0 * fs);
+        if collapsed {
+            ui.horizontal(|ui| {
+                if self.icon_button(ui, "\u{e627}", 36.0 * fs, false, "Sync Journal") {
+                    self.sync_journal();
+                }
+            });
+            ui.add_space(8.0 * fs);
+        }
+        // collapse toggle (+ label when expanded)
+        let glyph = if collapsed { "\u{e5cc}" } else { "\u{e5cb}" };
+        ui.horizontal(|ui| {
+            ui.add_space(4.0 * fs);
+            if self.icon_button(
+                ui,
+                glyph,
+                36.0 * fs,
+                false,
+                if collapsed { "Expand rail" } else { "Collapse rail" },
+            ) {
+                self.prefs.rail_collapsed = !collapsed;
+                self.save_prefs();
+            }
+            if !collapsed {
+                ui.add_space(6.0 * fs);
+                text_disabled(ui, "Collapse");
+            }
+        });
+    }
+
+    fn topbar(&mut self, ui: &mut Ui, shell_pos: egui::Pos2) {
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+        let h = 52.0 * fs;
+        let (rect, drag_resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click_and_drag());
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let view = self.single_view();
+        // drag translate (topbar background drags the shell)
+        if drag_resp.dragged() {
+            let d = drag_resp.drag_delta();
+            self.shell_pos = Some(Pos2::new(shell_pos.x + d.x, shell_pos.y + d.y));
+        }
+        drag_resp.on_hover_cursor(egui::CursorIcon::Grab);
+        child.add_space(16.0 * fs);
+        child.label(
+            RichText::new(view.glyph())
+                .size(20.0 * fs)
+                .color(c32(GOLD)),
+        );
+        child.add_space(8.0 * fs);
+        child.label(
+            RichText::new(view.title())
+                .size(17.0 * fs)
+                .color(c32([0.949, 0.949, 0.941, 1.0])),
+        );
+        // Right group pinned to the right edge (right-to-left so
+        // the buttons can never overflow the window): hide,
+        // click-through, quick-map, then the search field.
+        let quick_active = self.quick_map_active_now();
+        let quick_tip = if self.prefs.quick_map_toggle_mode {
+            format!(
+                "Quick map ({})",
+                crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
+            )
+        } else {
+            format!(
+                "Quick map (hold {})",
+                crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
+            )
+        };
+        child.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center),
+            |child| {
+                child.add_space(12.0 * fs);
+                if self.icon_button(
+                    child,
+                    "\u{e8f5}",
+                    36.0 * fs,
+                    false,
+                    "Hide overlay (Ctrl+Shift+H)",
+                ) {
+                    self.set_ui_hidden(true);
+                }
+                child.add_space(8.0 * fs);
+                if self.icon_button(
+                    child,
+                    "\u{f1cd}",
+                    36.0 * fs,
+                    self.prefs.click_through,
+                    "Click-through",
+                ) {
+                    self.toggle_click_through();
+                }
+                child.add_space(8.0 * fs);
+                if self.icon_button(child, "\u{ec1c}", 36.0 * fs, quick_active, &quick_tip) {
+                    self.toggle_quick_map_bind();
+                }
+                child.add_space(10.0 * fs);
+                child.add(
+                    egui::TextEdit::singleline(&mut self.search_state.query)
+                        .hint_text("Search items, quests, NPCs...")
+                        .desired_width(380.0 * fs),
+                );
+                child.add_space(8.0 * fs);
+                child.label(
+                    RichText::new("\u{ef7a}")
+                        .size(18.0 * fs)
+                        .color(c32([0.655, 0.671, 0.702, 1.0])),
+                );
+            },
+        );
+    }
+
+    fn shell_content(
+        &mut self,
+        ui: &mut Ui,
+        images: &mut UiImages,
+        egui_state: &mut egui_winit::State,
+    ) {
+        match self.single_view() {
+            ViewKind::Search => self.search_single(ui, images),
+            // Views without their own full-height scroll manage
+            // get an outer scroll here so tall content scrolls
+            // instead of growing the shell window (multi-mode
+            // windows had vscroll for the same reason).
+            ViewKind::Quests => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| ui.vertical(|ui| self.quests(ui, images)));
+            }
+            ViewKind::Keep => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| ui.vertical(|ui| self.keep_items(ui, images)));
+            }
+            ViewKind::Map => self.map_single(ui, images, egui_state),
+            ViewKind::Teach => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| ui.vertical(|ui| self.teach(ui, images)));
+            }
+            ViewKind::Settings => self.settings_single(ui, images),
+            ViewKind::Debug => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| ui.vertical(|ui| self.debug(ui, images)));
+            }
+            _ => self.search_single(ui, images),
+        }
+    }
+
+    /// Search view in single-pane: category chips + results on
+    /// the left, Detail in the right column (same shell).
+    /// The top-bar field owns the query.
+    fn search_single(&mut self, ui: &mut Ui, images: &mut UiImages) {
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+        let Some(db) = self.db.clone() else {
+            text_disabled(ui, "No game data loaded.");
+            return;
+        };
+        let res_w = 470.0 * fs;
+        ui.horizontal_top(|ui| {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(
+                        ui.cursor().min,
+                        Vec2::new(res_w, ui.available_height()),
+                    ))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    ui.set_width(res_w);
+                    ui.add_space(12.0 * fs);
+                    ui.horizontal_wrapped(|ui| {
+                        let mut picked: Option<Option<String>> = None;
+                        if ui
+                            .selectable_label(
+                                self.search_state.active_section.is_none(),
+                                "All",
+                            )
+                            .clicked()
+                        {
+                            picked = Some(None);
+                        }
+                        for section in &db.section_names {
+                            let sel =
+                                self.search_state.active_section.as_deref() == Some(section.as_str());
+                            if ui.selectable_label(sel, section.as_str()).clicked() {
+                                picked = Some(Some(section.clone()));
+                            }
+                        }
+                        if let Some(section) = picked {
+                            self.search_state.active_section = section;
+                        }
+                    });
+                    let hits = db.search(
+                        &self.search_state.query,
+                        self.search_state.active_section.as_deref(),
+                        200,
+                    );
+                    let empty_query = self.search_state.query.trim().is_empty()
+                        && self.search_state.active_section.is_none();
+                    ui.add_space(6.0 * fs);
+                    if empty_query {
+                        text_disabled(
+                            ui,
+                            "Type above to search the local game database — items, quests, creatures, NPCs.",
+                        );
+                    } else if hits.is_empty() {
+                        text_disabled(ui, "No matching entries.");
+                    } else {
+                        text_disabled(ui, format!("{} results (up to 200)", hits.len()));
+                    }
+                    ui.add_space(6.0 * fs);
+                    let ctx = ui.ctx().clone();
+                    let mut chosen: Option<usize> = None;
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for index in &hits {
+                                let r = &db.records[*index];
+                                let selected = self.search_state.selected == Some(*index);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(res_w - 16.0 * fs, 56.0 * fs),
+                                    Sense::click(),
+                                );
+                                let painter = ui.painter().clone();
+                                if selected {
+                                    painter.rect_filled(rect, CornerRadius::same(6), c32(PILL_BG));
+                                    painter.rect_filled(
+                                        Rect::from_min_size(rect.min, Vec2::new(3.0 * fs, rect.height())),
+                                        CornerRadius::same(2),
+                                        c32(GOLD),
+                                    );
+                                } else if resp.hovered() {
+                                    painter.rect_filled(
+                                        rect,
+                                        CornerRadius::same(6),
+                                        c32([0.122, 0.129, 0.149, 1.0]),
+                                    );
+                                }
+                                if let Some(texture) = r.image.as_deref().and_then(|path| {
+                                    images.get(&ctx, &self.data_dir, path, 96)
+                                }) {
+                                    painter.image(
+                                        texture,
+                                        Rect::from_min_size(
+                                            Pos2::new(rect.min.x + 8.0 * fs, rect.min.y + 8.0 * fs),
+                                            Vec2::splat(40.0 * fs),
+                                        ),
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                painter.text(
+                                    Pos2::new(rect.min.x + 60.0 * fs, rect.min.y + 17.0 * fs),
+                                    Align2::LEFT_CENTER,
+                                    r.title.as_str(),
+                                    FontId::new(13.0 * fs, FontFamily::Proportional),
+                                    c32([0.949, 0.949, 0.941, 1.0]),
+                                );
+                                let meta = [Some(r.section.as_str()), r.rarity.as_deref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                painter.text(
+                                    Pos2::new(rect.min.x + 60.0 * fs, rect.min.y + 37.0 * fs),
+                                    Align2::LEFT_CENTER,
+                                    meta.as_str(),
+                                    FontId::new(11.0 * fs, FontFamily::Proportional),
+                                    c32([0.655, 0.671, 0.702, 1.0]),
+                                );
+                                if resp.clicked() {
+                                    chosen = Some(*index);
+                                }
+                                ui.add_space(6.0 * fs);
+                            }
+                            text_disabled(ui, "↑↓ move · Enter open · Esc back to results");
+                        });
+                    if let Some(index) = chosen {
+                        self.search_state.selected = Some(index);
+                    }
+                },
+            );
+            ui.separator();
+            // Detail column (fills the rest). ScrollArea content
+            // inherits the parent layout, so force vertical here
+            // (parent is horizontal_top).
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.vertical(|ui| match self.search_state.selected {
+                        Some(index) => {
+                            self.detail(ui, index, images);
+                        }
+                        None => {
+                            ui.add_space(24.0 * fs);
+                            text_disabled(ui, "Select a result to see its details here.");
+                        }
+                    })
+                });
+        });
+    }
+
+    /// Map view in single-pane: full-bleed map with the layers
+    /// panel floating at the right edge (collapsible to a slim
+    /// handle strip).
+    fn map_single(
+        &mut self,
+        ui: &mut Ui,
+        images: &mut UiImages,
+        egui_state: &mut egui_winit::State,
+    ) {
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+        let content_rect = ui.max_rect();
+        self.map(ui, images);
+        let collapsed = self.prefs.map_panel_collapsed;
+        let panel_w = if collapsed { 52.0 } else { 300.0 } * fs;
+        // content_rect starts at the window top (the top bar is
+        // inside it): float the panel below the top bar.
+        let py = content_rect.min.y + 52.0 * fs + 18.0 * fs;
+        let panel_h = (content_rect.max.y - py - 12.0 * fs).max(200.0 * fs);
+        let px = content_rect.max.x - panel_w - 12.0 * fs;
+        // Inline child UI over the map (not a nested Window: a
+        // nested Area loses the layering fight against the shell
+        // whenever the shell is clicked to front).
+        let panel_rect = Rect::from_min_size(Pos2::new(px, py), Vec2::new(panel_w, panel_h));
+        // Background drags starting on the panel stay on the
+        // panel (buttons added after sit on top of this).
+        ui.interact(
+            panel_rect,
+            ui.auto_id_with("map-panel-bg"),
+            Sense::click_and_drag(),
+        );
+        let painter = ui.painter().clone();
+        painter.rect_filled(
+            panel_rect,
+            CornerRadius::same(8),
+            c32([0.063, 0.071, 0.086, 0.97]),
+        );
+        painter.rect_stroke(
+            panel_rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, c32(CARD_STROKE)),
+            egui::StrokeKind::Inside,
+        );
+        let margin = if collapsed { 8.0 } else { 12.0 } * fs;
+        let inner_rect = panel_rect.shrink(margin);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        if collapsed {
+            child.vertical_centered(|ui| {
+                if self.icon_button(ui, "\u{e5cc}", 36.0 * fs, false, "Expand panel") {
+                    self.prefs.map_panel_collapsed = false;
+                    self.save_prefs();
+                }
+                ui.add_space(10.0 * fs);
+                for glyph in ["\u{e429}", "\u{f10d}", "\u{ef7a}"] {
+                    ui.label(
+                        RichText::new(glyph)
+                            .size(20.0 * fs)
+                            .color(c32(GOLD)),
+                    );
+                    ui.add_space(14.0 * fs);
+                }
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(&mut child, |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("\u{e429}")
+                                    .size(17.0 * fs)
+                                    .color(c32(GOLD)),
+                            );
+                            ui.add_space(6.0 * fs);
+                            text_colored(ui, GOLD, "Map panel");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if self.icon_button(
+                                        ui,
+                                        "\u{e5cb}",
+                                        28.0 * fs,
+                                        false,
+                                        "Collapse panel",
+                                    ) {
+                                        self.prefs.map_panel_collapsed = true;
+                                        self.save_prefs();
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+                        self.map_sidebar(ui, images, egui_state, true);
+                    });
+                });
+        }
+        self.ui_rects
+            .push((ViewKind::MapSidebar, rect_of(panel_rect)));
+        let _ = egui_state;
+    }
+}
+
+fn rect_of(r: Rect) -> crate::window_bounds::Rect {
+    crate::window_bounds::Rect {
+        x: r.min.x.round() as i32,
+        y: r.min.y.round() as i32,
+        width: r.width().round() as i32,
+        height: r.height().round() as i32,
+    }
+}

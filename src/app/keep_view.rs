@@ -162,7 +162,7 @@ impl App {
         let badge_text = if left == 0 {
             "✓".to_string()
         } else if row.quests.iter().any(|q| q.pinned) {
-            format!("\u{f005} {left}")
+            format!("\u{f09a} {left}")
         } else if row.quests.iter().any(|q| q.group == "story") {
             left.to_string()
         } else {

@@ -276,6 +276,7 @@ impl App {
         ui: &mut Ui,
         _images: &mut UiImages,
         egui_state: &mut egui_winit::State,
+        compact: bool,
     ) {
         self.ensure_map_markers();
         let map_list: Vec<(String, String)> = self
@@ -307,6 +308,13 @@ impl App {
             return;
         }
 
+        let selected_is_dungeon = self.map.markers.as_ref().is_some_and(|markers| {
+            markers
+                .maps
+                .iter()
+                .any(|m| m.slug == self.map.selected && m.parent.is_some())
+        });
+        if !compact {
         text_colored(ui, self.theme().heading, "Map");
         let mut picked_slug: Option<String> = None;
         egui::ComboBox::from_id_salt("map-select")
@@ -356,8 +364,10 @@ impl App {
             }
             resp.on_hover_text("Off: show only the dungeon fills (overworld background hidden).");
         }
+        }
         // Presets: built-in dungeon groups (dungeon maps only) plus
         // user pin presets, shareable as JSON via the clipboard.
+        if !compact {
         self.ensure_map_presets();
         {
             let builtin: Vec<(String, Vec<String>)> = if selected_is_dungeon {
@@ -566,6 +576,7 @@ impl App {
                 None => {}
             }
         }
+        }
         ui.separator();
         text_colored(ui, self.theme().heading, "Markers");
         let mut show_quest = self.prefs.show_quest_markers;
@@ -747,16 +758,18 @@ impl App {
                 self.save_prefs();
             }
         }
+        if !compact {
         ui.separator();
         text_colored(ui, self.theme().heading, "Minimap");
         self.quick_map_controls(ui, "##map-sidebar");
         self.quick_hold_key_control(ui, true);
         ui.add_space(6.0);
-        let resp = small_btn(ui, "\u{f013} Settings##map-sidebar-settings");
+        let resp = small_btn(ui, "\u{e8b8} Settings##map-sidebar-settings");
         if resp.clone().clicked() {
             self.set_view_open(ViewKind::Settings, true);
         }
         resp.on_hover_text("Open the full Settings window.");
+        }
     }
 
     /// Marker entries (quest steps + pins) for a map slug, in map

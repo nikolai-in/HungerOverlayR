@@ -167,6 +167,14 @@ fn install_fonts(ctx: &egui::Context) {
             );
         }
     }
+    // Material Symbols Outlined (bundled): the v1 icon set.
+    // Referenced by PUA codepoint (see ViewKind::glyph).
+    insert(
+        ctx,
+        "MaterialSymbols",
+        egui::FontData::from_static(include_bytes!("../assets/material-symbols-outlined.ttf")),
+        egui::FontPriority::Lowest,
+    );
     insert(
         ctx,
         "FontAwesome",

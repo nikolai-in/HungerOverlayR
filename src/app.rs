@@ -31,6 +31,7 @@ mod map_view;
 mod quests_view;
 mod search_view;
 mod settings_view;
+mod shell_view;
 mod teach_view;
 mod video_view;
 
@@ -96,21 +97,21 @@ impl ViewKind {
         }
     }
 
-    /// Title-bar/button glyph: Font Awesome Free solid icon
-    /// (bundled font, installed in main.rs). Detail keeps a
-    /// simple triangle (no FA equivalent needed).
+    /// Title-bar/button glyph: Material Symbols icon (bundled
+    /// font, installed in main.rs; codepoints from the font's
+    /// GSUB ligature table — see assets/material-symbols-outlined.ttf).
     pub fn glyph(&self) -> &'static str {
         match self {
-            Self::Launcher => "\u{f015}",
-            Self::Search => "\u{f002}",
-            Self::Quests => "\u{f005}",
-            Self::Keep => "\u{f024}",
-            Self::Map => "\u{f14e}",
-            Self::Teach => "\u{f518}",
-            Self::Settings => "\u{f013}",
-            Self::Detail => "▸",
-            Self::Debug => "\u{f188}",
-            Self::MapSidebar => "\u{f1de}",
+            Self::Launcher => "\u{e9b2}",       // home
+            Self::Search => "\u{ef7a}",         // search
+            Self::Quests => "\u{f09a}",         // star
+            Self::Keep => "\u{f0c6}",           // flag
+            Self::Map => "\u{e55b}",            // map
+            Self::Teach => "\u{ea19}",          // menu_book
+            Self::Settings => "\u{e8b8}",       // settings
+            Self::Detail => "\u{e873}",         // description
+            Self::Debug => "\u{e868}",          // bug_report
+            Self::MapSidebar => "\u{e429}",     // tune
         }
     }
 
@@ -367,7 +368,7 @@ fn theme_for(accent: &str) -> Theme {
             title_bg: [0.13, 0.11, 0.08, 0.98],
             title_active: [0.30, 0.24, 0.13, 1.0],
             title_collapsed: [0.10, 0.09, 0.07, 0.98],
-            heading: [0.96, 0.79, 0.40, 1.0],
+            heading: [0.89, 0.714, 0.333, 1.0],
             button_open: [0.42, 0.32, 0.15, 1.0],
             button_active: [0.32, 0.24, 0.12, 1.0],
             button_hovered: [0.25, 0.22, 0.16, 1.0],
@@ -392,12 +393,12 @@ fn canvas_style(theme: &Theme, font_scale: f32, alpha: f32) -> egui::Style {
     };
     let sized = |size: f32| FontId::new(size * fs, FontFamily::Proportional);
     style.text_styles.insert(TextStyle::Small, sized(11.0));
-    style.text_styles.insert(TextStyle::Body, sized(14.0));
-    style.text_styles.insert(TextStyle::Button, sized(14.0));
+    style.text_styles.insert(TextStyle::Body, sized(13.0));
+    style.text_styles.insert(TextStyle::Button, sized(13.0));
     style.text_styles.insert(TextStyle::Heading, sized(15.0));
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::new(13.0 * fs, FontFamily::Monospace),
+        FontId::new(12.0 * fs, FontFamily::Monospace),
     );
     let s = |v: f32| v * fs;
     style.spacing.item_spacing = Vec2::new(s(6.0), s(5.0));
@@ -405,18 +406,20 @@ fn canvas_style(theme: &Theme, font_scale: f32, alpha: f32) -> egui::Style {
     style.spacing.window_margin = Margin::symmetric((10.0 * fs) as i8, (8.0 * fs) as i8);
     style.spacing.indent = s(21.0);
     style.spacing.icon_width = s(14.0);
+    // v1 design tokens (Penpot): board #0B0C0E, card #16181D,
+    // selected pill #33270F, text #F2F2F0, muted #A7ABB3.
     let v = &mut style.visuals;
-    v.window_fill = c32([0.055, 0.06, 0.065, 1.0]);
-    v.panel_fill = c32([0.055, 0.06, 0.065, 1.0]);
-    v.extreme_bg_color = c32([0.09, 0.10, 0.11, 1.0]);
-    v.faint_bg_color = c32([0.09, 0.10, 0.11, 0.6]);
-    v.weak_text_color = Some(c32([0.62, 0.65, 0.68, 1.0]));
-    v.override_text_color = Some(c32([0.92, 0.93, 0.94, 1.0]));
-    v.selection.bg_fill = c32(theme.button_open);
-    v.widgets.inactive.bg_fill = c32([0.11, 0.12, 0.13, 1.0]);
-    v.widgets.inactive.weak_bg_fill = c32([0.11, 0.12, 0.13, 1.0]);
-    v.widgets.hovered.bg_fill = c32([0.19, 0.21, 0.23, 1.0]);
-    v.widgets.active.bg_fill = c32([0.24, 0.29, 0.33, 1.0]);
+    v.window_fill = c32([0.043, 0.047, 0.055, 1.0]);
+    v.panel_fill = c32([0.043, 0.047, 0.055, 1.0]);
+    v.extreme_bg_color = c32([0.086, 0.094, 0.114, 1.0]);
+    v.faint_bg_color = c32([0.086, 0.094, 0.114, 0.6]);
+    v.weak_text_color = Some(c32([0.655, 0.671, 0.702, 1.0]));
+    v.override_text_color = Some(c32([0.949, 0.949, 0.941, 1.0]));
+    v.selection.bg_fill = c32([0.20, 0.153, 0.059, 1.0]);
+    v.widgets.inactive.bg_fill = c32([0.086, 0.094, 0.114, 1.0]);
+    v.widgets.inactive.weak_bg_fill = c32([0.086, 0.094, 0.114, 1.0]);
+    v.widgets.hovered.bg_fill = c32([0.122, 0.129, 0.149, 1.0]);
+    v.widgets.active.bg_fill = c32([0.149, 0.157, 0.180, 1.0]);
     // Title-bar fill for the active window (egui paints it from
     // the "open" widget visuals); the frame fill carries the
     // inactive title colour. Alpha baked in (see doc comment).
@@ -595,6 +598,35 @@ struct NativePrefs {
     /// (0.3..1.0; takes over from the global opacity then).
     #[serde(default = "default_pinned_opacity")]
     pinned_opacity: f32,
+    /// Interface layout: "single" (one shell with nav rail,
+    /// the v1 default) or "multi" (floating windows, v0 style).
+    /// See Settings → Interface.
+    #[serde(default = "default_interface_mode")]
+    interface_mode: String,
+    /// Current view in single-pane mode (view key).
+    #[serde(default = "default_single_view")]
+    single_view: String,
+    /// Settings section shown in single-pane mode.
+    #[serde(default = "default_settings_section")]
+    settings_section: String,
+    /// Single-pane rail collapsed to icon-only.
+    #[serde(default)]
+    rail_collapsed: bool,
+    /// Map floating panel collapsed to its handle strip (single-pane).
+    #[serde(default)]
+    map_panel_collapsed: bool,
+}
+
+fn default_interface_mode() -> String {
+    "single".to_string()
+}
+
+fn default_single_view() -> String {
+    "search".to_string()
+}
+
+fn default_settings_section() -> String {
+    "interface".to_string()
 }
 
 fn default_pinned_opacity() -> f32 {
@@ -669,6 +701,11 @@ impl Default for NativePrefs {
             capture_fps: 10,
             quick_map_last: None,
             pinned_opacity: 0.72,
+            interface_mode: default_interface_mode(),
+            single_view: default_single_view(),
+            settings_section: default_settings_section(),
+            rail_collapsed: false,
+            map_panel_collapsed: false,
         }
     }
 }
@@ -1089,6 +1126,17 @@ pub struct App {
     /// flushes on quit — see `prefs_flush_due`.
     prefs_pending: bool,
     prefs_changed_at: Option<Instant>,
+    /// Single-pane mode is drawing this frame: character
+    /// pickers inside views are suppressed (the rail card
+    /// carries character identity/switching instead).
+    suppress_picker: bool,
+    /// Single-pane shell top-left (points), while dragging or
+    /// after a drag this session; None = use saved bounds.
+    shell_pos: Option<egui::Pos2>,
+    /// Last frame's shell outer rect (live size floor for the
+    /// single-pane window; updated every frame, unlike the
+    /// debounced persisted bounds).
+    shell_rect_live: Option<egui::Rect>,
 }
 
 impl App {
@@ -1197,6 +1245,9 @@ impl App {
             sidebar_fit_h: 0.0,
             prefs_pending: false,
             prefs_changed_at: None,
+            suppress_picker: false,
+            shell_pos: None,
+            shell_rect_live: None,
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
@@ -1234,12 +1285,59 @@ impl App {
     }
 
     /// Toggle a secondary view window (Alt+1..7 in the main loop).
+    /// In single-pane mode Alt+digit jumps straight to the view
+    /// (the shell always shows exactly one view).
     pub fn toggle_view(&mut self, kind: ViewKind) {
+        if self.is_single() {
+            self.set_single_view(kind);
+            return;
+        }
         let open = self.view_open(kind);
         self.set_view_open(kind, !open);
         // Opening the Map also brings up its sidebar window.
         if kind == ViewKind::Map && !open {
             self.set_view_open(ViewKind::MapSidebar, true);
+        }
+    }
+
+    /// Single-pane interface (one shell, nav rail) vs the v0
+    /// multi-window floating layout. See Settings → Interface.
+    pub fn is_single(&self) -> bool {
+        self.prefs.interface_mode == "single"
+    }
+
+    pub fn single_view(&self) -> ViewKind {
+        ViewKind::from_key(&self.prefs.single_view).unwrap_or(ViewKind::Search)
+    }
+
+    pub fn set_single_view(&mut self, kind: ViewKind) {
+        match kind {
+            ViewKind::Launcher | ViewKind::Detail | ViewKind::MapSidebar => return,
+            _ => {}
+        }
+        if self.prefs.single_view != kind.key() {
+            self.prefs.single_view = kind.key().to_string();
+            self.save_prefs();
+        }
+    }
+
+    pub fn set_interface_mode(&mut self, mode: &str) {
+        if self.prefs.interface_mode != mode {
+            self.prefs.interface_mode = mode.to_string();
+            // Bounds are shared between the shell and the
+            // multi-mode launcher; a shell-sized rect would make
+            // a giant launcher, so drop bounds that look
+            // shell-written when switching to multi (the
+            // launcher then takes its compact default size).
+            if mode == "multi" {
+                if let Some(b) = self.prefs.bounds {
+                    if b.width >= 880 && b.height >= 560 {
+                        self.prefs.bounds = None;
+                    }
+                }
+            }
+            self.save_prefs();
+            self.ui_dirty = true;
         }
     }
 
@@ -1966,6 +2064,11 @@ impl App {
     /// shown normally, while hidden if a pinned window remains to
     /// draw, and whenever the quick-map picture is active.
     pub fn canvas_visible(&self) -> bool {
+        if self.is_single() {
+            // Single-pane: the shell hides with the overlay;
+            // only the quick-map loose picture stays up.
+            return !self.ui_hidden || self.quick_map_active_now();
+        }
         !self.ui_hidden || self.any_pinned_open() || self.quick_map_active_now()
     }
 
@@ -2025,6 +2128,12 @@ impl App {
             while self.scan_ms_history.len() > 180 {
                 self.scan_ms_history.pop_front();
             }
+        }
+        // Single-pane interface: one shell window (rail + top bar
+        // + content) instead of floating per-view windows.
+        if self.is_single() {
+            self.draw_shell(ctx, images, egui_state, canvas_alpha);
+            return;
         }
         // Hidden (hide/show hotkey): only pinned windows draw. The
         // OS canvas itself follows `canvas_visible` in main.rs, so
@@ -2279,7 +2388,7 @@ impl App {
                 ViewKind::Quests => self.quests(ui, images),
                 ViewKind::Keep => self.keep_items(ui, images),
                 ViewKind::Map => self.map(ui, images),
-                ViewKind::MapSidebar => self.map_sidebar(ui, images, egui_state),
+                ViewKind::MapSidebar => self.map_sidebar(ui, images, egui_state, false),
                 ViewKind::Teach => self.teach(ui, images),
                 ViewKind::Settings => self.settings(ui, images),
                 ViewKind::Debug => self.debug(ui, images),
@@ -2452,7 +2561,7 @@ impl App {
                 painter.text(
                     Pos2::new(px0 + 10.0, y0 + 10.0),
                     Align2::CENTER_CENTER,
-                    "\u{f08d}",
+                    "\u{f10d}",
                     FontId::new(fs_body * 1.15, FontFamily::Proportional),
                     pin_col,
                 );
@@ -2479,7 +2588,7 @@ impl App {
                 painter.text(
                     Pos2::new(sx + 10.0, y0 + 10.0),
                     Align2::CENTER_CENTER,
-                    "\u{f1de}",
+                    "\u{e429}",
                     FontId::new(fs_body * 1.15, FontFamily::Proportional),
                     scol,
                 );
@@ -2524,7 +2633,7 @@ impl App {
                     painter.text(
                         Pos2::new(upd_x + 10.0, y0 + 10.0),
                         Align2::CENTER_CENTER,
-                        "\u{f33d}",
+                        "\u{f090}",
                         FontId::new(fs_body * 1.15, FontFamily::Proportional),
                         col,
                     );
