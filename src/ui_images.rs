@@ -1,4 +1,4 @@
-// Lazy OpenGL texture cache for images shipped in the original app's data/images directory.
+// Lazy egui texture cache for images shipped in the original app's data/images directory.
 // Thumbnail decode/resize runs on a small background pool: decoding a
 // gallery of icons synchronously on the UI thread froze the overlay for
 // seconds on first visit to a tab (measured ~9s for 88 icons in debug).
@@ -9,8 +9,7 @@ use std::{
     thread,
 };
 
-use glow::HasContext;
-use imgui::TextureId;
+use egui::{Color32, TextureFilter, TextureHandle, TextureId, TextureOptions, TextureWrapMode};
 
 use crate::image_path::image_file;
 
@@ -19,14 +18,33 @@ type ThumbnailResult = (String, Option<(Vec<u8>, u32, u32)>);
 
 const LOADER_THREADS: usize = 4;
 
+/// Uploaded thumbnails keep mipmaps (the 4096px map is minified hard at
+/// small window sizes; plain bilinear without mips turns it to mush).
+fn texture_options() -> TextureOptions {
+    TextureOptions {
+        magnification: TextureFilter::Linear,
+        minification: TextureFilter::Linear,
+        wrap_mode: TextureWrapMode::ClampToEdge,
+        mipmap_mode: Some(TextureFilter::Linear),
+    }
+}
+
+fn color_image(rgba: &[u8], width: u32, height: u32) -> egui::ColorImage {
+    let pixels: Vec<Color32> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]))
+        .collect();
+    egui::ColorImage::new([width as usize, height as usize], pixels)
+}
+
 #[derive(Default)]
 pub struct UiImages {
-    ids: HashMap<String, TextureId>,
-    // Keep texture handles alive for as long as ImGui can refer to their IDs.
-    textures: Vec<glow::Texture>,
+    ids: HashMap<String, TextureHandle>,
     // Re-uploadable textures (e.g. the live video replay preview), keyed by
     // name, with the generation of the last upload for change detection.
-    dynamic: HashMap<String, (glow::Texture, u64)>,
+    dynamic: HashMap<String, (TextureHandle, u64)>,
     // Background thumbnail loading state.
     loading: HashSet<String>,
     failed: HashSet<String>,
@@ -43,7 +61,7 @@ impl UiImages {
     /// then the uploaded texture on a later call.
     pub fn get(
         &mut self,
-        gl: &glow::Context,
+        ctx: &egui::Context,
         data_dir: &Path,
         site_path: &str,
         max_size: u32,
@@ -53,7 +71,7 @@ impl UiImages {
         // download switches folders, same-path images must not
         // keep serving the previous folder's textures.
         self.get_file(
-            gl,
+            ctx,
             &file,
             max_size,
             &format!("{}|{site_path}#{max_size}", data_dir.display()),
@@ -66,14 +84,14 @@ impl UiImages {
     /// Generated on the background loaders from the chart itself.
     pub fn get_cutout(
         &mut self,
-        gl: &glow::Context,
+        ctx: &egui::Context,
         data_dir: &Path,
         site_path: &str,
         max_size: u32,
     ) -> Option<TextureId> {
         let file = image_file(&data_dir.join("images"), site_path);
         self.get_file(
-            gl,
+            ctx,
             &file,
             max_size,
             &format!("{}|cutout|{site_path}#{max_size}", data_dir.display()),
@@ -87,15 +105,15 @@ impl UiImages {
     /// but note a replaced file keeps serving the cached texture).
     pub fn get_file(
         &mut self,
-        gl: &glow::Context,
+        ctx: &egui::Context,
         file: &Path,
         max_size: u32,
         cache_key: &str,
         cutout: bool,
     ) -> Option<TextureId> {
-        self.drain_loaded(gl);
-        if let Some(id) = self.ids.get(cache_key) {
-            return Some(*id);
+        self.drain_loaded(ctx);
+        if let Some(handle) = self.ids.get(cache_key) {
+            return Some(handle.id());
         }
         if self.failed.contains(cache_key) || self.loading.contains(cache_key) {
             return None;
@@ -126,8 +144,10 @@ impl UiImages {
     }
 
     pub fn is_pending_cutout(&self, data_dir: &Path, site_path: &str, max_size: u32) -> bool {
-        self.loading
-            .contains(&format!("{}|cutout|{site_path}#{max_size}", data_dir.display()))
+        self.loading.contains(&format!(
+            "{}|cutout|{site_path}#{max_size}",
+            data_dir.display()
+        ))
     }
 
     /// Drain finished decode results into the ready queue; returns how
@@ -194,67 +214,18 @@ impl UiImages {
     }
 
     /// Upload any finished thumbnails and retire their loading markers.
-    fn drain_loaded(&mut self, gl: &glow::Context) {
+    fn drain_loaded(&mut self, ctx: &egui::Context) {
         self.poll_results();
         while let Some((key, result)) = self.ready.pop_front() {
             match result {
                 Some((rgba, width, height)) => {
                     self.loading.remove(&key);
-                    let texture = unsafe { gl.create_texture().ok() };
-                    if let Some(texture) = texture {
-                        unsafe {
-                            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                            gl.tex_parameter_i32(
-                                glow::TEXTURE_2D,
-                                glow::TEXTURE_MIN_FILTER,
-                                glow::LINEAR_MIPMAP_LINEAR as i32,
-                            );
-                            gl.tex_parameter_i32(
-                                glow::TEXTURE_2D,
-                                glow::TEXTURE_MAG_FILTER,
-                                glow::LINEAR as i32,
-                            );
-                            gl.tex_parameter_i32(
-                                glow::TEXTURE_2D,
-                                glow::TEXTURE_WRAP_S,
-                                glow::CLAMP_TO_EDGE as i32,
-                            );
-                            gl.tex_parameter_i32(
-                                glow::TEXTURE_2D,
-                                glow::TEXTURE_WRAP_T,
-                                glow::CLAMP_TO_EDGE as i32,
-                            );
-                            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-                            gl.tex_image_2d(
-                                glow::TEXTURE_2D,
-                                0,
-                                glow::RGBA8 as i32,
-                                width as i32,
-                                height as i32,
-                                0,
-                                glow::RGBA,
-                                glow::UNSIGNED_BYTE,
-                                glow::PixelUnpackData::Slice(Some(&rgba)),
-                            );
-                            // Mipmaps + anisotropy: maps/items are minified
-                            // hard at small window sizes, and plain bilinear
-                            // without mips turns the 4096px map to mush.
-                            gl.generate_mipmap(glow::TEXTURE_2D);
-                            let max_aniso = gl.get_parameter_i32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT);
-                            if max_aniso > 0 {
-                                gl.tex_parameter_f32(
-                                    glow::TEXTURE_2D,
-                                    glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT,
-                                    (max_aniso as f32).min(16.0),
-                                );
-                            }
-                            gl.bind_texture(glow::TEXTURE_2D, None);
-                        }
-                        // SimpleTextureMap uses the GL texture name as TextureId.
-                        let id = TextureId::new(texture.0.get() as usize);
-                        self.ids.insert(key, id);
-                        self.textures.push(texture);
-                    }
+                    let handle = ctx.load_texture(
+                        format!("thumb:{key}"),
+                        color_image(&rgba, width, height),
+                        texture_options(),
+                    );
+                    self.ids.insert(key, handle);
                 }
                 None => {
                     self.loading.remove(&key);
@@ -269,7 +240,7 @@ impl UiImages {
     /// again with the same generation is a no-op returning the cached ID.
     pub fn upsert_dynamic(
         &mut self,
-        gl: &glow::Context,
+        ctx: &egui::Context,
         key: &str,
         generation: u64,
         rgba: &[u8],
@@ -285,63 +256,30 @@ impl UiImages {
         {
             return None;
         }
-        if let Some((texture, uploaded_generation)) = self.dynamic.get(key) {
+        if let Some((handle, uploaded_generation)) = self.dynamic.get(key) {
             if *uploaded_generation == generation {
-                return Some(TextureId::new(texture.0.get() as usize));
+                return Some(handle.id());
             }
         }
-        let texture = match self.dynamic.get(key) {
-            Some((texture, _)) => *texture,
+        let needed = (width as usize) * (height as usize) * 4;
+        let image = color_image(&rgba[..needed], width, height);
+        match self.dynamic.get_mut(key) {
+            Some((handle, uploaded_generation)) => {
+                handle.set(image, texture_options());
+                *uploaded_generation = generation;
+                Some(handle.id())
+            }
             None => {
-                let texture = unsafe { gl.create_texture().ok()? };
-                self.dynamic.insert(key.to_string(), (texture, generation));
-                texture
+                let handle = ctx.load_texture(key, image, texture_options());
+                let id = handle.id();
+                self.dynamic.insert(key.to_string(), (handle, generation));
+                Some(id)
             }
-        };
-        unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                width as i32,
-                height as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(rgba)),
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
         }
-        if let Some((_, uploaded_generation)) = self.dynamic.get_mut(key) {
-            *uploaded_generation = generation;
-        }
-        Some(TextureId::new(texture.0.get() as usize))
     }
 
     pub fn cached_count(&self) -> usize {
-        self.textures.len()
+        self.ids.len()
     }
 }
 
@@ -372,8 +310,7 @@ fn dungeon_cutout(rgba: &mut image::RgbaImage) {
             let mut row = 0u32;
             for x in 0..wu {
                 row += mask[y * wu + x] as u32;
-                integral[(y + 1) * (wu + 1) + x + 1] =
-                    integral[y * (wu + 1) + x + 1] + row;
+                integral[(y + 1) * (wu + 1) + x + 1] = integral[y * (wu + 1) + x + 1] + row;
             }
         }
         let mut next = vec![0u8; wu * hu];

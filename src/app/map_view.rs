@@ -78,7 +78,7 @@ impl App {
 
     /// "Pin on map" bar for item/container detail views (mirrors upstream):
     /// toggles this record's Map Pin and summarises where it can be found.
-    pub(super) fn map_pin_bar(&mut self, ui: &Ui, record: &Record) {
+    pub(super) fn map_pin_bar(&mut self, ui: &mut Ui, record: &Record) {
         self.ensure_map_markers();
         let (pin, summary) = {
             let Some(data) = &self.map.markers else {
@@ -124,33 +124,32 @@ impl App {
                 _ => return,
             }
         };
-        let label = if self.map_pinned(&pin) {
-            "Unpin from map"
-        } else {
-            "Pin on map"
-        };
-        if ui.button(label) {
-            self.toggle_map_pin(&pin);
-        }
-        // Per-item disable (e.g. already collected), for item pins.
-        if let Some(slug) = pin.strip_prefix("item:") {
-            ui.same_line();
-            let hidden = self.map_hidden(slug);
-            let hide_label = if hidden { "Show pins" } else { "Hide pins" };
-            if ui.button(hide_label) {
-                self.toggle_map_hidden(slug);
+        ui.horizontal(|ui| {
+            let label = if self.map_pinned(&pin) {
+                "Unpin from map"
+            } else {
+                "Pin on map"
+            };
+            if ui.button(label).clicked() {
+                self.toggle_map_pin(&pin);
             }
-            if ui.is_item_hovered() {
-                ui.tooltip_text(
+            // Per-item disable (e.g. already collected), for item pins.
+            if let Some(slug) = pin.strip_prefix("item:") {
+                let hidden = self.map_hidden(slug);
+                let hide_label = if hidden { "Show pins" } else { "Hide pins" };
+                let hide_resp = ui.button(hide_label);
+                if hide_resp.clone().clicked() {
+                    self.toggle_map_hidden(slug);
+                }
+                hide_resp.on_hover_text(
                     "Disable this item's pins everywhere without unpinning (useful once collected).",
                 );
             }
-        }
-        ui.same_line();
-        ui.text_disabled(summary);
+            text_disabled(ui, summary);
+        });
     }
 
-    pub(super) fn map(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+    pub(super) fn map(&mut self, ui: &mut Ui, images: &mut UiImages) {
         self.ensure_map_markers();
         let quest_file = self
             .data_dir
@@ -159,8 +158,8 @@ impl App {
             .join("expedition")
             .join("quests.en.json");
         let Some(markers) = &self.map.markers else {
-            ui.text_disabled("No captured quest map data found yet.");
-            ui.text_disabled(format!("Expected {}", quest_file.display()));
+            text_disabled(ui, "No captured quest map data found yet.");
+            text_disabled(ui, format!("Expected {}", quest_file.display()));
             return;
         };
         if !markers.maps.iter().any(|map| map.slug == self.map.selected) {
@@ -180,12 +179,13 @@ impl App {
         };
         let (map_w, map_h) = (map.w.max(1.0) as f32, map.h.max(1.0) as f32);
         let slug = map.slug.clone();
+        let ctx = ui.ctx().clone();
         let cutout = !self.prefs.dungeon_background && map.parent.is_some();
         let texture = map.image.as_deref().and_then(|path| {
             if cutout {
-                images.get_cutout(gl, &self.data_dir, path, 4096)
+                images.get_cutout(&ctx, &self.data_dir, path, 4096)
             } else {
-                images.get(gl, &self.data_dir, path, 4096)
+                images.get(&ctx, &self.data_dir, path, 4096)
             }
         });
         let image_path = map.image.clone();
@@ -193,59 +193,37 @@ impl App {
         // Item thumbnails next to markers at high zoom (when the
         // show-images setting is on).
         let show_images = self.prefs.show_marker_images && self.map.zoom >= 2.0;
-        let mut entry_tex: Vec<Option<imgui::TextureId>> = Vec::with_capacity(entries.len());
+        let mut entry_tex: Vec<Option<TextureId>> = Vec::with_capacity(entries.len());
         for e in &entries {
             let tex = if show_images {
                 e.img
                     .as_deref()
-                    .and_then(|p| images.get(gl, &self.data_dir, p, 96))
+                    .and_then(|p| images.get(&ctx, &self.data_dir, p, 96))
             } else {
                 None
             };
             entry_tex.push(tex);
         }
 
-        let avail = ui.content_region_avail();
+        let avail = ui.available_size();
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
-        // Current outer window size (before entering the child):
-        // chrome must be measured against THIS frame's size, not
-        // last frame's, or the fit alternates between two sizes.
-        let parent_size = ui.window_size();
-        // Loose (quick-mode) map: transparent child background so
-        // only the map texture shows through.
-        let _child_bg = if self.loose_map_now() {
-            Some(ui.push_style_color(StyleColor::ChildBg, [0.0, 0.0, 0.0, 0.0]))
-        } else {
-            None
-        };
         match texture {
             Some(texture) => {
-                ui.child_window("map-viewport")
-                    .size([avail[0], avail[1]])
-                    .scroll_bar(false)
-                    .scrollable(false)
-                    .build(|| {
-                        let avail = ui.content_region_avail();
-                        let origin = ui.cursor_screen_pos();
-                        // Chrome = this frame's outer window size
-                        // minus this viewport.
-                        if parent_size[0] > 0.0 && parent_size[1] > 0.0 {
-                            self.map.chrome_w = (parent_size[0] - avail[0]).clamp(0.0, 500.0);
-                            self.map.chrome_h = (parent_size[1] - avail[1]).clamp(0.0, 400.0);
-                        }
-                        self.draw_map_contents(
-                            ui,
-                            texture,
-                            &entries,
-                            &entry_tex,
-                            map_w,
-                            map_h,
-                            origin,
-                            avail,
-                            true,
-                            self.map_alpha(),
-                        );
-                    });
+                let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+                // Chrome = last frame's outer window size minus
+                // this viewport (one frame of lag, damped by the
+                // fit threshold in view_window).
+                let parent_size = self.map.last_size;
+                if parent_size[0] > 0.0 && parent_size[1] > 0.0 {
+                    self.map.chrome_w = (parent_size[0] - avail.x).clamp(0.0, 500.0);
+                    self.map.chrome_h = (parent_size[1] - avail.y).clamp(0.0, 400.0);
+                }
+                if self.loose_map_now() {
+                    response.clone().on_hover_cursor(egui::CursorIcon::Grabbing);
+                }
+                self.draw_map_contents(
+                    ui, texture, &entries, &entry_tex, map_w, map_h, rect, response, true,
+                );
             }
             None if image_path.as_deref().is_some_and(|path| {
                 if cutout {
@@ -255,34 +233,35 @@ impl App {
                 }
             }) =>
             {
-                // Loading spinner: eight dots pulsing around a circle
-                // (this imgui version has no arc primitive), with a
-                // label beneath.
-                let origin = ui.cursor_screen_pos();
-                let center = [origin[0] + avail[0] / 2.0, origin[1] + avail[1] / 2.0];
+                // Loading spinner: eight dots pulsing around a circle,
+                // with a label beneath.
+                let (_, rect) = ui.allocate_space(avail);
+                let center = rect.center();
                 let radius = 13.0 * fs;
-                self.map.spinner_t += ui.io().delta_time;
+                let dt = ui.ctx().input(|i| i.predicted_dt);
+                self.map.spinner_t += dt;
                 let t = self.map.spinner_t;
-                let dl = ui.get_window_draw_list();
+                // Loose (quick-mode) map: transparent background so
+                // only the spinner/label show through.
+                let painter = ui.painter().clone();
                 for i in 0..8 {
                     let a = i as f32 * std::f32::consts::FRAC_PI_4;
                     let pulse = 0.5 + 0.5 * (t * 4.0 - a).cos();
                     let alpha = 0.15 + 0.85 * pulse;
-                    let p = [center[0] + a.cos() * radius, center[1] + a.sin() * radius];
-                    dl.add_circle(p, 2.4 * fs, [0.85, 0.85, 0.85, alpha])
-                        .filled(true)
-                        .build();
+                    let p = Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius);
+                    painter.circle_filled(p, 2.4 * fs, c32([0.85, 0.85, 0.85, alpha]));
                 }
-                let label = "Loading map…";
-                let ts = ui.calc_text_size(label);
-                dl.add_text(
-                    [center[0] - ts[0] / 2.0, center[1] + radius + 8.0],
-                    [0.7, 0.7, 0.7, 1.0],
-                    label,
+                let body = body_font_size(ui);
+                painter.text(
+                    Pos2::new(center.x, center.y + radius + 8.0),
+                    Align2::CENTER_CENTER,
+                    "Loading map…",
+                    FontId::new(body, FontFamily::Proportional),
+                    c32([0.7, 0.7, 0.7, 1.0]),
                 );
             }
             None => {
-                ui.text_disabled("Map image isn't in data/images yet.");
+                text_disabled(ui, "Map image isn't in data/images yet.");
             }
         }
     }
@@ -292,10 +271,16 @@ impl App {
     /// selector/zoom, marker layers + size, legend of current
     /// pins, and the Minimap settings/keybind (duplicated from
     /// Settings).
-    pub(super) fn map_sidebar(&mut self, ui: &Ui, _gl: &glow::Context, _images: &mut UiImages) {
+    pub(super) fn map_sidebar(
+        &mut self,
+        ui: &mut Ui,
+        _images: &mut UiImages,
+        egui_state: &mut egui_winit::State,
+    ) {
         self.ensure_map_markers();
         let map_list: Vec<(String, String)> = self
-            .map.markers
+            .map
+            .markers
             .as_ref()
             .map(|markers| {
                 markers
@@ -318,42 +303,44 @@ impl App {
             .map(|(_, name)| name.clone())
             .unwrap_or_else(|| "No map selected".to_string());
         if map_list.is_empty() {
-            ui.text_disabled("No captured quest map data found yet.");
+            text_disabled(ui, "No captured quest map data found yet.");
             return;
         }
 
-        ui.text_colored(self.theme().heading, "Map");
-        let _iw = ui.push_item_width((ui.content_region_avail()[0] - 20.0).max(60.0));
-        if let Some(combo) = ui.begin_combo("##map-select", &map_name) {
-            for (slug, name) in &map_list {
-                if ui
-                    .selectable_config(name)
-                    .selected(slug == &self.map.selected)
-                    .build()
-                {
-                    self.map.selected = slug.clone();
-                    self.map.zoom = 1.0;
-                    self.map.pan = [0.0, 0.0];
+        text_colored(ui, self.theme().heading, "Map");
+        let mut picked_slug: Option<String> = None;
+        egui::ComboBox::from_id_salt("map-select")
+            .selected_text(map_name)
+            .width((ui.available_width() - 20.0).max(60.0))
+            .show_ui(ui, |ui| {
+                for (slug, name) in &map_list {
+                    if ui
+                        .selectable_label(slug == &self.map.selected, name.as_str())
+                        .clicked()
+                    {
+                        picked_slug = Some(slug.clone());
+                    }
                 }
-            }
-            drop(combo);
-        }
-        drop(_iw);
-        ui.spacing();
-        if small_btn(ui, "-##map-zoom-out") {
-            self.map.zoom = (self.map.zoom / 1.25).clamp(1.0, 8.0);
-        }
-        ui.same_line();
-        ui.text(format!("{:.0}%", self.map.zoom * 100.0));
-        ui.same_line();
-        if small_btn(ui, "+##map-zoom-in") {
-            self.map.zoom = (self.map.zoom * 1.25).clamp(1.0, 8.0);
-        }
-        ui.same_line();
-        if small_btn(ui, "Fit##map-zoom-fit") {
+            });
+        if let Some(slug) = picked_slug {
+            self.map.selected = slug;
             self.map.zoom = 1.0;
             self.map.pan = [0.0, 0.0];
         }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if small_btn(ui, "-##map-zoom-out").clicked() {
+                self.map.zoom = (self.map.zoom / 1.25).clamp(1.0, 8.0);
+            }
+            ui.label(format!("{:.0}%", self.map.zoom * 100.0));
+            if small_btn(ui, "+##map-zoom-in").clicked() {
+                self.map.zoom = (self.map.zoom * 1.25).clamp(1.0, 8.0);
+            }
+            if small_btn(ui, "Fit##map-zoom-fit").clicked() {
+                self.map.zoom = 1.0;
+                self.map.pan = [0.0, 0.0];
+            }
+        });
         let selected_is_dungeon = self.map.markers.as_ref().is_some_and(|markers| {
             markers
                 .maps
@@ -362,15 +349,12 @@ impl App {
         });
         if selected_is_dungeon {
             let mut bg = self.prefs.dungeon_background;
-            if ui.checkbox("Map background", &mut bg) {
+            let resp = ui.checkbox(&mut bg, "Map background");
+            if resp.changed() {
                 self.prefs.dungeon_background = bg;
                 self.save_prefs();
             }
-            if ui.is_item_hovered() {
-                ui.tooltip_text(
-                    "Off: show only the dungeon fills (overworld background hidden).",
-                );
-            }
+            resp.on_hover_text("Off: show only the dungeon fills (overworld background hidden).");
         }
         // Presets: built-in dungeon groups (dungeon maps only) plus
         // user pin presets, shareable as JSON via the clipboard.
@@ -387,8 +371,7 @@ impl App {
             } else {
                 Vec::new()
             };
-            let user_presets: Vec<MapPreset> =
-                self.map.presets.clone().unwrap_or_default();
+            let user_presets: Vec<MapPreset> = self.map.presets.clone().unwrap_or_default();
             enum PresetAction {
                 Toggle(Vec<String>),
                 Delete(usize),
@@ -398,16 +381,16 @@ impl App {
                 Import,
             }
             let mut action: Option<PresetAction> = None;
-            ui.text_colored(self.theme().heading, "Presets");
-            if !user_presets.is_empty() {
-                ui.same_line();
-                if small_btn(ui, "Export all##preset-export-all") {
-                    action = Some(PresetAction::ExportAll);
+            ui.horizontal(|ui| {
+                text_colored(ui, self.theme().heading, "Presets");
+                if !user_presets.is_empty() {
+                    let resp = small_btn(ui, "Export all##preset-export-all");
+                    if resp.clone().clicked() {
+                        action = Some(PresetAction::ExportAll);
+                    }
+                    resp.on_hover_text("Copy all saved presets as one JSON to the clipboard.");
                 }
-                if ui.is_item_hovered() {
-                    ui.tooltip_text("Copy all saved presets as one JSON to the clipboard.");
-                }
-            }
+            });
             for (name, pins) in &builtin {
                 let active = pins.iter().all(|p| self.map_pinned(p));
                 let label = format!(
@@ -416,40 +399,38 @@ impl App {
                     name,
                     pins.len()
                 );
-                if small_btn(ui, &label) {
-                    action = Some(PresetAction::Toggle(pins.clone()));
-                }
-                ui.same_line_with_spacing(0.0, 4.0);
-                ui.text_disabled(if active { "on" } else { "off" });
+                ui.horizontal(|ui| {
+                    if small_btn(ui, &label).clicked() {
+                        action = Some(PresetAction::Toggle(pins.clone()));
+                    }
+                    text_disabled(ui, if active { "on" } else { "off" });
+                });
             }
             // Saved-preset explorer: searchable scrollable list.
             if !user_presets.is_empty() {
-                ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
-                ui.input_text("##preset-explorer-filter", &mut self.map.preset_query)
-                    .hint("Search saved presets…")
-                    .build();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.map.preset_query)
+                        .hint_text("Search saved presets…")
+                        .desired_width(ui.available_width().max(60.0)),
+                );
                 let query = self.map.preset_query.trim().to_lowercase();
                 let filtered: Vec<(usize, &MapPreset)> = user_presets
                     .iter()
                     .enumerate()
-                    .filter(|(_, p)| {
-                        query.is_empty() || p.name.to_lowercase().contains(&query)
-                    })
+                    .filter(|(_, p)| query.is_empty() || p.name.to_lowercase().contains(&query))
                     .collect();
-                let list_h = 116.0;
-                let list_w = ui.content_region_avail()[0];
-                ui.child_window("preset-explorer")
-                    .size([list_w, list_h])
-                    .build(|| {
+                egui::ScrollArea::vertical()
+                    .max_height(116.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                         if filtered.is_empty() {
-                            ui.text_disabled("No matching presets.");
+                            text_disabled(ui, "No matching presets.");
                         }
                         for (idx, preset) in &filtered {
                             let active = !preset.pins.is_empty()
                                 && preset.pins.iter().all(|p| self.map_pinned(p));
                             let shown: String = if preset.name.chars().count() > 22 {
-                                let cut: String =
-                                    preset.name.chars().take(21).collect();
+                                let cut: String = preset.name.chars().take(21).collect();
                                 format!("{cut}…")
                             } else {
                                 preset.name.clone()
@@ -460,50 +441,50 @@ impl App {
                                 shown,
                                 preset.pins.len()
                             );
-                            if small_btn(ui, &label) {
-                                action = Some(PresetAction::Toggle(preset.pins.clone()));
-                            }
-                            if ui.is_item_hovered() && shown != preset.name {
-                                ui.tooltip_text(&preset.name);
-                            }
-                            ui.same_line_with_spacing(0.0, 2.0);
-                            if small_btn(ui, format!("⧉##preset-copy-{idx}")) {
-                                action = Some(PresetAction::Copy((*preset).clone()));
-                            }
-                            if ui.is_item_hovered() {
-                                ui.tooltip_text("Copy preset JSON to clipboard (shareable).");
-                            }
-                            ui.same_line_with_spacing(0.0, 2.0);
-                            if small_btn(ui, format!("✕##preset-del-{idx}")) {
-                                action = Some(PresetAction::Delete(*idx));
-                            }
+                            ui.horizontal(|ui| {
+                                let resp = small_btn(ui, &label);
+                                if resp.clone().clicked() {
+                                    action = Some(PresetAction::Toggle(preset.pins.clone()));
+                                }
+                                if shown != preset.name {
+                                    resp.on_hover_text(preset.name.as_str());
+                                }
+                                let copy_resp = small_btn(ui, format!("⧉##preset-copy-{idx}"));
+                                if copy_resp.clone().clicked() {
+                                    action = Some(PresetAction::Copy((*preset).clone()));
+                                }
+                                copy_resp
+                                    .on_hover_text("Copy preset JSON to clipboard (shareable).");
+                                if small_btn(ui, format!("✕##preset-del-{idx}")).clicked() {
+                                    action = Some(PresetAction::Delete(*idx));
+                                }
+                            });
                         }
                     });
             }
             if user_presets.is_empty() && builtin.is_empty() {
-                ui.text_disabled("No presets yet.");
+                text_disabled(ui, "No presets yet.");
             }
-            ui.spacing();
-            ui.set_next_item_width((ui.content_region_avail()[0] * 0.55).max(60.0));
-            ui.input_text("##preset-name", &mut self.map.preset_name)
-                .hint("Preset name…")
-                .build();
-            ui.same_line_with_spacing(0.0, 4.0);
-            if small_btn(ui, "Save pins##preset-save") {
-                action = Some(PresetAction::Save);
-            }
-            if ui.is_item_hovered() {
-                ui.tooltip_text("Save the current gold pins (not quest markers) as a preset.");
-            }
-            ui.same_line_with_spacing(0.0, 2.0);
-            if small_btn(ui, "Import##preset-import") {
-                action = Some(PresetAction::Import);
-            }
-            if ui.is_item_hovered() {
-                ui.tooltip_text("Import preset JSON from the clipboard.");
-            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.map.preset_name)
+                        .hint_text("Preset name…")
+                        .desired_width((ui.available_width() * 0.55).max(60.0)),
+                );
+                let resp = small_btn(ui, "Save pins##preset-save");
+                if resp.clone().clicked() {
+                    action = Some(PresetAction::Save);
+                }
+                resp.on_hover_text("Save the current gold pins (not quest markers) as a preset.");
+                let resp = small_btn(ui, "Import##preset-import");
+                if resp.clone().clicked() {
+                    action = Some(PresetAction::Import);
+                }
+                resp.on_hover_text("Import preset JSON from the clipboard.");
+            });
             if let Some(status) = &self.map.preset_status {
-                ui.text_disabled(status);
+                text_disabled(ui, status.as_str());
             }
             match action {
                 Some(PresetAction::Toggle(pins)) => self.toggle_pin_group(&pins),
@@ -523,14 +504,14 @@ impl App {
                     let n = user_presets.len();
                     let body = serde_json::json!({ "version": 1, "presets": user_presets });
                     if let Ok(s) = serde_json::to_string_pretty(&body) {
-                        ui.set_clipboard_text(&s);
+                        ui.ctx().copy_text(s);
                         self.map.preset_status =
                             Some(format!("Copied {n} preset(s) to clipboard."));
                     }
                 }
                 Some(PresetAction::Copy(preset)) => {
                     if let Ok(s) = serde_json::to_string_pretty(&preset) {
-                        ui.set_clipboard_text(&s);
+                        ui.ctx().copy_text(s);
                         self.map.preset_status =
                             Some(format!("Copied '{}' JSON to clipboard.", preset.name));
                     }
@@ -549,9 +530,7 @@ impl App {
                             name: name.clone(),
                             pins: pins.clone(),
                         };
-                        if let Some(existing) =
-                            list.iter_mut().find(|p| p.name == entry.name)
-                        {
+                        if let Some(existing) = list.iter_mut().find(|p| p.name == entry.name) {
                             *existing = entry;
                         } else {
                             list.push(entry);
@@ -564,18 +543,15 @@ impl App {
                     }
                 }
                 Some(PresetAction::Import) => {
-                    let text = ui.clipboard_text().unwrap_or_default();
+                    let text = egui_state.clipboard_text().unwrap_or_default();
                     let imported = parse_preset_json(&text);
                     if imported.is_empty() {
-                        self.map.preset_status =
-                            Some("Clipboard has no preset JSON.".to_string());
+                        self.map.preset_status = Some("Clipboard has no preset JSON.".to_string());
                     } else {
                         let n = imported.len();
                         let list = self.map.presets.get_or_insert_with(Vec::new);
                         for inc in imported {
-                            if let Some(existing) =
-                                list.iter_mut().find(|p| p.name == inc.name)
-                            {
+                            if let Some(existing) = list.iter_mut().find(|p| p.name == inc.name) {
                                 *existing = inc;
                             } else {
                                 list.push(inc);
@@ -591,48 +567,54 @@ impl App {
             }
         }
         ui.separator();
-        ui.text_colored(self.theme().heading, "Markers");
+        text_colored(ui, self.theme().heading, "Markers");
         let mut show_quest = self.prefs.show_quest_markers;
-        if ui.checkbox("Quest steps", &mut show_quest) {
+        if ui.checkbox(&mut show_quest, "Quest steps").changed() {
             self.prefs.show_quest_markers = show_quest;
             self.save_prefs();
         }
         let mut show_pins = self.prefs.show_gold_pins;
-        if ui.checkbox("Gold pins", &mut show_pins) {
+        if ui.checkbox(&mut show_pins, "Gold pins").changed() {
             self.prefs.show_gold_pins = show_pins;
             self.save_prefs();
         }
         let mut show_images_sb = self.prefs.show_marker_images;
-        if ui.checkbox("Item images", &mut show_images_sb) {
+        if ui.checkbox(&mut show_images_sb, "Item images").changed() {
             self.prefs.show_marker_images = show_images_sb;
             self.live_badges_dirty = true;
             self.save_prefs();
         }
         let mut show_legends = self.prefs.show_legends;
-        if ui.checkbox("Legends", &mut show_legends) {
+        if ui.checkbox(&mut show_legends, "Legends").changed() {
             self.prefs.show_legends = show_legends;
             self.save_prefs();
         }
         let mut marker_size = self.prefs.marker_size.clamp(0.5, 2.5);
         if ui
-            .slider_config("Marker size", 0.5, 2.5)
-            .display_format("%.1f")
-            .build(&mut marker_size)
+            .add(
+                egui::Slider::new(&mut marker_size, 0.5..=2.5)
+                    .text("Marker size")
+                    .custom_formatter(|v, _| format!("{v:.1}")),
+            )
+            .changed()
         {
             self.prefs.marker_size = snap_to(marker_size, 0.1);
             self.save_prefs();
         }
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], "●");
-        ui.same_line_with_spacing(0.0, 3.0);
-        ui.text("Map Pin");
-        ui.text_colored(crate::quest_markers::PALETTE[0], "●");
-        ui.same_line_with_spacing(0.0, 3.0);
-        ui.text("Quest step");
-        ui.text_colored([0.52, 0.52, 0.55, 1.0], "●");
-        ui.same_line_with_spacing(0.0, 3.0);
-        ui.text("Next stage");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("●").color(c32([0.96, 0.79, 0.4, 1.0])));
+            ui.label("Map Pin");
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("●").color(c32(crate::quest_markers::PALETTE[0])));
+            ui.label("Quest step");
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("●").color(c32([0.52, 0.52, 0.55, 1.0])));
+            ui.label("Next stage");
+        });
         ui.separator();
-        ui.text_colored(self.theme().heading, "Quests");
+        text_colored(ui, self.theme().heading, "Quests");
         let quest_rows: Vec<(usize, String, String)> = {
             let character = self.current_character().cloned().unwrap_or_default();
             let numbered = crate::quest_markers::active_quests(
@@ -645,7 +627,8 @@ impl App {
                 .iter()
                 .map(|q| {
                     let title = self
-                        .map.markers
+                        .map
+                        .markers
                         .as_ref()
                         .and_then(|m| m.quests.get(&q.slug))
                         .map(|info| info.title.clone())
@@ -655,11 +638,14 @@ impl App {
                 .collect()
         };
         if quest_rows.is_empty() {
-            ui.text_disabled("No active quests — pin or track quests to show them here.");
+            text_disabled(
+                ui,
+                "No active quests — pin or track quests to show them here.",
+            );
         }
         for (n, slug, title) in &quest_rows {
             let mut shown = !self.prefs.hidden_quests.contains(slug);
-            if ui.checkbox(format!("{n}. {title}"), &mut shown) {
+            if ui.checkbox(&mut shown, format!("{n}. {title}")).changed() {
                 if shown {
                     self.prefs.hidden_quests.retain(|k| k != slug);
                 } else {
@@ -670,7 +656,7 @@ impl App {
         }
 
         ui.separator();
-        ui.text_colored(self.theme().heading, "Pins");
+        text_colored(ui, self.theme().heading, "Pins");
         // Editable pin list: ✕ removes, search below adds (items and
         // containers from the marker data). Mutations apply after the
         // markers borrow ends.
@@ -679,34 +665,31 @@ impl App {
         if let Some(markers) = &self.map.markers {
             for (idx, pin) in self.prefs.map_pins.iter().enumerate() {
                 if let Some(info) = crate::quest_markers::pin_info(markers, pin) {
-                    let spots = crate::quest_markers::pin_spots(
-                        markers,
-                        &self.map.selected,
-                        pin,
-                        0.0,
-                    )
-                    .len();
-                    if small_btn(ui, format!("✕##pin-remove-{idx}")) {
-                        remove_idx = Some(idx);
-                    }
-                    ui.same_line_with_spacing(0.0, 3.0);
-                    ui.text_colored([0.96, 0.79, 0.4, 1.0], "●");
-                    ui.same_line_with_spacing(0.0, 3.0);
-                    if spots > 0 {
-                        ui.text(format!("{} ({spots})", info.label));
-                    } else {
-                        ui.text(&info.label);
-                    }
+                    let spots =
+                        crate::quest_markers::pin_spots(markers, &self.map.selected, pin, 0.0)
+                            .len();
+                    ui.horizontal(|ui| {
+                        if small_btn(ui, format!("✕##pin-remove-{idx}")).clicked() {
+                            remove_idx = Some(idx);
+                        }
+                        ui.label(RichText::new("●").color(c32([0.96, 0.79, 0.4, 1.0])));
+                        if spots > 0 {
+                            ui.label(format!("{} ({spots})", info.label));
+                        } else {
+                            ui.label(&info.label);
+                        }
+                    });
                 }
             }
             if self.prefs.map_pins.is_empty() {
-                ui.text_disabled("No pins yet — search below to add one.");
+                text_disabled(ui, "No pins yet — search below to add one.");
             }
-            ui.spacing();
-            ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
-            ui.input_text("##pin-filter", &mut self.map.pin_query)
-                .hint("Search items/containers to pin…")
-                .build();
+            ui.add_space(6.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.map.pin_query)
+                    .hint_text("Search items/containers to pin…")
+                    .desired_width(ui.available_width().max(60.0)),
+            );
             let query = self.map.pin_query.trim().to_lowercase();
             if !query.is_empty() {
                 let mut shown = 0usize;
@@ -719,11 +702,12 @@ impl App {
                         continue;
                     }
                     if entry.label.to_lowercase().contains(&query) {
-                        if small_btn(ui, format!("Pin##pin-add-{pin}")) {
-                            add_pin = Some(pin.clone());
-                        }
-                        ui.same_line_with_spacing(0.0, 3.0);
-                        ui.text(&entry.label);
+                        ui.horizontal(|ui| {
+                            if small_btn(ui, format!("Pin##pin-add-{pin}")).clicked() {
+                                add_pin = Some(pin.clone());
+                            }
+                            ui.label(&entry.label);
+                        });
                         shown += 1;
                     }
                 }
@@ -735,16 +719,17 @@ impl App {
                         continue;
                     }
                     if container.label.to_lowercase().contains(&query) {
-                        if small_btn(ui, format!("Pin##pin-add-{ns}")) {
-                            add_pin = Some(ns.clone());
-                        }
-                        ui.same_line_with_spacing(0.0, 3.0);
-                        ui.text(format!("{} (container)", container.label));
+                        ui.horizontal(|ui| {
+                            if small_btn(ui, format!("Pin##pin-add-{ns}")).clicked() {
+                                add_pin = Some(ns.clone());
+                            }
+                            ui.label(format!("{} (container)", container.label));
+                        });
                         shown += 1;
                     }
                 }
                 if shown == 0 {
-                    ui.text_disabled("No matches.");
+                    text_disabled(ui, "No matches.");
                 }
             }
         }
@@ -763,16 +748,15 @@ impl App {
             }
         }
         ui.separator();
-        ui.text_colored(self.theme().heading, "Minimap");
+        text_colored(ui, self.theme().heading, "Minimap");
         self.quick_map_controls(ui, "##map-sidebar");
         self.quick_hold_key_control(ui, true);
-        ui.spacing();
-        if small_btn(ui, "\u{f013} Settings##map-sidebar-settings") {
+        ui.add_space(6.0);
+        let resp = small_btn(ui, "\u{f013} Settings##map-sidebar-settings");
+        if resp.clone().clicked() {
             self.set_view_open(ViewKind::Settings, true);
         }
-        if ui.is_item_hovered() {
-            ui.tooltip_text("Open the full Settings window.");
-        }
+        resp.on_hover_text("Open the full Settings window.");
     }
 
     /// Marker entries (quest steps + pins) for a map slug, in map
@@ -862,166 +846,159 @@ impl App {
         // Marker layer toggles (Map sidebar).
         if !self.prefs.show_quest_markers || !self.prefs.show_gold_pins {
             entries.retain(|e| {
-                (!e.pin && self.prefs.show_quest_markers)
-                    || (e.pin && self.prefs.show_gold_pins)
+                (!e.pin && self.prefs.show_quest_markers) || (e.pin && self.prefs.show_gold_pins)
             });
         }
         entries
     }
 
-    /// Draws the map image + markers into the given rect.
+    /// Draws the map image + markers into the given viewport rect.
     /// `interactive` enables drag-pan, wheel zoom, and hover
-    /// tooltips (Map window); the pinned-map picture passes
-    /// false and just renders the current framing. `alpha` is
-    /// applied explicitly to the
-    /// image and every marker colour: ImGui's style alpha only
-    /// affects widget/style colours, never explicit draw-list
-    /// colours, so without this the picture ignores all opacity
-    /// settings.
+    /// tooltips (Map window). Opacity comes from the window-level
+    /// `Ui::set_opacity` in `view_window` (egui multiplies every
+    /// shape's alpha), so colours here are full-strength.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_map_contents(
         &mut self,
-        ui: &Ui,
-        texture: imgui::TextureId,
+        ui: &mut Ui,
+        texture: TextureId,
         entries: &[MapEntry],
-        entry_tex: &[Option<imgui::TextureId>],
+        entry_tex: &[Option<TextureId>],
         map_w: f32,
         map_h: f32,
-        origin: [f32; 2],
-        avail: [f32; 2],
+        viewport: Rect,
+        response: Response,
         interactive: bool,
-        alpha: f32,
     ) {
-        let fit_scale = (avail[0] / map_w).min(avail[1] / map_h);
-        let fit_size = [map_w * fit_scale, map_h * fit_scale];
-        let mouse_pos = ui.io().mouse_pos;
-        let hovered = interactive
-            && mouse_pos[0] >= origin[0]
-            && mouse_pos[0] <= origin[0] + avail[0]
-            && mouse_pos[1] >= origin[1]
-            && mouse_pos[1] <= origin[1] + avail[1];
+        let avail = viewport.size();
+        let origin = viewport.min;
+        let fit_scale = (avail.x / map_w).min(avail.y / map_h);
+        let fit_size = Vec2::new(map_w * fit_scale, map_h * fit_scale);
+        let pointer_pos = ui.ctx().input(|i| i.pointer.latest_pos());
+        let hovered = interactive && pointer_pos.is_some_and(|p| viewport.contains(p));
         if !interactive {
             self.map.dragging = false;
         }
-        if hovered && ui.io().mouse_down[0] {
+        if interactive && response.drag_started() {
             self.map.dragging = true;
         }
-        if interactive && ui.io().mouse_down[0] && self.map.dragging {
-            let delta = ui.io().mouse_delta;
-            self.map.pan[0] += delta[0];
-            self.map.pan[1] += delta[1];
+        if interactive && self.map.dragging && response.dragged() {
+            let delta = response.drag_delta();
+            self.map.pan[0] += delta.x;
+            self.map.pan[1] += delta.y;
         }
-        if !ui.io().mouse_down[0] {
+        if response.drag_stopped() {
             self.map.dragging = false;
         }
         if hovered {
-            let wheel = ui.io().mouse_wheel;
+            // egui-winit converts wheel lines to points at ~53pt
+            // per notch; normalise back to notches for the zoom.
+            let wheel = ui.ctx().input(|i| i.smooth_scroll_delta.y) / 53.0;
             if wheel != 0.0 {
-                let old_zoom = self.map.zoom;
-                let new_zoom = (old_zoom * 1.15f32.powf(wheel)).clamp(1.0, 8.0);
-                if (new_zoom - old_zoom).abs() > f32::EPSILON {
-                    let rel = [mouse_pos[0] - origin[0], mouse_pos[1] - origin[1]];
-                    self.map.pan = [
-                        rel[0] - (rel[0] - self.map.pan[0]) * (new_zoom / old_zoom),
-                        rel[1] - (rel[1] - self.map.pan[1]) * (new_zoom / old_zoom),
-                    ];
-                    self.map.zoom = new_zoom;
+                if let Some(mouse_pos) = pointer_pos {
+                    let old_zoom = self.map.zoom;
+                    let new_zoom = (old_zoom * 1.15f32.powf(wheel)).clamp(1.0, 8.0);
+                    if (new_zoom - old_zoom).abs() > f32::EPSILON {
+                        let rel = Vec2::new(mouse_pos.x - origin.x, mouse_pos.y - origin.y);
+                        self.map.pan = [
+                            rel.x - (rel.x - self.map.pan[0]) * (new_zoom / old_zoom),
+                            rel.y - (rel.y - self.map.pan[1]) * (new_zoom / old_zoom),
+                        ];
+                        self.map.zoom = new_zoom;
+                    }
                 }
             }
         }
-        let img_size = [fit_size[0] * self.map.zoom, fit_size[1] * self.map.zoom];
+        let img_size = Vec2::new(fit_size.x * self.map.zoom, fit_size.y * self.map.zoom);
         let m = self.prefs.marker_size.clamp(0.5, 2.5);
         for axis in 0..2 {
-            self.map.pan[axis] = if img_size[axis] <= avail[axis] {
-                (avail[axis] - img_size[axis]) / 2.0
+            let (img, av, pan) = match axis {
+                0 => (img_size.x, avail.x, self.map.pan[0]),
+                _ => (img_size.y, avail.y, self.map.pan[1]),
+            };
+            self.map.pan[axis] = if img <= av {
+                (av - img) / 2.0
             } else {
-                self.map.pan[axis].clamp(avail[axis] - img_size[axis], 0.0)
+                pan.clamp(av - img, 0.0)
             };
         }
-        let img_min = [origin[0] + self.map.pan[0], origin[1] + self.map.pan[1]];
+        let img_min = Pos2::new(origin.x + self.map.pan[0], origin.y + self.map.pan[1]);
+        let img_rect = Rect::from_min_size(img_min, img_size);
         let mut hover_text: Option<String> = None;
-        {
-            let draw_list = ui.get_window_draw_list();
-            draw_list.with_clip_rect(origin, [origin[0] + avail[0], origin[1] + avail[1]], || {
-                draw_list
-                    .add_image(
-                        texture,
-                        img_min,
-                        [img_min[0] + img_size[0], img_min[1] + img_size[1]],
+        let body = body_font_size(ui);
+        let font = FontId::new(body, FontFamily::Proportional);
+        let clip = viewport.intersect(ui.clip_rect());
+        let painter = ui.painter().clone().with_clip_rect(clip);
+        painter.image(
+            texture,
+            img_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        for (e, tex) in entries.iter().zip(entry_tex.iter()) {
+            let p = Pos2::new(
+                img_min.x + e.x as f32 / map_w * img_size.x,
+                img_min.y + e.y as f32 / map_h * img_size.y,
+            );
+            if e.pin {
+                painter.circle_filled(p, 8.0 * m, c32([0.08, 0.08, 0.08, 0.9]));
+                painter.circle_filled(p, 6.0 * m, c32([0.96, 0.79, 0.4, 1.0]));
+                painter.circle_filled(p, (2.5 * m).max(1.5), c32([0.1, 0.1, 0.1, 1.0]));
+            } else {
+                let (color, outline_a) = if e.dimmed {
+                    ([0.52, 0.52, 0.55, 0.5], 0.5)
+                } else {
+                    (
+                        crate::quest_markers::PALETTE
+                            [(e.n.max(1) - 1) % crate::quest_markers::PALETTE.len()],
+                        0.92,
                     )
-                    .col([1.0, 1.0, 1.0, alpha])
-                    .build();
-                for (e, tex) in entries.iter().zip(entry_tex.iter()) {
-                    let p = [
-                        img_min[0] + e.x as f32 / map_w * img_size[0],
-                        img_min[1] + e.y as f32 / map_h * img_size[1],
-                    ];
-                    if e.pin {
-                        draw_list
-                            .add_circle(p, 8.0 * m, [0.08, 0.08, 0.08, 0.9 * alpha])
-                            .filled(true)
-                            .build();
-                        draw_list
-                            .add_circle(p, 6.0 * m, [0.96, 0.79, 0.4, alpha])
-                            .filled(true)
-                            .build();
-                        draw_list
-                            .add_circle(p, (2.5 * m).max(1.5), [0.1, 0.1, 0.1, alpha])
-                            .filled(true)
-                            .build();
-                    } else {
-                        let (color, outline_a) = if e.dimmed {
-                            ([0.52, 0.52, 0.55, 0.5], 0.5)
-                        } else {
-                            (
-                                crate::quest_markers::PALETTE
-                                    [(e.n.max(1) - 1) % crate::quest_markers::PALETTE.len()],
-                                0.92,
-                            )
-                        };
-                        draw_list
-                            .add_circle(p, 11.5 * m, [0.08, 0.08, 0.08, outline_a * alpha])
-                            .filled(true)
-                            .build();
-                        draw_list
-                            .add_circle(p, 9.0 * m, [color[0], color[1], color[2], color[3] * alpha])
-                            .filled(true)
-                            .build();
-                        let number = e.n.to_string();
-                        let text_size = ui.calc_text_size(&number);
-                        let text_pos = [p[0] - text_size[0] / 2.0, p[1] - text_size[1] / 2.0];
-                        draw_list.add_text(
-                            [text_pos[0] + 1.0, text_pos[1] + 1.0],
-                            [0.0, 0.0, 0.0, 0.85 * alpha],
-                            &number,
-                        );
-                        draw_list.add_text(text_pos, [1.0, 1.0, 1.0, alpha], &number);
-                    }
-                    if let Some(tex) = tex {
-                        draw_list
-                            .add_rect(
-                                [p[0] + 9.0 * m, p[1] - 14.0 * m],
-                                [p[0] + 38.0 * m, p[1] + 15.0 * m],
-                                [0.08, 0.08, 0.08, 0.85 * alpha],
-                            )
-                            .rounding(4.0)
-                            .filled(true)
-                            .build();
-                        draw_list
-                            .add_image(*tex, [p[0] + 10.5 * m, p[1] - 12.5 * m], [p[0] + 36.5 * m, p[1] + 13.5 * m])
-                            .col([1.0, 1.0, 1.0, alpha])
-                            .build();
-                    }
-                    if hovered && (mouse_pos[0] - p[0]).hypot(mouse_pos[1] - p[1]) < 14.0 * m {
+                };
+                painter.circle_filled(p, 11.5 * m, c32([0.08, 0.08, 0.08, outline_a]));
+                painter.circle_filled(p, 9.0 * m, c32([color[0], color[1], color[2], color[3]]));
+                let number = e.n.to_string();
+                painter.text(
+                    Pos2::new(p.x + 1.0, p.y + 1.0),
+                    Align2::CENTER_CENTER,
+                    &number,
+                    font.clone(),
+                    c32([0.0, 0.0, 0.0, 0.85]),
+                );
+                painter.text(
+                    p,
+                    Align2::CENTER_CENTER,
+                    &number,
+                    font.clone(),
+                    Color32::WHITE,
+                );
+            }
+            if let Some(tex) = tex {
+                let bg = Rect::from_min_max(
+                    Pos2::new(p.x + 9.0 * m, p.y - 14.0 * m),
+                    Pos2::new(p.x + 38.0 * m, p.y + 15.0 * m),
+                );
+                painter.rect_filled(bg, CornerRadius::same(4), c32([0.08, 0.08, 0.08, 0.85]));
+                let fg = Rect::from_min_max(
+                    Pos2::new(p.x + 10.5 * m, p.y - 12.5 * m),
+                    Pos2::new(p.x + 36.5 * m, p.y + 13.5 * m),
+                );
+                painter.image(
+                    *tex,
+                    fg,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            if hovered {
+                if let Some(mp) = pointer_pos {
+                    if (mp.x - p.x).hypot(mp.y - p.y) < 14.0 * m {
                         hover_text = Some(e.label.clone());
                     }
                 }
-            });
+            }
         }
         if let Some(text) = hover_text {
-            ui.tooltip_text(text);
+            response.on_hover_text(text);
         }
     }
-
 }
-

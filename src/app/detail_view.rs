@@ -3,7 +3,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn detail(&mut self, ui: &Ui, index: usize, gl: &glow::Context, images: &mut UiImages) {
+    pub(super) fn detail(&mut self, ui: &mut Ui, index: usize, images: &mut UiImages) {
         let Some(db) = self.db.clone() else {
             return;
         };
@@ -12,22 +12,29 @@ impl App {
             return;
         };
         let record = record.clone();
-        if ui.button("< Back") {
-            self.search_state.selected = None;
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            if ui.button("< Back").clicked() {
+                self.search_state.selected = None;
+            }
+            text_disabled(ui, format!("{} / {}", record.section, record.id));
+        });
+        if self.search_state.selected.is_none() {
             return;
         }
-        ui.same_line();
-        ui.text_disabled(format!("{} / {}", record.section, record.id));
         ui.separator();
-        if let Some(texture) = record
-            .image
-            .as_deref()
-            .and_then(|path| images.get(gl, &self.data_dir, path, 256))
-        {
-            Image::new(texture, [96.0, 96.0]).build(ui);
-            ui.same_line();
-        }
-        ui.text_colored([0.96, 0.79, 0.4, 1.0], &record.title);
+        ui.horizontal(|ui| {
+            if let Some(texture) = record
+                .image
+                .as_deref()
+                .and_then(|path| images.get(&ctx, &self.data_dir, path, 256))
+            {
+                image_sized(ui, texture, [96.0, 96.0]);
+            }
+            text_colored(ui, [0.96, 0.79, 0.4, 1.0], record.title.as_str());
+        });
+        // Meta line sits below the image full-width (imgui did
+        // the same: title beside the image, meta on the next line).
         let meta = [
             record.kind.as_deref(),
             record.rarity.as_deref(),
@@ -40,16 +47,16 @@ impl App {
         .collect::<Vec<_>>()
         .join(" · ");
         if !meta.is_empty() {
-            ui.text_disabled(meta);
+            text_disabled(ui, meta);
         }
         if let Some(lore) = &record.lore {
-            ui.text_wrapped(lore);
+            ui.label(lore.as_str());
         }
         if let Some(location) = &record.location {
-            ui.text(format!("Location: {location}"));
+            ui.label(format!("Location: {location}"));
         }
         if let Some(map) = &record.map {
-            ui.text(format!("Map: {}", map.replace('-', " ")));
+            ui.label(format!("Map: {}", map.replace('-', " ")));
         }
         self.map_pin_bar(ui, &record);
 
@@ -73,32 +80,36 @@ impl App {
                 &character.done,
                 standalone,
             );
-            if ui.button(if pinned { "Unpin quest" } else { "Pin quest" }) {
-                self.toggle_pin(&record.id);
-            }
-            ui.same_line();
-            ui.text_disabled(priority);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if pinned { "Unpin quest" } else { "Pin quest" })
+                    .clicked()
+                {
+                    self.toggle_pin(&record.id);
+                }
+                text_disabled(ui, priority);
+            });
         }
 
         if !record.facts.is_empty() {
-            ui.spacing();
-            ui.text_colored([0.6, 0.8, 1.0, 1.0], "Details");
+            ui.add_space(6.0);
+            text_colored(ui, [0.6, 0.8, 1.0, 1.0], "Details");
             for (key, value) in &record.facts {
-                ui.bullet_text(format!("{key}: {}", db::value_to_display(value)));
+                bullet_text(ui, format!("{key}: {}", db::value_to_display(value)));
             }
         }
         if !record.highlights.is_empty() {
-            ui.spacing();
+            ui.add_space(6.0);
             for h in &record.highlights {
-                ui.bullet_text(h);
+                bullet_text(ui, h.as_str());
             }
         }
 
         let mut navigate_to = None;
         if !record.objectives.is_empty() {
             self.ensure_map_markers();
-            ui.spacing();
-            ui.text_colored([0.6, 0.8, 1.0, 1.0], "Objectives");
+            ui.add_space(6.0);
+            text_colored(ui, [0.6, 0.8, 1.0, 1.0], "Objectives");
             // Staged quests (any non-Collect step): story steps unlock
             // in list order; Collect objectives stay available always.
             let is_collect = |o: &crate::db::QuestObjective| {
@@ -124,7 +135,8 @@ impl App {
                 None
             };
             if staged {
-                ui.text_disabled(
+                text_disabled(
+                    ui,
                     "Staged quest: story steps advance in order; collect objectives can be gathered anytime.",
                 );
             }
@@ -141,54 +153,53 @@ impl App {
                 // order (branches like per-spring collect+inspect pairs
                 // are parallel in the game).
                 let mut done_now = done;
-                let changed = {
-                    let _disabled = ui.begin_disabled(o.key.is_none());
-                    ui.checkbox(format!("##objective-{i}"), &mut done_now)
-                };
-                if changed {
-                    if let (Some(character), Some(key)) =
-                        (self.prefs.character.clone(), o.key.clone())
-                    {
-                        progress::set_obj_done(&mut self.local, &character, &key, done_now);
-                        self.refresh_progress();
-                        self.save_local_progress();
+                ui.horizontal(|ui| {
+                    let changed = ui
+                        .add_enabled(o.key.is_some(), egui::Checkbox::new(&mut done_now, ""))
+                        .changed();
+                    if changed {
+                        if let (Some(character), Some(key)) =
+                            (self.prefs.character.clone(), o.key.clone())
+                        {
+                            progress::set_obj_done(&mut self.local, &character, &key, done_now);
+                            self.refresh_progress();
+                            self.save_local_progress();
+                        }
                     }
-                }
-                ui.same_line();
-                let kind_suffix = o
-                    .kind
-                    .as_deref()
-                    .map(|k| format!("  ({k})"))
-                    .unwrap_or_default();
-                if staged && !is_collect(o) {
-                    ui.text(format!(
-                        "Stage {}: {}{}{}",
-                        i + 1,
-                        o.text,
-                        kind_suffix,
-                        if is_current { " — current stage" } else { "" }
-                    ));
-                } else {
-                    ui.text(format!("{}{}", o.text, kind_suffix));
-                }
+                    let kind_suffix = o
+                        .kind
+                        .as_deref()
+                        .map(|k| format!("  ({k})"))
+                        .unwrap_or_default();
+                    if staged && !is_collect(o) {
+                        ui.label(format!(
+                            "Stage {}: {}{}{}",
+                            i + 1,
+                            o.text,
+                            kind_suffix,
+                            if is_current { " — current stage" } else { "" }
+                        ));
+                    } else {
+                        ui.label(format!("{}{}", o.text, kind_suffix));
+                    }
+                });
                 if let Some(best) = &o.best {
                     let label = best.name.as_deref().unwrap_or("Best source");
                     if let Some(href) = &best.href {
                         if let Some((target, _)) =
                             self.db.as_ref().and_then(|d| d.record_by_path(href))
                         {
-                            if small_btn(ui, format!("{label}##best-{i}")) {
+                            if small_btn(ui, format!("{label}##best-{i}")).clicked() {
                                 navigate_to = Some(target);
                             }
-                            ui.same_line();
                         } else {
-                            ui.same_line();
-                            ui.text_disabled(label);
+                            text_disabled(ui, label);
                         }
                     }
                     if let Some(odds) = &best.odds {
-                        ui.same_line();
-                        ui.text_disabled(db::value_to_display(odds));
+                        ui.horizontal(|ui| {
+                            text_disabled(ui, db::value_to_display(odds));
+                        });
                     }
                 }
                 // Per-item map controls for this objective's items:
@@ -204,7 +215,8 @@ impl App {
                         continue;
                     };
                     let known = self
-                        .map.markers
+                        .map
+                        .markers
                         .as_ref()
                         .is_some_and(|d| d.items.contains_key(slug));
                     if !known {
@@ -216,38 +228,35 @@ impl App {
                     } else {
                         "Pin item"
                     };
-                    if small_btn(ui, format!("{pin_label}##obj-pin-{i}-{slug}")) {
-                        self.toggle_map_pin(&pin);
-                    }
-                    if ui.is_item_hovered() {
-                        ui.tooltip_text("Toggle only this item's map pin.");
-                    }
-                    ui.same_line();
-                    let hidden = self.map_hidden(slug);
-                    let hide_label = if hidden { "Show pins" } else { "Hide pins" };
-                    if small_btn(ui, format!("{hide_label}##obj-hide-{i}-{slug}")) {
-                        self.toggle_map_hidden(slug);
-                    }
-                    if ui.is_item_hovered() {
-                        ui.tooltip_text(
+                    ui.horizontal(|ui| {
+                        let pin_resp = small_btn(ui, format!("{pin_label}##obj-pin-{i}-{slug}"));
+                        if pin_resp.clicked() {
+                            self.toggle_map_pin(&pin);
+                        }
+                        pin_resp.on_hover_text("Toggle only this item's map pin.");
+                        let hidden = self.map_hidden(slug);
+                        let hide_label = if hidden { "Show pins" } else { "Hide pins" };
+                        let hide_resp = small_btn(ui, format!("{hide_label}##obj-hide-{i}-{slug}"));
+                        if hide_resp.clicked() {
+                            self.toggle_map_hidden(slug);
+                        }
+                        hide_resp.on_hover_text(
                             "Disable this item's pins everywhere (e.g. already collected).",
                         );
-                    }
-                    let have = self.stock_for_slug(slug);
-                    if have > 0 {
-                        ui.same_line();
-                        ui.text_disabled(format!("✓ {have} carried"));
-                    } else if hidden {
-                        ui.same_line();
-                        ui.text_disabled("hidden");
-                    }
+                        let have = self.stock_for_slug(slug);
+                        if have > 0 {
+                            text_disabled(ui, format!("✓ {have} carried"));
+                        } else if hidden {
+                            text_disabled(ui, "hidden");
+                        }
+                    });
                 }
             }
         }
 
         if !record.rewards.is_empty() {
-            ui.spacing();
-            ui.text_colored([0.6, 0.8, 1.0, 1.0], "Rewards");
+            ui.add_space(6.0);
+            text_colored(ui, [0.6, 0.8, 1.0, 1.0], "Rewards");
             for (i, row) in record.rewards.iter().enumerate() {
                 let label = format!(
                     "{}{}",
@@ -260,23 +269,21 @@ impl App {
                 if let Some(href) = &row.href {
                     if let Some((target, _)) = self.db.as_ref().and_then(|d| d.record_by_path(href))
                     {
-                        if small_btn(ui, format!("{label}##reward-{i}")) {
+                        if small_btn(ui, format!("{label}##reward-{i}")).clicked() {
                             navigate_to = Some(target);
                         }
-                    } else {
-                        ui.bullet_text(label);
+                        continue;
                     }
-                } else {
-                    ui.bullet_text(label);
                 }
+                bullet_text(ui, label.as_str());
             }
         }
 
         for (bi, block) in record.essentials.iter().enumerate() {
-            ui.spacing();
-            ui.text_colored([0.6, 0.8, 1.0, 1.0], &block.heading);
+            ui.add_space(6.0);
+            text_colored(ui, [0.6, 0.8, 1.0, 1.0], block.heading.as_str());
             if let Some(text) = &block.text {
-                ui.text_wrapped(text);
+                ui.label(text.as_str());
             }
             for (ri, row) in block.rows.iter().enumerate() {
                 let mut label = row.title.clone();
@@ -298,11 +305,13 @@ impl App {
                 });
                 match target {
                     Some(target) => {
-                        if small_btn(ui, format!("{label}##ess-row-{bi}-{ri}")) {
+                        if small_btn(ui, format!("{label}##ess-row-{bi}-{ri}")).clicked() {
                             navigate_to = Some(target);
                         }
                     }
-                    None => ui.bullet_text(label),
+                    None => {
+                        bullet_text(ui, label.as_str());
+                    }
                 }
             }
             // Block links (vendors/containers/recipes) as nav buttons,
@@ -316,58 +325,54 @@ impl App {
                 if let Some(href) = &link.href {
                     if let Some((target, _)) = self.db.as_ref().and_then(|d| d.record_by_path(href))
                     {
-                        if small_btn(ui, format!("{label}##ess-link-{bi}-{li}")) {
+                        if small_btn(ui, format!("{label}##ess-link-{bi}-{li}")).clicked() {
                             navigate_to = Some(target);
                         }
                         continue;
                     }
                 }
-                ui.bullet_text(label);
+                bullet_text(ui, label.as_str());
             }
         }
 
         for (tab, groups) in &record.tabs {
-            ui.spacing();
-            ui.text_colored([0.6, 0.8, 1.0, 1.0], tab);
+            ui.add_space(6.0);
+            text_colored(ui, [0.6, 0.8, 1.0, 1.0], tab.as_str());
             for (group, rows) in groups {
-                if !ui.collapsing_header(group, TreeNodeFlags::empty()) {
-                    continue;
-                }
-                for (i, row) in rows.iter().enumerate() {
-                    let mut label = row.name.clone();
-                    if let Some(sub) = &row.sub {
-                        label.push_str(" · ");
-                        label.push_str(sub);
-                    }
-                    if let Some(odds) = &row.odds {
-                        if let Some(s) = odds.format_text() {
+                egui::CollapsingHeader::new(group.as_str()).show(ui, |ui| {
+                    for (i, row) in rows.iter().enumerate() {
+                        let mut label = row.name.clone();
+                        if let Some(sub) = &row.sub {
                             label.push_str(" · ");
-                            label.push_str(&s);
+                            label.push_str(sub);
                         }
-                    }
-                    if let Some(qty) = &row.qty {
-                        label.push_str(" · ");
-                        label.push_str(&db::value_to_display(qty));
-                    }
-                    if let Some(href) = &row.href {
-                        if let Some((target, _)) =
-                            self.db.as_ref().and_then(|d| d.record_by_path(href))
-                        {
-                            if small_btn(ui, format!("{label}##{tab}-{group}-{i}")) {
-                                navigate_to = Some(target);
+                        if let Some(odds) = &row.odds {
+                            if let Some(s) = odds.format_text() {
+                                label.push_str(" · ");
+                                label.push_str(&s);
                             }
-                        } else {
-                            ui.bullet_text(label);
                         }
-                    } else {
-                        ui.bullet_text(label);
+                        if let Some(qty) = &row.qty {
+                            label.push_str(" · ");
+                            label.push_str(&db::value_to_display(qty));
+                        }
+                        if let Some(href) = &row.href {
+                            if let Some((target, _)) =
+                                self.db.as_ref().and_then(|d| d.record_by_path(href))
+                            {
+                                if small_btn(ui, format!("{label}##{tab}-{group}-{i}")).clicked() {
+                                    navigate_to = Some(target);
+                                }
+                                continue;
+                            }
+                        }
+                        bullet_text(ui, label.as_str());
                     }
-                }
+                });
             }
         }
         if let Some(target) = navigate_to {
             self.search_state.selected = Some(target);
         }
     }
-
 }

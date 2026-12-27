@@ -31,18 +31,19 @@ impl App {
     /// (collected live by the supervisor). Taught icons join the matcher
     /// immediately via a reload — this is how weapons and other
     /// render-only items (excluded from the built-in index) are learned.
-    pub(super) fn teach(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+    pub(super) fn teach(&mut self, ui: &mut Ui, images: &mut UiImages) {
         // Age out stale inbox crops (also frees their fingerprints).
         self.learn
             .prune_inbox(crate::vision::icon_index::INBOX_MAX_AGE);
-        ui.text_colored(self.theme().heading, "Teach icons");
-        ui.text_wrapped(
+        text_colored(ui, self.theme().heading, "Teach icons");
+        ui.label(
             "Unrecognised icons land here automatically — pick a crop and name it to teach it (unnamed crops expire after 5 minutes).",
         );
-        ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
-        ui.input_text("##teach-query", &mut self.teach_state.query)
-            .hint("Search items to learn an icon as...")
-            .build();
+        ui.add(
+            egui::TextEdit::singleline(&mut self.teach_state.query)
+                .hint_text("Search items to learn an icon as...")
+                .desired_width(ui.available_width().max(60.0)),
+        );
         if !self.teach_state.query.is_empty() {
             let q = self.teach_state.query.to_lowercase();
             // Items first, then gathering records (most exist as both;
@@ -71,158 +72,165 @@ impl App {
                     continue;
                 };
                 let path = rec.path();
-                let selected = self.teach_state.pick.as_ref().is_some_and(|(p, _)| *p == path);
-                if ui
-                    .selectable_config(format!("{}##teach-pick-{path}", rec.title))
-                    .selected(selected)
-                    .build()
-                {
+                let selected = self
+                    .teach_state
+                    .pick
+                    .as_ref()
+                    .is_some_and(|(p, _)| *p == path);
+                if ui.selectable_label(selected, rec.title.as_str()).clicked() {
                     self.teach_state.pick = Some((path, rec.title.clone()));
                 }
             }
             if total > 16 {
-                ui.text_disabled(format!(
-                    "{total} matches — showing first 16; keep typing to narrow down."
-                ));
+                text_disabled(
+                    ui,
+                    format!("{total} matches — showing first 16; keep typing to narrow down."),
+                );
             } else if total == 0 {
-                ui.text_disabled("No items match.");
+                text_disabled(ui, "No items match.");
             }
         }
         if let Some((_, title)) = &self.teach_state.pick {
-            ui.text(format!("Learning as: {title}"));
+            ui.label(format!("Learning as: {title}"));
         }
         ui.separator();
 
         let inbox_files = self.learn.inbox();
         let learned_files = self.learn.learned();
-        ui.child_window("teach-scroll").size([0.0, 0.0]).build(|| {
-            ui.text_colored(
-                self.theme().heading,
-                format!("To name ({})", inbox_files.len()),
-            );
-            if inbox_files.is_empty() {
-                ui.text_disabled(
-                    "Inbox is empty. Play with in-game markers on and unrecognised items (e.g. weapons in the weapon stash tab) will appear here.",
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                text_colored(
+                    ui,
+                    self.theme().heading,
+                    format!("To name ({})", inbox_files.len()),
                 );
-            }
-            for (i, file) in inbox_files.iter().enumerate() {
-                let path = self.learn.dirs.inbox.join(file);
-                let key = format!("{}#96", path.display());
-                match images.get_file(gl, &path, 96, &key, false) {
-                    Some(tex) => {
-                        Image::new(tex, [56.0, 56.0]).build(ui);
-                    }
-                    None => {
-                        ui.dummy([56.0, 56.0]);
-                    }
+                if inbox_files.is_empty() {
+                    text_disabled(
+                        ui,
+                        "Inbox is empty. Play with in-game markers on and unrecognised items (e.g. weapons in the weapon stash tab) will appear here.",
+                    );
                 }
-                ui.same_line();
-                ui.text(Self::inbox_age_label(file));
-                if ui.is_item_hovered() {
-                    ui.tooltip_text(file.clone());
-                }
-                ui.same_line();
-                // Hover-OCR suggestion: one-click confirmation.
-                if let Some(suggested) = self.learn.suggestion(file) {
-                    let title = match &self.db {
-                        Some(db) => db
-                            .by_path
-                            .get(&suggested)
-                            .map(|&idx| db.records[idx].title.clone())
-                            .unwrap_or_else(|| suggested.clone()),
-                        None => suggested.clone(),
-                    };
-                    ui.text_disabled(format!("Suggested: {title}"));
-                    ui.same_line();
-                    if ui.button(format!("Confirm##teach-confirm-{i}")) {
-                        if self.learn.label(file, &suggested).is_ok() {
-                            self.live.reload_index();
+                for file in inbox_files.iter() {
+                    ui.horizontal(|ui| {
+                        let path = self.learn.dirs.inbox.join(file);
+                        let key = format!("{}#96", path.display());
+                        match images.get_file(&ctx, &path, 96, &key, false) {
+                            Some(tex) => {
+                                image_sized(ui, tex, [56.0, 56.0]);
+                            }
+                            None => {
+                                ui.allocate_space(Vec2::splat(56.0));
+                            }
                         }
-                        if self.teach_state.selected_file.as_deref() == Some(file.as_str()) {
-                            self.teach_state.selected_file = None;
-                        }
-                    }
-                    ui.same_line();
-                }
-                let selected = self.teach_state.selected_file.as_deref() == Some(file.as_str());
-                if ui.button(format!("{}##teach-sel-{i}", if selected { "Selected" } else { "Select" })) {
-                    self.teach_state.selected_file = if selected {
-                        None
-                    } else {
-                        Some(file.clone())
-                    };
-                }
-                if selected {
-                    ui.same_line();
-                    match &self.teach_state.pick {
-                        Some((item_path, title)) => {
-                            if ui.button(format!("Teach as {title}##teach-save-{i}")) {
-                                if self.learn.label(file, item_path).is_ok() {
+                        let age_resp = ui.label(Self::inbox_age_label(file));
+                        age_resp.on_hover_text(file.as_str());
+                        // Hover-OCR suggestion: one-click confirmation.
+                        if let Some(suggested) = self.learn.suggestion(file) {
+                            let title = match &self.db {
+                                Some(db) => db
+                                    .by_path
+                                    .get(&suggested)
+                                    .map(|&idx| db.records[idx].title.clone())
+                                    .unwrap_or_else(|| suggested.clone()),
+                                None => suggested.clone(),
+                            };
+                            text_disabled(ui, format!("Suggested: {title}"));
+                            if small_btn(ui, "Confirm").clicked() {
+                                if self.learn.label(file, &suggested).is_ok() {
                                     self.live.reload_index();
                                 }
+                                if self.teach_state.selected_file.as_deref() == Some(file.as_str())
+                                {
+                                    self.teach_state.selected_file = None;
+                                }
+                            }
+                        }
+                        let selected =
+                            self.teach_state.selected_file.as_deref() == Some(file.as_str());
+                        if small_btn(
+                            ui,
+                            if selected { "Selected" } else { "Select" },
+                        )
+                        .clicked()
+                        {
+                            self.teach_state.selected_file = if selected {
+                                None
+                            } else {
+                                Some(file.clone())
+                            };
+                        }
+                        if selected {
+                            match &self.teach_state.pick {
+                                Some((item_path, title)) => {
+                                    if small_btn(ui, format!("Teach as {title}")).clicked() {
+                                        if self.learn.label(file, item_path).is_ok() {
+                                            self.live.reload_index();
+                                        }
+                                        self.teach_state.selected_file = None;
+                                    }
+                                }
+                                None => {
+                                    text_disabled(ui, "Pick an item above first");
+                                }
+                            }
+                            if small_btn(ui, "Not an item").clicked() {
+                                let _ = self.learn.ignore(file);
                                 self.teach_state.selected_file = None;
                             }
                         }
-                        None => ui.text_disabled("Pick an item above first"),
-                    }
-                    ui.same_line();
-                    if ui.button(format!("Not an item##teach-ignore-{i}")) {
-                        let _ = self.learn.ignore(file);
-                        self.teach_state.selected_file = None;
-                    }
+                    });
                 }
-            }
 
-            ui.separator();
-            ui.text_colored(
-                self.theme().heading,
-                format!("Taught ({})", learned_files.len()),
-            );
-            // Near-duplicate learned variants of the same item
-            // (highlight/cursor/shifted crops taught before dedupe):
-            // keep the most typical crop per cluster, delete the rest.
-            let dupes = self.learn.learned_duplicate_count();
-            if dupes > 0 {
-                ui.same_line();
-                if small_btn(ui, format!("Clean up {dupes} duplicates##teach-dedup"))
-                    && self.learn.dedup_learned() > 0 {
-                        self.live.reload_index();
-                    }
-                if ui.is_item_hovered() {
-                    ui.tooltip_text(
-                        "Removes duplicate learned crops of the same item (highlight/cursor/shifted variants), keeping the most typical one per item.",
+                ui.separator();
+                ui.horizontal(|ui| {
+                    text_colored(
+                        ui,
+                        self.theme().heading,
+                        format!("Taught ({})", learned_files.len()),
                     );
+                    // Near-duplicate learned variants of the same item
+                    // (highlight/cursor/shifted crops taught before dedupe):
+                    // keep the most typical crop per cluster, delete the rest.
+                    let dupes = self.learn.learned_duplicate_count();
+                    if dupes > 0 {
+                        let resp = small_btn(ui, format!("Clean up {dupes} duplicates##teach-dedup"));
+                        if resp.clone().clicked() && self.learn.dedup_learned() > 0 {
+                            self.live.reload_index();
+                        }
+                        resp.on_hover_text(
+                            "Removes duplicate learned crops of the same item (highlight/cursor/shifted variants), keeping the most typical one per item.",
+                        );
+                    }
+                });
+                for file in learned_files.iter() {
+                    ui.horizontal(|ui| {
+                        let path = self.learn.dirs.learned.join(file);
+                        let key = format!("{}#96", path.display());
+                        match images.get_file(&ctx, &path, 96, &key, false) {
+                            Some(tex) => {
+                                image_sized(ui, tex, [48.0, 48.0]);
+                            }
+                            None => {
+                                ui.allocate_space(Vec2::splat(48.0));
+                            }
+                        }
+                        let item_path = crate::vision::icon_index::learned_item_path(file);
+                        let title = match (&self.db, &item_path) {
+                            (Some(db), Some(p)) => db
+                                .by_path
+                                .get(p)
+                                .map(|&idx| db.records[idx].title.clone())
+                                .unwrap_or_else(|| p.clone()),
+                            _ => item_path.clone().unwrap_or_else(|| file.clone()),
+                        };
+                        ui.label(title);
+                        if small_btn(ui, "Forget").clicked() && self.learn.unlearn(file).is_ok() {
+                            self.live.reload_index();
+                        }
+                    });
                 }
-            }
-            for (i, file) in learned_files.iter().enumerate() {
-                let path = self.learn.dirs.learned.join(file);
-                let key = format!("{}#96", path.display());
-                match images.get_file(gl, &path, 96, &key, false) {
-                    Some(tex) => {
-                        Image::new(tex, [48.0, 48.0]).build(ui);
-                    }
-                    None => {
-                        ui.dummy([48.0, 48.0]);
-                    }
-                }
-                ui.same_line();
-                let item_path = crate::vision::icon_index::learned_item_path(file);
-                let title = match (&self.db, &item_path) {
-                    (Some(db), Some(p)) => db
-                        .by_path
-                        .get(p)
-                        .map(|&idx| db.records[idx].title.clone())
-                        .unwrap_or_else(|| p.clone()),
-                    _ => item_path.clone().unwrap_or_else(|| file.clone()),
-                };
-                ui.text(title);
-                ui.same_line();
-                if ui.button(format!("Forget##teach-forget-{i}"))
-                    && self.learn.unlearn(file).is_ok() {
-                        self.live.reload_index();
-                    }
-            }
-        });
+            });
     }
-
 }

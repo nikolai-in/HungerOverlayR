@@ -1,8 +1,8 @@
 // OpenGL context creation and version checks shared by both windows.
 //
-// imgui-glow-renderer (>=0.13) needs OpenGL 3.0+ (or OpenGL ES 2.0+): it
-// reads GL_SHADING_LANGUAGE_VERSION (0x8B8C) while building its shaders,
-// and glow panics if that string is null, which is what happens on the
+// egui_glow needs a modern OpenGL context (3.0+ desktop): it reads
+// GL_SHADING_LANGUAGE_VERSION (0x8B8C) while building its shaders, and
+// glow panics if that string is null, which is what happens on the
 // OpenGL 1.1 context Windows gives basic display adapters (the default in
 // VMs without a 3D-capable guest driver). Probe the version with raw
 // `glGetString` calls before constructing glow so that case exits with an
@@ -48,7 +48,7 @@ impl GlVersion {
         }
     }
 
-    /// Minimum the ImGui glow renderer can work with.
+    /// Minimum the egui glow renderer can work with.
     pub fn is_supported(&self) -> bool {
         if self.is_gles {
             self.major >= 2
@@ -95,7 +95,7 @@ where
 }
 
 /// Probe the current context's version, exiting with an explanation if it is
-/// too old for the ImGui renderer. Call only with a context current.
+/// too old for the egui renderer. Call only with a context current.
 pub fn require_supported_version<F>(loader: F) -> GlVersion
 where
     F: FnMut(&CStr) -> *const c_void,
@@ -141,7 +141,7 @@ pub fn unsupported_message(detected: Option<&GlVersion>) -> String {
     format!(
         "HUNGER Overlay needs OpenGL 3.0 or newer, but this system only \
          provides OpenGL {found}.\n\n\
-         The ImGui renderer cannot use older contexts such as the OpenGL 1.1 \
+         The egui renderer cannot use older contexts such as the OpenGL 1.1 \
          context Windows supplies for basic display adapters.\n\n\
          If this is a VM, either give the guest a 3D-capable driver (GPU \
          passthrough, or a hypervisor 3D driver exposing OpenGL 3.x) or use \

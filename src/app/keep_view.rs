@@ -3,10 +3,10 @@
 use super::*;
 
 impl App {
-    pub(super) fn keep_items(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+    pub(super) fn keep_items(&mut self, ui: &mut Ui, images: &mut UiImages) {
         self.character_picker(ui);
         let Some(db) = self.db.clone() else {
-            ui.text_disabled("Game data is unavailable.");
+            text_disabled(ui, "Game data is unavailable.");
             return;
         };
         let keep = self.keep_map();
@@ -30,40 +30,48 @@ impl App {
                 repeat_count += 1;
             }
         }
-        ui.text(format!("{} items needed by unfinished quests", keep.len()));
-        for tab in [
-            KeepTab::All,
-            KeepTab::Pinned,
-            KeepTab::Story,
-            KeepTab::Repeat,
-        ] {
-            let n = match tab {
-                KeepTab::All => keep.len(),
-                KeepTab::Pinned => pinned_count,
-                KeepTab::Story => story_count,
-                KeepTab::Repeat => repeat_count,
-            };
+        ui.label(format!("{} items needed by unfinished quests", keep.len()));
+        ui.horizontal(|ui| {
+            for tab in [
+                KeepTab::All,
+                KeepTab::Pinned,
+                KeepTab::Story,
+                KeepTab::Repeat,
+            ] {
+                let n = match tab {
+                    KeepTab::All => keep.len(),
+                    KeepTab::Pinned => pinned_count,
+                    KeepTab::Story => story_count,
+                    KeepTab::Repeat => repeat_count,
+                };
+                let label = format!("{} ({n})", tab.name());
+                if ui.selectable_label(self.keep_tab == tab, label).clicked() {
+                    self.keep_tab = tab;
+                    self.prefs.set_keep_tab(tab);
+                    self.save_prefs();
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            // Reserve room for the checkbox: a TextEdit taking the
+            // full available width plus a following widget makes
+            // the row's minimum width grow every frame (egui
+            // windows size to content), blowing the window up to
+            // fullscreen. (ImGui just clipped the checkbox.)
+            let reserve = 124.0 * self.prefs.font_scale.clamp(0.75, 1.75);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.keep_query)
+                    .hint_text("Filter by item name...")
+                    .desired_width((ui.available_width() - reserve).max(60.0)),
+            );
             if ui
-                .selectable_config(format!("{} ({n})##keep-tab-{}", tab.name(), tab.key()))
-                .selected(self.keep_tab == tab)
-                .build()
+                .checkbox(&mut self.keep_hide_complete, "Hide complete")
+                .changed()
             {
-                self.keep_tab = tab;
-                self.prefs.set_keep_tab(tab);
+                self.prefs.keep_hide_complete = self.keep_hide_complete;
                 self.save_prefs();
             }
-            ui.same_line();
-        }
-        ui.new_line();
-        ui.set_next_item_width(ui.content_region_avail()[0].max(60.0));
-        ui.input_text("##keep-filter", &mut self.keep_query)
-            .hint("Filter by item name...")
-            .build();
-        ui.same_line();
-        if ui.checkbox("Hide complete", &mut self.keep_hide_complete) {
-            self.prefs.keep_hide_complete = self.keep_hide_complete;
-            self.save_prefs();
-        }
+        });
         ui.separator();
 
         // Precompute lowercased titles once: sorting/filtering with a
@@ -89,12 +97,13 @@ impl App {
 
         let mut stock_updates = Vec::new();
         let mut selected = None;
-        ui.child_window("items-to-keep")
-            .size([0.0, 0.0])
-            .child_flags(imgui::ChildFlags::BORDERS)
-            .build(|| {
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 if rows.is_empty() {
-                    ui.text_disabled(
+                    text_disabled(
+                        ui,
                         "No items match, or your unfinished quests don't require any items.",
                     );
                 }
@@ -107,7 +116,7 @@ impl App {
                         &stock,
                         &mut stock_updates,
                         &mut selected,
-                        gl,
+                        &ctx,
                         images,
                     );
                 }
@@ -136,14 +145,14 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn keep_row(
         &self,
-        ui: &Ui,
+        ui: &mut Ui,
         db: &Database,
         row: &KeepTabEntry,
         title: &str,
         stock: &BTreeMap<String, i32>,
         updates: &mut Vec<(String, i32)>,
         selected: &mut Option<usize>,
-        gl: &glow::Context,
+        ctx: &egui::Context,
         images: &mut UiImages,
     ) {
         let have = stock.get(&row.path).copied().unwrap_or(0);
@@ -159,52 +168,46 @@ impl App {
         } else {
             format!("R {left}")
         };
-        if let Some(image_path) = db
-            .record_by_path(&row.path)
-            .and_then(|(_, item)| item.image.as_deref())
-        {
-            match images.get(gl, &self.data_dir, image_path, 64) {
-                Some(texture) => {
-                    Image::new(texture, [40.0, 40.0]).build(ui);
-                }
-                None => {
-                    // Thumbnail still decoding on a loader thread; reserve
-                    // the space so the row layout doesn't jump when it lands.
-                    ui.dummy([40.0, 40.0]);
+        ui.horizontal(|ui| {
+            if let Some(image_path) = db
+                .record_by_path(&row.path)
+                .and_then(|(_, item)| item.image.as_deref())
+            {
+                match images.get(ctx, &self.data_dir, image_path, 64) {
+                    Some(texture) => {
+                        image_sized(ui, texture, [40.0, 40.0]);
+                    }
+                    None => {
+                        // Thumbnail still decoding on a loader thread; reserve
+                        // the space so the row layout doesn't jump when it lands.
+                        ui.allocate_space(Vec2::splat(40.0));
+                    }
                 }
             }
-            ui.same_line();
-        }
-        ui.text_colored([0.93, 0.87, 0.7, 1.0], title);
-        if !badge_text.is_empty() {
-            ui.same_line();
-            ui.text_disabled(format!("[{badge_text}]"));
-        }
-        ui.same_line();
-        if small_btn(ui, format!("-##stock-down-{}", row.path)) {
-            updates.push((row.path.clone(), have.saturating_sub(1)));
-        }
-        ui.same_line();
-        ui.text(format!("{have}/{}", row.need));
-        ui.same_line();
-        if small_btn(ui, format!("+##stock-up-{}", row.path)) {
-            updates.push((row.path.clone(), have.saturating_add(1)));
-        }
-        ui.same_line();
-        if small_btn(ui, format!("Open##item-detail-{}", row.path)) {
-            if let Some((index, _)) = db.record_by_path(&row.path) {
-                *selected = Some(index);
+            ui.label(RichText::new(title).color(c32([0.93, 0.87, 0.7, 1.0])));
+            if !badge_text.is_empty() {
+                text_disabled(ui, format!("[{badge_text}]"));
             }
-        }
-        if ui.is_item_hovered() {
+            if small_btn(ui, format!("-##stock-down-{}", row.path)).clicked() {
+                updates.push((row.path.clone(), have.saturating_sub(1)));
+            }
+            ui.label(format!("{have}/{}", row.need));
+            if small_btn(ui, format!("+##stock-up-{}", row.path)).clicked() {
+                updates.push((row.path.clone(), have.saturating_add(1)));
+            }
+            let open_resp = small_btn(ui, format!("Open##item-detail-{}", row.path));
+            if open_resp.clicked() {
+                if let Some((index, _)) = db.record_by_path(&row.path) {
+                    *selected = Some(index);
+                }
+            }
             let quests = row
                 .quests
                 .iter()
                 .map(|q| format!("{}: {}", q.title, q.qty))
                 .collect::<Vec<_>>()
                 .join("\n");
-            ui.tooltip_text(quests);
-        }
+            open_resp.on_hover_text(quests);
+        });
     }
-
 }

@@ -6,14 +6,15 @@ impl App {
     /// Live video-replay preview (only populated in `HUNGER_VIDEO_REPLAY`
     /// mode): the latest replayed frame with recognised grid cells boxed —
     /// green for recognised items, amber for unrecognised cells.
-    pub(super) fn video_preview(&mut self, ui: &Ui, gl: &glow::Context, images: &mut UiImages) {
+    pub(super) fn video_preview(&mut self, ui: &mut Ui, images: &mut UiImages) {
         let Some(preview) = self.live.latest_preview() else {
             return;
         };
         let frame_w = preview.frame.width.max(1) as f32;
         let frame_h = preview.frame.height.max(1) as f32;
+        let ctx = ui.ctx().clone();
         let Some(texture) = images.upsert_dynamic(
-            gl,
+            &ctx,
             "video-replay",
             preview.generation,
             &preview.frame.data,
@@ -23,54 +24,64 @@ impl App {
             return;
         };
         ui.separator();
-        ui.text("Video replay preview");
-        let avail_w = ui.content_region_avail()[0].max(1.0);
-        let size = [avail_w, avail_w * frame_h / frame_w];
-        let origin = ui.cursor_screen_pos();
-        Image::new(texture, size).build(ui);
-        {
-            let draw_list = ui.get_window_draw_list();
-            for cell in &preview.cells {
-                let min = [
-                    origin[0] + cell.x as f32 * size[0] / frame_w,
-                    origin[1] + cell.y as f32 * size[1] / frame_h,
-                ];
-                let max = [
-                    origin[0] + (cell.x + cell.w) as f32 * size[0] / frame_w,
-                    origin[1] + (cell.y + cell.h) as f32 * size[1] / frame_h,
-                ];
-                let color = if cell.recognised {
-                    [0.3, 1.0, 0.4, 0.9]
-                } else {
-                    [1.0, 0.85, 0.3, 0.55]
-                };
-                draw_list.add_rect(min, max, color).thickness(1.5).build();
-            }
+        ui.label("Video replay preview");
+        let avail_w = ui.available_width().max(1.0);
+        let size = Vec2::new(avail_w, avail_w * frame_h / frame_w);
+        let (rect, _resp) = ui.allocate_exact_size(size, Sense::hover());
+        let painter = ui.painter().clone();
+        painter.image(
+            texture,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        for cell in &preview.cells {
+            let min = Pos2::new(
+                rect.min.x + cell.x as f32 * size.x / frame_w,
+                rect.min.y + cell.y as f32 * size.y / frame_h,
+            );
+            let max = Pos2::new(
+                rect.min.x + (cell.x + cell.w) as f32 * size.x / frame_w,
+                rect.min.y + (cell.y + cell.h) as f32 * size.y / frame_h,
+            );
+            let color = if cell.recognised {
+                [0.3, 1.0, 0.4, 0.9]
+            } else {
+                [1.0, 0.85, 0.3, 0.55]
+            };
+            painter.rect_stroke(
+                Rect::from_min_max(min, max),
+                CornerRadius::ZERO,
+                Stroke::new(1.5, c32(color)),
+                egui::StrokeKind::Inside,
+            );
         }
         let recognised = preview.cells.iter().filter(|cell| cell.recognised).count();
-        ui.text_disabled(format!(
-            "{} cells · {} recognised",
-            preview.cells.len(),
-            recognised
-        ));
+        text_disabled(
+            ui,
+            format!("{} cells · {} recognised", preview.cells.len(), recognised),
+        );
     }
 
-    pub(super) fn playback_controls(&mut self, ui: &Ui) {
+    pub(super) fn playback_controls(&mut self, ui: &mut Ui) {
         let state = self.live.video_playback();
         ui.separator();
-        ui.text("Video replay controls");
-        if ui.button(if state.paused { "Resume" } else { "Pause" }) {
-            self.live.set_video_paused(!state.paused);
-        }
-        ui.same_line();
-        if ui.button("Restart") {
-            self.live.seek_video(0.0);
-        }
-        ui.same_line();
-        let mut loop_it = state.loop_it;
-        if ui.checkbox("Loop", &mut loop_it) {
-            self.live.set_video_loop(loop_it);
-        }
+        ui.label("Video replay controls");
+        ui.horizontal(|ui| {
+            if ui
+                .button(if state.paused { "Resume" } else { "Pause" })
+                .clicked()
+            {
+                self.live.set_video_paused(!state.paused);
+            }
+            if ui.button("Restart").clicked() {
+                self.live.seek_video(0.0);
+            }
+            let mut loop_it = state.loop_it;
+            if ui.checkbox(&mut loop_it, "Loop").changed() {
+                self.live.set_video_loop(loop_it);
+            }
+        });
         if let Some(duration) = state.duration_secs {
             // While dragging, show the drag position instead of the live
             // playback position, and only seek (respawning ffmpeg) on release.
@@ -79,15 +90,18 @@ impl App {
                 .video_seek_drag
                 .unwrap_or(state.position_secs)
                 .clamp(0.0, duration);
-            let _changed = ui.slider("Seek", 0.0, duration.max(0.01), &mut position);
-            if ui.is_item_active() {
+            let resp =
+                ui.add(egui::Slider::new(&mut position, 0.0..=duration.max(0.01)).text("Seek"));
+            if resp.dragged() {
                 self.video_seek_drag = Some(position);
-            } else if was_dragging {
+            } else if was_dragging && resp.drag_stopped() {
                 self.live.seek_video(position);
                 self.video_seek_drag = None;
             }
-            ui.text_disabled(format!("{:.1}s / {:.1}s", state.position_secs, duration));
+            text_disabled(
+                ui,
+                format!("{:.1}s / {:.1}s", state.position_secs, duration),
+            );
         }
     }
-
 }

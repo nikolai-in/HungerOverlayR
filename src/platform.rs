@@ -282,15 +282,17 @@ pub fn init_file_logging() {
     );
 }
 
-/// Restrict platform mouse input to ImGui's five supported button indices.
-/// Some mice report extra buttons beyond X1/X2; never pass those raw indices to Dear ImGui.
-pub fn imgui_mouse_button(button: MouseButton) -> Option<imgui::MouseButton> {
+/// Restrict platform mouse input to egui's five supported buttons.
+/// Some mice report extra buttons beyond X1/X2; never pass those raw
+/// indices on (egui-winit also drops them, but the main loop uses this
+/// to tell "input we handled" from "input worth waking for").
+pub fn egui_pointer_button(button: MouseButton) -> Option<egui::PointerButton> {
     match button {
-        MouseButton::Left => Some(imgui::MouseButton::Left),
-        MouseButton::Right => Some(imgui::MouseButton::Right),
-        MouseButton::Middle => Some(imgui::MouseButton::Middle),
-        MouseButton::Other(3) => Some(imgui::MouseButton::Extra1),
-        MouseButton::Other(4) => Some(imgui::MouseButton::Extra2),
+        MouseButton::Left => Some(egui::PointerButton::Primary),
+        MouseButton::Right => Some(egui::PointerButton::Secondary),
+        MouseButton::Middle => Some(egui::PointerButton::Middle),
+        MouseButton::Other(3) => Some(egui::PointerButton::Extra1),
+        MouseButton::Other(4) => Some(egui::PointerButton::Extra2),
         _ => None,
     }
 }
@@ -1883,29 +1885,29 @@ mod tests {
     }
 
     #[test]
-    fn ignores_mouse_button_indices_outside_imgui_range() {
+    fn ignores_mouse_button_indices_outside_egui_range() {
         assert_eq!(
-            imgui_mouse_button(MouseButton::Left),
-            Some(imgui::MouseButton::Left)
+            egui_pointer_button(MouseButton::Left),
+            Some(egui::PointerButton::Primary)
         );
         assert_eq!(
-            imgui_mouse_button(MouseButton::Right),
-            Some(imgui::MouseButton::Right)
+            egui_pointer_button(MouseButton::Right),
+            Some(egui::PointerButton::Secondary)
         );
         assert_eq!(
-            imgui_mouse_button(MouseButton::Middle),
-            Some(imgui::MouseButton::Middle)
+            egui_pointer_button(MouseButton::Middle),
+            Some(egui::PointerButton::Middle)
         );
         assert_eq!(
-            imgui_mouse_button(MouseButton::Other(3)),
-            Some(imgui::MouseButton::Extra1)
+            egui_pointer_button(MouseButton::Other(3)),
+            Some(egui::PointerButton::Extra1)
         );
         assert_eq!(
-            imgui_mouse_button(MouseButton::Other(4)),
-            Some(imgui::MouseButton::Extra2)
+            egui_pointer_button(MouseButton::Other(4)),
+            Some(egui::PointerButton::Extra2)
         );
-        assert_eq!(imgui_mouse_button(MouseButton::Other(5)), None);
-        assert_eq!(imgui_mouse_button(MouseButton::Back), None);
-        assert_eq!(imgui_mouse_button(MouseButton::Forward), None);
+        assert_eq!(egui_pointer_button(MouseButton::Other(5)), None);
+        assert_eq!(egui_pointer_button(MouseButton::Back), None);
+        assert_eq!(egui_pointer_button(MouseButton::Forward), None);
     }
 }

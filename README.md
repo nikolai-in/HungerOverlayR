@@ -1,6 +1,6 @@
 # HUNGER Overlay — Rust port
 
-A native Rust / Dear ImGui port of [HUNGER Overlay](https://github.com/CrimsonMods/HungerOverlay).
+A native Rust / [egui](https://github.com/emilk/egui) port of [HUNGER Overlay](https://github.com/CrimsonMods/HungerOverlay).
 This repository is a new implementation; it does not change or replace the existing Electron app.
 
 ## Status
@@ -76,7 +76,7 @@ files are kept). `HUNGER_OVERLAY_DATA` still overrides the location for developm
 
 ### Virtual machines and software rendering
 
-The ImGui renderer needs OpenGL 3.0 or newer (3.3 core preferred; 3.0 compatibility is
+The egui renderer needs OpenGL 3.0 or newer (3.3 core preferred; 3.0 compatibility is
 requested as a fallback). A Windows guest on a basic display adapter — the default VGA device
 in many VM setups — only gets OpenGL 1.1, which used to fail inside `glow` with
 `Get parameter string 0x8B8C failed`. The app now detects that case and exits with a message
@@ -163,7 +163,7 @@ keep the `source` attribution in `dungeons.json`) with
 
 ## Porting plan
 
-1. [x] Establish the Dear ImGui UI and native window lifecycle.
+1. [x] Establish the egui UI and native window lifecycle (Dear ImGui was replaced by egui; the fullscreen-canvas window model, damage-tracked repaints, and marker worker thread are unchanged).
 2. [x] Port the data model and local search against `data/db.json`.
 3. [x] Port quest/item progress and local preference persistence.
 4. [x] Add exact-title window discovery, global hotkeys, and click-through behavior.
