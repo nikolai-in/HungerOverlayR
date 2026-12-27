@@ -314,6 +314,15 @@ fn copy_download_tree(src: &Path, dst: &Path, rel: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether an on-disk partial download may be resumed: it must be
+/// non-empty and (when the target size is known) strictly smaller
+/// than the target — a partial at least as large as the target
+/// cannot be a prefix of it (complete file from another asset, or
+/// an oversized leftover), so resuming would splice two zips.
+fn resumable_partial(partial_len: u64, expected_size: Option<u64>) -> bool {
+    partial_len > 0 && expected_size.is_none_or(|expected| partial_len < expected)
+}
+
 fn ps_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -338,11 +347,16 @@ pub fn download_game_data(
     on_progress(0, expected_size);
     // Resume a partial download when one is already on disk; if
     // the server can't resume, drop the partial file and retry fresh.
+    // A checksum mismatch after resuming usually means the partial
+    // came from a *different* asset (an older release's data zip —
+    // several share the exact same size — or the upstream archive):
+    // the resumed file is a splice of two zips. Delete it and retry
+    // fresh in-call instead of failing the whole download.
     let mut downloaded = false;
     let mut last_err = String::new();
-    for attempt in 0..2 {
-        let resume = attempt == 0
-            && fs::metadata(&zip).map(|m| m.len() > 0).unwrap_or(false);
+    for attempt in 0..3 {
+        let partial_len = fs::metadata(&zip).map(|m| m.len()).unwrap_or(0);
+        let resume = attempt == 0 && resumable_partial(partial_len, expected_size);
         // Spawn (not curl_output) so progress can be polled from
         // the destination file size while curl runs — see
         // `platform::curl_command`.
@@ -393,23 +407,25 @@ pub fn download_game_data(
                 fs::metadata(&zip).map(|m| m.len()).unwrap_or(0),
                 expected_size,
             );
-            break;
+            match &expected_sha256 {
+                Some(expected) => match crate::updater::sha256_file(&zip) {
+                    Ok(actual) if actual.eq_ignore_ascii_case(expected) => break,
+                    Ok(actual) => {
+                        let _ = fs::remove_file(&zip);
+                        last_err = format!(
+                            "game data download failed checksum mismatch (expected {expected}, got {actual})"
+                        );
+                        downloaded = false;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
+                None => break,
+            }
         }
     }
     if !downloaded {
         return Err(last_err);
-    }
-    if let Some(expected) = &expected_sha256 {
-        match crate::updater::sha256_file(&zip) {
-            Ok(actual) if actual.eq_ignore_ascii_case(expected) => {}
-            Ok(actual) => {
-                let _ = fs::remove_file(&zip);
-                return Err(format!(
-                    "game data download failed checksum mismatch (expected {expected}, got {actual})"
-                ));
-            }
-            Err(e) => return Err(e),
-        }
     }
     let tmp = base.join("game-data-extract");
     let _ = fs::remove_dir_all(&tmp);
@@ -461,6 +477,16 @@ pub fn download_game_data(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn resumable_partial_rejects_empty_and_complete_or_oversized_files() {
+        assert!(!resumable_partial(0, None));
+        assert!(!resumable_partial(0, Some(100)));
+        assert!(resumable_partial(1, None));
+        assert!(resumable_partial(50, Some(100)));
+        assert!(!resumable_partial(100, Some(100)));
+        assert!(!resumable_partial(150, Some(100)));
+    }
 
     #[test]
     fn seed_data_copies_on_first_run_and_new_version_keeping_user_files() {
