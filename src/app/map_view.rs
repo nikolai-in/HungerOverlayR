@@ -966,12 +966,16 @@ impl App {
                 base_clip.min,
                 Pos2::new(base_clip.max.x, c.y),
             ))];
-            let band_h = 1.5;
+            // Fine bands sampled at mid-height: coverage error
+            // vs the true arc stays under ~0.5px (coarse bands
+            // sampled at the band bottom left a visible 1px
+            // frame-fill sliver along the lower arc).
+            let band_h = 0.75;
             let bands = (r_in / band_h).ceil() as usize;
             for i in 0..bands {
                 let y0 = c.y + i as f32 * band_h;
                 let y1 = (y0 + band_h).min(base_clip.max.y);
-                let dy = y1 - c.y;
+                let dy = (y0 + y1) * 0.5 - c.y;
                 let dx = (r_in * r_in - dy * dy).max(0.0).sqrt();
                 v.push(base_clip.intersect(Rect::from_min_max(
                     Pos2::new(base_clip.min.x, y0),

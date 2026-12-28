@@ -1194,7 +1194,7 @@ impl App {
         // draw_map_contents), so it never pokes past the border.
         let bleed = Rect::from_min_max(
             Pos2::new(content_rect.min.x - 10.0 * fs, bleed_top),
-            Pos2::new(content_rect.max.x, approx_outer.max.y - 2.5),
+            Pos2::new(approx_outer.max.x - 2.5, approx_outer.max.y - 2.5),
         );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
