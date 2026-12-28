@@ -825,9 +825,24 @@ impl App {
         // strips above/below the field remain move-drag surface
         // (see draw_shell).
         // Strip fill; the NE corner follows the window radius
-        // so it doesn't paint over the frame border there.
-        child.painter().rect_filled(
-            rect,
+        // so it doesn't paint over the frame border there. The
+        // fill extends left across the content spacing gap to
+        // the rail edge, so no board color shows between the
+        // sidebar and the search bar (the spacing remains below
+        // the separator line, after it).
+        let strip_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x - 10.0 * fs, rect.min.y),
+            rect.max,
+        );
+        let strip_painter = child
+            .painter()
+            .with_clip_rect(ui.ctx().input(|i| {
+                i.raw
+                    .screen_rect
+                    .unwrap_or_else(|| Rect::from_min_size(Pos2::ZERO, Vec2::new(4096.0, 4096.0)))
+            }));
+        strip_painter.rect_filled(
+            strip_rect,
             CornerRadius {
                 nw: 0,
                 ne: radius(fs, 10.0),
