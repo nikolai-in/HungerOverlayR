@@ -974,7 +974,7 @@ impl App {
             // (equal-height bands error most near the arc's
             // bottom, where the slope is steepest, leaving a
             // visible frame-fill sliver there).
-            let bands = 24usize;
+            let bands = 90usize;
             for i in 0..bands {
                 let a0 = i as f32 / bands as f32 * std::f32::consts::FRAC_PI_2;
                 let a1 = (i as f32 + 1.0) / bands as f32 * std::f32::consts::FRAC_PI_2;
@@ -990,14 +990,31 @@ impl App {
         } else {
             vec![base_clip]
         };
-        for clip in clips {
-            let painter = ui.painter().clone().with_clip_rect(clip);
+        let marker_clips: Vec<Rect> = if notch_corner {
+            vec![
+                base_clip.intersect(Rect::from_min_max(
+                    base_clip.min,
+                    Pos2::new(base_clip.max.x - 12.0, base_clip.max.y),
+                )),
+                base_clip.intersect(Rect::from_min_max(
+                    base_clip.min,
+                    Pos2::new(base_clip.max.x, base_clip.max.y - 12.0),
+                )),
+            ]
+        } else {
+            vec![base_clip]
+        };
+        for clip in &clips {
+            let painter = ui.painter().clone().with_clip_rect(*clip);
             painter.image(
                 texture,
                 img_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+        }
+        for clip in marker_clips {
+            let painter = ui.painter().clone().with_clip_rect(clip);
             for (e, tex) in entries.iter().zip(entry_tex.iter()) {
                 let p = Pos2::new(
                     img_min.x + e.x as f32 / map_w * img_size.x,
