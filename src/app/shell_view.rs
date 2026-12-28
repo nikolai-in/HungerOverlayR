@@ -791,7 +791,7 @@ impl App {
             ui.add_space(8.0 * fs);
         }
         // character card (click = switch character; sync icon syncs)
-        let card_w = (if collapsed { 36.0 } else { 192.0 }) * fs;
+        let card_w = (if collapsed { 40.0 } else { 192.0 }) * fs;
         let card_h = 44.0 * fs;
         let (rect, card_resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
         let painter = ui.painter().clone();
