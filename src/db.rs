@@ -290,12 +290,30 @@ impl Database {
     /// split-file layout (`items.json`, see `mine_db`) when present,
     /// else the legacy single-file `db.json`.
     pub fn load_from_dir(dir: &Path) -> Option<Self> {
-        if dir.join("items.json").exists() {
+        Self::load_from_dir_pref(dir, false)
+    }
+
+    /// Like `load_from_dir`, but with `prefer_legacy` the legacy
+    /// `db.json` wins when both layouts are present (user setting).
+    /// Falls back to whichever layout loads if the preferred one is
+    /// missing/unparseable.
+    pub fn load_from_dir_pref(dir: &Path, prefer_legacy: bool) -> Option<Self> {
+        let mine = dir.join("items.json").exists();
+        let legacy = dir.join("db.json").exists();
+        if prefer_legacy && legacy {
+            if let Some(db) = Self::load_from_file(&dir.join("db.json")) {
+                return Some(db);
+            }
+        }
+        if mine {
             if let Some(db) = crate::mine_db::load_from_dir(dir) {
                 return Some(db);
             }
         }
-        Self::load_from_file(&dir.join("db.json"))
+        if legacy {
+            return Self::load_from_file(&dir.join("db.json"));
+        }
+        None
     }
 
     pub fn from_json_str(json: &str) -> Option<Self> {
@@ -510,5 +528,35 @@ mod tests {
         let item_hits = db.search("", Some("items"), 50);
         assert_eq!(item_hits.len(), 2);
         assert!(db.search("", None, 50).is_empty());
+    }
+
+    #[test]
+    fn load_from_dir_pref_honours_legacy_preference() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ho-db-pref-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+        // Both layouts present, distinguishable by item title.
+        fs::write(
+            dir.join("items.json"),
+            r#"[{"id":"ID_Common_Flour","slug":"flour","name":"Mine Flour","category":"Generic/Common","properties":{}}]"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("db.json"),
+            r#"{"sections":{"items":[{"section":"items","id":"flour","url":"https://hunger-companion.com/items/flour","title":"Legacy Flour"}]}}"#,
+        )
+        .unwrap();
+        let mine = Database::load_from_dir_pref(&dir, false).unwrap();
+        assert_eq!(mine.records[0].title, "Mine Flour");
+        let legacy = Database::load_from_dir_pref(&dir, true).unwrap();
+        assert_eq!(legacy.records[0].title, "Legacy Flour");
+        // Preferred layout missing -> falls back to the other.
+        fs::remove_file(dir.join("db.json")).unwrap();
+        let fallback = Database::load_from_dir_pref(&dir, true).unwrap();
+        assert_eq!(fallback.records[0].title, "Mine Flour");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

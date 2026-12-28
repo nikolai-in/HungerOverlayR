@@ -511,6 +511,11 @@ struct NativePrefs {
     show_marker_images: bool,
     #[serde(default = "default_true")]
     show_item_prices: bool,
+    /// Prefer the legacy companion `db.json` over the HungerMine
+    /// split files when both are present in the data dir (default:
+    /// HungerMine). See `Database::load_from_dir_pref`.
+    #[serde(default)]
+    prefer_legacy_data: bool,
     /// Map-window marker layers (sidebar toggles).
     #[serde(default = "default_true")]
     show_quest_markers: bool,
@@ -705,6 +710,7 @@ impl Default for NativePrefs {
             legend_position: String::new(),
             show_marker_images: false,
             show_item_prices: true,
+            prefer_legacy_data: false,
             show_quest_markers: true,
             show_gold_pins: true,
             dungeon_background: true,
@@ -1247,7 +1253,8 @@ impl App {
             prefs.single_view = "settings".to_string();
             prefs.settings_section = "debug".to_string();
         }
-        let db = Database::load_from_dir(&data_dir).map(std::sync::Arc::new);
+        let db = Database::load_from_dir_pref(&data_dir, prefs.prefer_legacy_data)
+            .map(std::sync::Arc::new);
         let (quest_indices, item_indices) = match &db {
             Some(db) => (db.section_indices("quests"), db.section_indices("items")),
             None => (Vec::new(), Vec::new()),
@@ -1719,12 +1726,39 @@ impl App {
     }
 
     /// Switch everything to the freshly downloaded %APPDATA% data:
+    /// Reload the catalog from `self.data_dir` honoring the
+    /// data-format preference, dropping dependent caches and
+    /// selections (used when the preference switches).
+    fn reload_database(&mut self) {
+        let dir = self.data_dir.clone();
+        self.db =
+            Database::load_from_dir_pref(&dir, self.prefs.prefer_legacy_data).map(Arc::new);
+        match &self.db {
+            Some(db) => {
+                self.quest_indices = db.section_indices("quests");
+                self.item_indices = db.section_indices("items");
+                self.startup_error = None;
+            }
+            None => {
+                self.quest_indices.clear();
+                self.item_indices.clear();
+            }
+        }
+        self.keep_cache = None;
+        self.price_map = None;
+        self.search_state.selected = None;
+        self.map.markers_loaded = false;
+        self.map.markers = None;
+        self.live_badges_dirty = true;
+    }
+
     /// reload DB/progress, drop caches, repoint the supervisor.
     fn apply_downloaded_data(&mut self) {
         let dest = data_dir::appdata_data_dir();
         self.data_dir = dest.clone();
         self.local_progress_path = dest.join("journal-progress.json");
-        self.db = Database::load_from_dir(&dest).map(Arc::new);
+        self.db =
+            Database::load_from_dir_pref(&dest, self.prefs.prefer_legacy_data).map(Arc::new);
         match &self.db {
             Some(db) => {
                 self.quest_indices = db.section_indices("quests");

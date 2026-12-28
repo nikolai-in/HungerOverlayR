@@ -519,6 +519,32 @@ impl App {
         }
         ui.label("Character");
         self.character_picker(ui, images);
+        // Data-format preference: which layout wins when both are
+        // present in the data folder.
+        let has_mine = self.data_dir.join("items.json").exists();
+        let has_legacy = self.data_dir.join("db.json").exists();
+        let loaded = if self.db.is_none() {
+            "none found"
+        } else if self.prefs.prefer_legacy_data && has_legacy {
+            "legacy companion data (db.json)"
+        } else if has_mine {
+            "HungerMine split files (items.json)"
+        } else {
+            "legacy companion data (db.json)"
+        };
+        text_disabled(ui, format!("Loaded game data: {loaded}"));
+        let mut prefer_legacy = self.prefs.prefer_legacy_data;
+        let resp = ui
+            .add_enabled(has_mine && has_legacy, egui::Checkbox::new(&mut prefer_legacy, "Prefer legacy data (db.json)"));
+        let changed = resp.changed();
+        resp.on_hover_text(
+            "When both the HungerMine split files and the legacy companion db.json are in the data folder, load the legacy one instead. Takes effect immediately.",
+        );
+        if changed {
+            self.prefs.prefer_legacy_data = prefer_legacy;
+            self.save_prefs();
+            self.reload_database();
+        }
         if self.db.is_none() {
             text_colored(
                 ui,
