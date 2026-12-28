@@ -1284,11 +1284,6 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Hard-cap the column width: without this, wide
-                // detail rows (unwrapped objective text + buttons)
-                // measure wider than the column in the sizing pass
-                // and drag the whole window wider with them.
-                ui.set_max_width(ui.available_width());
                 ui.vertical(|ui| match self.search_state.selected {
                     Some(index) => {
                         // Floating detail card (inset from the
@@ -1301,7 +1296,22 @@ impl App {
                             .inner_margin(Margin::symmetric((16.0 * fs) as i8, (14.0 * fs) as i8))
                             .outer_margin(Margin::symmetric((12.0 * fs) as i8, 0))
                             .show(ui, |ui| {
-                                ui.set_max_width(ui.available_width());
+                                // Force label wrapping at the card's
+                                // inner width: horizontal objective
+                                // rows otherwise measure unwrapped
+                                // and overflow the card (and feed the
+                                // window auto-grow loop).
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                // Anchor the card to the column's right
+                                // edge: egui Frame rects wrap content
+                                // (min_rect), so without a full-width
+                                // first child the card shrink-wraps to
+                                // its widest row and floats detached
+                                // from the window border.
+                                let _ = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 0.0),
+                                    Sense::hover(),
+                                );
                                 self.detail(ui, index, images);
                             });
                     }
