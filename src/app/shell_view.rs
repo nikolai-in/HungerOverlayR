@@ -379,30 +379,26 @@ impl App {
                 // Flush separator lines painted exactly on the
                 // rail/content and topbar/content boundaries
                 // (flush with the sidebar/topbar surfaces, so no
-                // board-color sliver shows beside them), with
-                // gaps at the T-junction like separator widgets.
+                // board-color sliver shows beside them). No line
+                // between sidebar and top bar; the under-topbar
+                // line connects straight into the sidebar edge,
+                // and the vertical line runs from there down.
                 if let Some(rail_rect) = rail_rect_cap {
                     let painter = ui.painter().clone();
                     let line_col = ui.visuals().widgets.noninteractive.bg_stroke.color;
                     let line = Stroke::new(1.0, line_col);
                     let cx = rail_rect.max.x;
-                    let gap = 6.0 * fs;
-                    let top = approx_outer.min.y + 2.5;
                     let bottom = approx_outer.max.y - 2.5;
                     match self.shell_topbar_rect {
                         Some(tb) => {
                             let hy = tb.max.y;
                             painter.line_segment(
-                                [Pos2::new(cx, top), Pos2::new(cx, hy - gap)],
-                                line,
-                            );
-                            painter.line_segment(
-                                [Pos2::new(cx, hy + gap), Pos2::new(cx, bottom)],
+                                [Pos2::new(cx, hy), Pos2::new(cx, bottom)],
                                 line,
                             );
                             painter.line_segment(
                                 [
-                                    Pos2::new(cx + gap, hy),
+                                    Pos2::new(cx, hy),
                                     Pos2::new(approx_outer.max.x - 2.5, hy),
                                 ],
                                 line,
@@ -410,7 +406,10 @@ impl App {
                         }
                         None => {
                             painter.line_segment(
-                                [Pos2::new(cx, top), Pos2::new(cx, bottom)],
+                                [
+                                    Pos2::new(cx, approx_outer.min.y + 2.5),
+                                    Pos2::new(cx, bottom),
+                                ],
                                 line,
                             );
                         }
