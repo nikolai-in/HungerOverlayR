@@ -1,11 +1,13 @@
 //! Marker Editor view: customise how the in-game overlay draws
 //! item badges and prices (size, anchor positions, colours,
-//! text/shape toggles), with a live preview on sample item
-//! cells. Style lives in prefs and reaches the marker renderer
-//! via `BadgeStyle` on every `MarkerFrame`.
+//! text/shape toggles), with an inventory-screenshot preview
+//! and an interactive 1-item mockup (drag the badge/price to
+//! fine-place them, drag the corner handle to scale). Style
+//! lives in prefs and reaches the marker renderer via
+//! `BadgeStyle` on every `MarkerFrame`.
 
 use super::*;
-use super::shell_view::{CARD_BG, CARD_STROKE, radius};
+use super::shell_view::{CARD_BG, CARD_STROKE, GOLD, radius};
 use crate::markers::{BadgeAnchor, BadgeKind, BadgeStyle, PriceAnchor};
 
 impl App {
@@ -228,42 +230,62 @@ impl App {
             };
             text_disabled(ui, if pref.is_empty() { "default".to_string() } else { pref.clone() });
         });
-        // The picker quantizes through u8, so compare quantized
-        // values: otherwise the untouched defaults would persist
-        // as "custom" colours on the first frame.
+        // The picker quantizes through u8 (with truncation, we
+        // round), so compare with a 1-step tolerance: otherwise
+        // untouched defaults would persist as "custom" colours
+        // on the first frame for channels near a .5 boundary.
         let q = |c: [f32; 3]| {
             [
-                (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c[0].clamp(0.0, 1.0) * 255.0).round() as i16,
+                (c[1].clamp(0.0, 1.0) * 255.0).round() as i16,
+                (c[2].clamp(0.0, 1.0) * 255.0).round() as i16,
             ]
         };
-        if q(color) != q(before) {
-            let [r, g, b] = q(color);
+        let (qc, qb) = (q(color), q(before));
+        if (0..3).any(|i| (qc[i] - qb[i]).abs() > 1) {
+            let [r, g, b] = qc;
             *self.badge_color_pref(kind) = format!("#{r:02x}{g:02x}{b:02x}");
             self.marker_style_changed();
         }
     }
 
     fn marker_editor_preview(&mut self, ui: &mut Ui, images: &mut UiImages) {
-        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
-        text_colored(ui, self.theme().heading, "Preview");
-        text_disabled(
-            ui,
-            "Sample item cells with the current style. Quest numbers are shown \
-             on the first pinned cells.",
-        );
-        if !self.prefs.in_game_markers {
-            text_disabled(
-                ui,
-                "Note: in-game markers are off (Settings → Markers), so nothing \
-                 is drawn over the game right now.",
-            );
-        }
-        ui.add_space(10.0 * fs);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                text_colored(ui, self.theme().heading, "Inventory preview");
+                text_disabled(
+                    ui,
+                    "Your style overlaid on inventory cells. Quest numbers \
+                     appear on pinned cells.",
+                );
+                if !self.prefs.in_game_markers {
+                    text_disabled(
+                        ui,
+                        "Note: in-game markers are off (Settings → Markers), so nothing \
+                         is drawn over the game right now.",
+                    );
+                }
+                ui.add_space(8.0);
+                self.inventory_preview_box(ui, images);
+                ui.add_space(16.0);
+                text_colored(ui, self.theme().heading, "Item mockup");
+                text_disabled(
+                    ui,
+                    "Drag the badge chip or the price to fine-place it \
+                     (offset from its anchor, clamped inside the cell). \
+                     Drag the chip's corner handle to scale. \
+                     Double-click the chip or price to reset its offset.",
+                );
+                ui.add_space(8.0);
+                self.marker_editor_mockup(ui, images);
+            });
+    }
 
-        let style = self.badge_style();
-        let scenarios: [(BadgeKind, i32, Option<&str>); 12] = [
+    /// Sample scenarios cycled over preview cells:
+    /// (kind, remaining count, price text).
+    fn preview_scenarios() -> [(BadgeKind, i32, Option<&'static str>); 12] {
+        [
             (BadgeKind::Pinned, 3, Some("3g 23s")),
             (BadgeKind::Story, 2, Some("45s")),
             (BadgeKind::Repeat, 1, None),
@@ -276,111 +298,406 @@ impl App {
             (BadgeKind::Price, 0, Some("12s")),
             (BadgeKind::Pinned, 2, Some("9s")),
             (BadgeKind::Story, 1, None),
-        ];
-        let cell = 92.0 * fs;
-        let gap = 10.0 * fs;
-        let avail_w = ui.available_width().max(cell);
-        let cols = ((avail_w + gap) / (cell + gap)).floor().clamp(2.0, 6.0) as usize;
-        let rows = scenarios.len().div_ceil(cols);
-        let height = rows as f32 * (cell + gap) - gap;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, height), Sense::hover());
+        ]
+    }
+
+    /// Price shown for a scenario cell under the current toggles.
+    fn scenario_price(
+        &self,
+        style: &BadgeStyle,
+        kind: BadgeKind,
+        price: Option<&'static str>,
+    ) -> Option<&'static str> {
+        if !self.prefs.show_item_prices || (kind == BadgeKind::Price && !style.price_only) {
+            None
+        } else {
+            price
+        }
+    }
+
+    /// The inventory screenshot (assets/inventory-preview.png,
+    /// searched once) with the style overlaid on its cells, or
+    /// synthetic sectioned slots when the asset is absent.
+    fn inventory_preview_box(&mut self, ui: &mut Ui, images: &mut UiImages) {
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+        let style = self.badge_style();
+        let tex = self.inventory_texture(ui, images);
+        let aspect = tex.map(|(_, size)| size.y / size.x).unwrap_or(668.0 / 884.0);
+        let avail_w = ui.available_width().max(60.0);
+        let box_h = avail_w * aspect;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, box_h), Sense::hover());
+        let painter = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        let cells = inventory_cell_fracs();
+
+        if let Some((tex_id, _)) = tex {
+            painter.image(
+                tex_id,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            // Synthetic fallback: sectioned dark slots (matching
+            // the screenshot layout) with item thumbnails.
+            let borders: [[f32; 4]; 5] = [
+                [0.25, 0.55, 0.95, 1.0],
+                [0.35, 0.85, 0.45, 1.0],
+                [0.75, 0.45, 0.95, 1.0],
+                [0.95, 0.75, 0.30, 1.0],
+                [0.85, 0.35, 0.30, 1.0],
+            ];
+            painter.rect_filled(rect, CornerRadius::same(4), c32([0.05, 0.055, 0.07, 1.0]));
+            for (label, fy) in [("TOOLBELT", 0.028), ("EQUIPMENT", 0.292), ("ITEMS", 0.562)] {
+                painter.text(
+                    Pos2::new(rect.min.x + rect.width() * 0.039, rect.min.y + rect.height() * fy),
+                    Align2::LEFT_TOP,
+                    label,
+                    FontId::new(13.0 * fs, FontFamily::Proportional),
+                    c32([0.85, 0.86, 0.88, 1.0]),
+                );
+            }
+            let thumbs: Vec<String> = self
+                .db
+                .as_ref()
+                .map(|db| {
+                    db.records
+                        .iter()
+                        .filter_map(|r| r.image.clone())
+                        .take(cells.len())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (i, frac) in cells.iter().enumerate() {
+                let cr = frac_rect(rect, *frac);
+                painter.rect_filled(cr, CornerRadius::same(3), c32([0.09, 0.095, 0.11, 1.0]));
+                painter.rect_stroke(
+                    cr,
+                    CornerRadius::same(3),
+                    Stroke::new(1.5, c32(borders[i % borders.len()])),
+                    egui::StrokeKind::Inside,
+                );
+                if let Some(path) = thumbs.get(i % thumbs.len().max(1)) {
+                    if let Some(t) = images.get(&ctx, &self.data_dir, path, 128) {
+                        painter.image(
+                            t,
+                            cr.shrink(3.0),
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+            }
+        }
+
+        let scenarios = Self::preview_scenarios();
+        for (i, frac) in cells.iter().enumerate() {
+            let cr = frac_rect(rect, *frac);
+            let (kind, left, price) = scenarios[i % scenarios.len()];
+            let shown = self.scenario_price(&style, kind, price);
+            draw_preview_badge(&painter, cr, kind, left, shown, &style, fs);
+        }
+    }
+
+    /// The bundled inventory screenshot (embedded at build
+    /// time), decoded and uploaded once.
+    fn inventory_texture(
+        &mut self,
+        ui: &Ui,
+        _images: &mut UiImages,
+    ) -> Option<(egui::TextureId, egui::Vec2)> {
+        if let (Some(tex), Some(size)) = (
+            self.marker_editor.inventory_tex,
+            self.marker_editor.inventory_size,
+        ) {
+            return Some((tex, size));
+        }
+        const PNG: &[u8] = include_bytes!("../../assets/inventory-preview.png");
+        let img = image::load_from_memory(PNG).ok()?.to_rgba8();
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let pixels: Vec<Color32> = img
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]))
+            .collect();
+        let tex = ui.ctx().load_texture(
+            "inventory-preview",
+            egui::ColorImage::new([w, h], pixels),
+            egui::TextureOptions::LINEAR,
+        );
+        self.marker_editor.inventory_tex = Some(tex.id());
+        self.marker_editor.inventory_size = Some(Vec2::new(w as f32, h as f32));
+        Some((tex.id(), Vec2::new(w as f32, h as f32)))
+    }
+
+    /// One big sample item cell with draggable badge/price and a
+    /// corner scale handle. Drags write the fine offsets (and
+    /// text scale) into prefs, clamped so elements stay inside
+    /// the cell — the same clamp the real renderer applies.
+    fn marker_editor_mockup(&mut self, ui: &mut Ui, images: &mut UiImages) {
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+        let style = self.badge_style();
+        let cell_px = (ui.available_width() - 4.0).clamp(170.0 * fs, 270.0 * fs);
+        let mut cell_rect = None;
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - cell_px) / 2.0).max(0.0));
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(cell_px), Sense::hover());
+            cell_rect = Some(r);
+        });
+        let cell = cell_rect.unwrap();
         let painter = ui.painter().clone();
         let ctx = ui.ctx().clone();
 
-        // Item thumbnails for the sample cells (first records with art).
-        let thumbs: Vec<String> = self
-            .db
-            .as_ref()
-            .map(|db| {
-                db.records
-                    .iter()
-                    .filter_map(|r| r.image.clone())
-                    .take(scenarios.len())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (i, (kind, left, price)) in scenarios.iter().enumerate() {
-            let col = (i % cols) as f32;
-            let row = (i / cols) as f32;
-            let cell_rect = Rect::from_min_size(
-                Pos2::new(rect.min.x + col * (cell + gap), rect.min.y + row * (cell + gap)),
-                Vec2::splat(cell),
-            );
-            painter.rect_filled(
-                cell_rect,
-                CornerRadius::same(radius(fs, 8.0)),
-                c32(CARD_BG),
-            );
-            painter.rect_stroke(
-                cell_rect,
-                CornerRadius::same(radius(fs, 8.0)),
-                Stroke::new(1.0, c32(CARD_STROKE)),
-                egui::StrokeKind::Inside,
-            );
-            let path = thumbs.get(i % thumbs.len().max(1));
-            let painted = path
-                .and_then(|p| images.get(&ctx, &self.data_dir, p, 128))
-                .map(|tex| {
-                    painter.image(
-                        tex,
-                        cell_rect.shrink(8.0 * fs),
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+        painter.rect_filled(cell, CornerRadius::same(radius(fs, 10.0)), c32(CARD_BG));
+        painter.rect_stroke(
+            cell,
+            CornerRadius::same(radius(fs, 10.0)),
+            Stroke::new(1.0, c32(CARD_STROKE)),
+            egui::StrokeKind::Inside,
+        );
+        // Sample item art (Arsenic if present, else first record art).
+        let thumb = self.db.as_ref().and_then(|db| {
+            db.records
+                .iter()
+                .find(|r| r.title == "Arsenic")
+                .and_then(|r| r.image.clone())
+                .or_else(|| {
+                    db.records
+                        .iter()
+                        .find_map(|r| r.image.clone())
                 })
-                .is_some();
-            if !painted {
-                painter.text(
-                    cell_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "?",
-                    FontId::new(20.0 * fs, FontFamily::Proportional),
-                    c32([0.45, 0.47, 0.52, 1.0]),
-                );
-            }
-            // Price visibility rules mirror the real overlay.
-            let shown_price = if !self.prefs.show_item_prices
-                || (*kind == BadgeKind::Price && !style.price_only)
-            {
-                None
-            } else {
-                *price
-            };
-            draw_preview_badge(&painter, cell_rect, *kind, *left, shown_price, &style, fs);
-            // Sample quest markers on the pinned cells.
-            let number = match i {
-                0 => Some(1),
-                5 => Some(2),
-                _ => None,
-            };
-            if let Some(n) = number {
-                let center = Pos2::new(
-                    cell_rect.min.x + cell_rect.width() * 0.68,
-                    cell_rect.min.y + cell_rect.height() * 0.38,
-                );
-                let r = cell * 0.16;
-                let color = crate::quest_markers::PALETTE[(n - 1) as usize % crate::quest_markers::PALETTE.len()];
-                painter.circle_filled(
-                    center,
-                    r + 2.0,
-                    c32([0.08, 0.08, 0.08, 0.92]),
-                );
-                painter.circle_filled(center, r, c32(color));
-                painter.text(
-                    center,
-                    Align2::CENTER_CENTER,
-                    n.to_string(),
-                    FontId::new(13.0 * fs, FontFamily::Proportional),
+        });
+        let painted = thumb
+            .as_deref()
+            .and_then(|p| images.get(&ctx, &self.data_dir, p, 256))
+            .map(|tex| {
+                painter.image(
+                    tex,
+                    cell.shrink(10.0 * fs),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
+            })
+            .is_some();
+        if !painted {
+            painter.text(
+                cell.center(),
+                Align2::CENTER_CENTER,
+                "?",
+                FontId::new(28.0 * fs, FontFamily::Proportional),
+                c32([0.45, 0.47, 0.52, 1.0]),
+            );
+        }
+
+        let kind = BadgeKind::Pinned;
+        let shown_price = self.scenario_price(&style, kind, Some("3g 23s"));
+        let (chip_rect, pill_rect) =
+            draw_preview_badge(&painter, cell, kind, 3, shown_price, &style, fs);
+
+        let cell_w = cell.width();
+        let cell_h = cell.height();
+
+        // Badge chip drag (fine offset from its anchor).
+        let chip_resp = ui.interact(
+            chip_rect,
+            ui.auto_id_with("marker-mock-chip"),
+            Sense::click_and_drag(),
+        );
+        chip_resp.clone().on_hover_cursor(egui::CursorIcon::Grab);
+        if chip_resp.dragged() {
+            let d = chip_resp.drag_delta();
+            let cur = self.prefs.badge_offset;
+            let anchor = chip_rect.min - Vec2::new(cur[0] * cell_w, cur[1] * cell_h);
+            self.prefs.badge_offset = clamped_offset(anchor, chip_rect.size(), cell, d, cur);
+            self.live_badges_dirty = true;
+        }
+        if chip_resp.drag_stopped() {
+            self.save_prefs();
+        }
+        if chip_resp.double_clicked() {
+            self.prefs.badge_offset = [0.0, 0.0];
+            self.marker_style_changed();
+        }
+
+        // Price pill drag.
+        if let Some(pill) = pill_rect {
+            let pill_resp = ui.interact(
+                pill,
+                ui.auto_id_with("marker-mock-price"),
+                Sense::click_and_drag(),
+            );
+            pill_resp.clone().on_hover_cursor(egui::CursorIcon::Grab);
+            if pill_resp.dragged() {
+                let d = pill_resp.drag_delta();
+                let cur = self.prefs.price_offset;
+                let anchor = pill.min - Vec2::new(cur[0] * cell_w, cur[1] * cell_h);
+                self.prefs.price_offset = clamped_offset(anchor, pill.size(), cell, d, cur);
+                self.live_badges_dirty = true;
             }
+            if pill_resp.drag_stopped() {
+                self.save_prefs();
+            }
+            if pill_resp.double_clicked() {
+                self.prefs.price_offset = [0.0, 0.0];
+                self.marker_style_changed();
+            }
+        }
+
+        // Scale handle at the chip's bottom-right corner.
+        let handle = Rect::from_center_size(chip_rect.max, Vec2::splat(16.0 * fs));
+        painter.rect_filled(handle, CornerRadius::same(radius(fs, 3.0)), c32(GOLD));
+        painter.rect_stroke(
+            handle,
+            CornerRadius::same(radius(fs, 3.0)),
+            Stroke::new(1.0, c32([0.08, 0.08, 0.08, 1.0])),
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                handle.min + Vec2::new(3.0 * fs, 13.0 * fs),
+                handle.min + Vec2::new(13.0 * fs, 3.0 * fs),
+            ],
+            Stroke::new(1.5, c32([0.08, 0.08, 0.08, 1.0])),
+        );
+        let handle_resp = ui.interact(
+            handle,
+            ui.auto_id_with("marker-mock-scale"),
+            Sense::click_and_drag(),
+        );
+        handle_resp.clone().on_hover_cursor(egui::CursorIcon::ResizeSouthEast);
+        if handle_resp.dragged() {
+            let d = handle_resp.drag_delta();
+            let s = (self.prefs.badge_text_scale + (d.x + d.y) * 0.004).clamp(0.6, 2.0);
+            self.prefs.badge_text_scale = s;
+            self.live_badges_dirty = true;
+        }
+        if handle_resp.drag_stopped() {
+            self.prefs.badge_text_scale = snap_to(self.prefs.badge_text_scale, 0.05);
+            self.save_prefs();
+        }
+
+        // Sample quest marker (decorative, on top like the overlay).
+        let center = Pos2::new(
+            cell.min.x + cell.width() * 0.68,
+            cell.min.y + cell.height() * 0.38,
+        );
+        let r = cell_px * 0.11;
+        let palette = crate::quest_markers::PALETTE;
+        painter.circle_filled(center, r + 2.0, c32([0.08, 0.08, 0.08, 0.92]));
+        painter.circle_filled(center, r, c32(palette[2 % palette.len()]));
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            "3",
+            FontId::new(13.0 * fs * style.text_scale.clamp(0.6, 2.0), FontFamily::Proportional),
+            Color32::WHITE,
+        );
+
+        ui.add_space(6.0);
+        text_disabled(
+            ui,
+            format!(
+                "Badge offset {:.2}, {:.2} · Price offset {:.2}, {:.2} · Scale {:.2}",
+                self.prefs.badge_offset[0],
+                self.prefs.badge_offset[1],
+                self.prefs.price_offset[0],
+                self.prefs.price_offset[1],
+                self.prefs.badge_text_scale,
+            ),
+        );
+        if small_btn(ui, "Reset offsets").clicked() {
+            self.prefs.badge_offset = [0.0, 0.0];
+            self.prefs.price_offset = [0.0, 0.0];
+            self.marker_style_changed();
         }
     }
 }
 
+/// New clamped fine offset after dragging an element by `delta`
+/// (points) from its anchor origin inside `cell`.
+fn clamped_offset(
+    anchor_origin: Pos2,
+    elem_size: Vec2,
+    cell: Rect,
+    delta: Vec2,
+    current: [f32; 2],
+) -> [f32; 2] {
+    let origin = anchor_origin
+        + Vec2::new(
+            current[0] * cell.width() + delta.x,
+            current[1] * cell.height() + delta.y,
+        );
+    let cx = origin.x.clamp(cell.min.x, (cell.max.x - elem_size.x).max(cell.min.x));
+    let cy = origin.y.clamp(cell.min.y, (cell.max.y - elem_size.y).max(cell.min.y));
+    [
+        ((cx - anchor_origin.x) / cell.width()).clamp(-1.0, 1.0),
+        ((cy - anchor_origin.y) / cell.height()).clamp(-1.0, 1.0),
+    ]
+}
+
+/// Cell rectangles (x, y, w, h as fractions of the preview box)
+/// for the inventory screenshot grids, measured from the asset
+/// (884×668) by edge projection: Toolbelt (2 wide + 4 standard
+/// slots) at y=51, Equipment (8) at y=227, Items (10×10×3) at
+/// y=403/487/571, cells ~79×80px on an ~84px pitch.
+fn inventory_cell_fracs() -> Vec<(f32, f32, f32, f32)> {
+    const W: f32 = 884.0;
+    const H: f32 = 668.0;
+    let mut v: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut push = |x: f32, y: f32, w: f32, h: f32| v.push((x / W, y / H, w / W, h / H));
+    for (l, r) in [(34, 198), (203, 366), (371, 454), (457, 534), (539, 621), (623, 706)] {
+        push(l as f32, 51.0, (r - l) as f32, 80.0);
+    }
+    for (l, r) in [
+        (34, 112),
+        (119, 198),
+        (203, 284),
+        (288, 365),
+        (371, 449),
+        (455, 533),
+        (539, 620),
+        (623, 705),
+    ] {
+        push(l as f32, 227.0, (r - l) as f32, 80.0);
+    }
+    let item_cols: [(i32, i32); 10] = [
+        (34, 112),
+        (119, 198),
+        (203, 282),
+        (288, 366),
+        (371, 450),
+        (454, 534),
+        (539, 618),
+        (623, 702),
+        (707, 786),
+        (791, 870),
+    ];
+    for (row, top) in [403.0, 487.0, 571.0].into_iter().enumerate() {
+        let n = if row == 2 { 3 } else { 10 };
+        for (l, r) in item_cols.iter().take(n) {
+            push(*l as f32, top, (r - l) as f32, 79.0);
+        }
+    }
+    v
+}
+
+fn frac_rect(box_rect: Rect, (fx, fy, fw, fh): (f32, f32, f32, f32)) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(
+            box_rect.min.x + fx * box_rect.width(),
+            box_rect.min.y + fy * box_rect.height(),
+        ),
+        Vec2::new(fw * box_rect.width(), fh * box_rect.height()),
+    )
+}
+
+
+
 /// Draw one sample badge + price inside `cell`, mirroring
 /// `draw_markers_on` in main.rs against the same style.
+/// Returns the drawn chip and price-pill rects (mockup hit areas).
 fn draw_preview_badge(
     painter: &egui::Painter,
     cell: Rect,
@@ -389,7 +706,7 @@ fn draw_preview_badge(
     price: Option<&str>,
     style: &BadgeStyle,
     fs: f32,
-) {
+) -> (Rect, Option<Rect>) {
     let scale = style.text_scale.clamp(0.6, 2.0);
     let font = FontId::new(13.0 * fs * scale, FontFamily::Proportional);
     let text_h = painter
@@ -400,6 +717,7 @@ fn draw_preview_badge(
     let (cell_w, cell_h) = (cell.width(), cell.height());
     let chip_h = (text_h + 4.0).min((cell_h * 0.4).max(10.0));
 
+    let mut chip_rect = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
     if kind != BadgeKind::Price {
         let label = style.label(kind, left);
         let chip_w = painter
@@ -416,6 +734,11 @@ fn draw_preview_badge(
             BadgeAnchor::BottomLeft | BadgeAnchor::BottomRight => y + cell_h - chip_h,
             BadgeAnchor::TopLeft | BadgeAnchor::TopRight | BadgeAnchor::TopCenter => y,
         };
+        let chip_x = (chip_x + style.badge_offset[0] * cell_w)
+            .clamp(x, (x + cell_w - chip_w).max(x));
+        let chip_y = (chip_y + style.badge_offset[1] * cell_h)
+            .clamp(y, (y + cell_h - chip_h).max(y));
+        chip_rect = Rect::from_min_size(Pos2::new(chip_x, chip_y), Vec2::new(chip_w, chip_h));
         if style.backdrop {
             painter.rect_filled(
                 Rect::from_min_size(
@@ -427,7 +750,7 @@ fn draw_preview_badge(
             );
         }
         painter.rect_filled(
-            Rect::from_min_size(Pos2::new(chip_x, chip_y), Vec2::new(chip_w, chip_h)),
+            chip_rect,
             CornerRadius::same(2),
             c32(style.color_for(kind)),
         );
@@ -449,6 +772,7 @@ fn draw_preview_badge(
         );
     }
 
+    let mut pill_rect = None;
     if let Some(price) = price {
         let parts = crate::markers::parse_price_parts(price);
         let w: f32 = parts
@@ -472,9 +796,15 @@ fn draw_preview_badge(
                 PriceAnchor::BottomLeft => (x + 1.0, y + cell_h - pill_h - 1.0),
                 PriceAnchor::BottomRight => (x + cell_w - pill_w - 1.0, y + cell_h - pill_h - 1.0),
             };
+            let pill_x = (pill_x + style.price_offset[0] * cell_w)
+                .clamp(x, (x + cell_w - pill_w).max(x));
+            let pill_y = (pill_y + style.price_offset[1] * cell_h)
+                .clamp(y, (y + cell_h - pill_h).max(y));
+            let rect = Rect::from_min_size(Pos2::new(pill_x, pill_y), Vec2::new(pill_w, pill_h));
+            pill_rect = Some(rect);
             if style.price_backdrop {
                 painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(pill_x, pill_y), Vec2::new(pill_w, pill_h)),
+                    rect,
                     CornerRadius::same(5),
                     c32([0.02, 0.02, 0.03, 0.55]),
                 );
@@ -521,4 +851,5 @@ fn draw_preview_badge(
             }
         }
     }
+    (chip_rect, pill_rect)
 }

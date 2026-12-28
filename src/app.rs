@@ -551,6 +551,11 @@ struct NativePrefs {
     badge_color_repeat: String,
     #[serde(default)]
     badge_color_price: String,
+    /// Marker Editor fine offsets (fraction of cell size).
+    #[serde(default)]
+    badge_offset: [f32; 2],
+    #[serde(default)]
+    price_offset: [f32; 2],
     // Editable global hotkey binds (MOD_* bits + VK code; vk 0 = unbound).
     // The first two default to the historical Ctrl+Shift+H / Ctrl+Shift+L;
     // the optional two start unbound.
@@ -702,6 +707,8 @@ impl Default for NativePrefs {
             badge_color_story: String::new(),
             badge_color_repeat: String::new(),
             badge_color_price: String::new(),
+            badge_offset: [0.0, 0.0],
+            price_offset: [0.0, 0.0],
             toggle_overlay_mods: default_bind_mods(),
             toggle_overlay_vk: default_overlay_vk(),
             toggle_click_through_mods: default_bind_mods(),
@@ -950,6 +957,14 @@ struct TeachState {
     pick: Option<(String, String)>, // (item path, title)
 }
 
+/// Marker Editor view state: bundled inventory preview texture
+/// (loaded once; `tried` stops re-statting candidate paths).
+#[derive(Default)]
+struct MarkerEditorState {
+    inventory_tex: Option<egui::TextureId>,
+    inventory_size: Option<egui::Vec2>,
+}
+
 /// A named snapshot of map pins (items/containers only; quest
 /// markers are never part of a preset). Stored in
 /// `map-presets.json` next to the settings file so game-data
@@ -1101,6 +1116,7 @@ pub struct App {
     progress: DecodedProgress,
     prefs: NativePrefs,
     search_state: SearchState,
+    marker_editor: MarkerEditorState,
     /// Pending destructive-action confirmation modal, if any.
     confirm: Option<ConfirmRequest>,
     keep_query: String,
@@ -1251,6 +1267,7 @@ impl App {
             progress: merged,
             prefs,
             search_state: SearchState::default(),
+            marker_editor: MarkerEditorState::default(),
             confirm: None,
             keep_query: String::new(),
             keep_tab: KeepTab::All,
@@ -1851,6 +1868,14 @@ impl App {
             shadow: self.prefs.badge_shadow,
             price_backdrop: self.prefs.price_backdrop,
             price_only: self.prefs.price_only_chips,
+            badge_offset: [
+                self.prefs.badge_offset[0].clamp(-1.0, 1.0),
+                self.prefs.badge_offset[1].clamp(-1.0, 1.0),
+            ],
+            price_offset: [
+                self.prefs.price_offset[0].clamp(-1.0, 1.0),
+                self.prefs.price_offset[1].clamp(-1.0, 1.0),
+            ],
             ..BadgeStyle::default()
         };
         for (slot, pref) in style.colors.iter_mut().zip([
@@ -2256,6 +2281,8 @@ impl App {
                 self.prefs.badge_color_story = String::new();
                 self.prefs.badge_color_repeat = String::new();
                 self.prefs.badge_color_price = String::new();
+                self.prefs.badge_offset = [0.0, 0.0];
+                self.prefs.price_offset = [0.0, 0.0];
                 self.live_badges_dirty = true;
                 self.save_prefs();
             }

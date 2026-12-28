@@ -191,6 +191,14 @@ pub struct BadgeStyle {
     /// badge (supervisor-side; needs prices on).
     #[serde(default = "default_true")]
     pub price_only: bool,
+    /// Fine placement offsets (fraction of cell size) added to
+    /// the anchor positions; the renderer clamps the result so
+    /// elements stay inside the cell. Set by dragging in the
+    /// Marker Editor mockup.
+    #[serde(default)]
+    pub badge_offset: [f32; 2],
+    #[serde(default)]
+    pub price_offset: [f32; 2],
     /// Per-kind chip colours (RGB 0..1), indexed by `BadgeKind::idx`.
     #[serde(default = "default_badge_colors")]
     pub colors: [[f32; 3]; 5],
@@ -207,6 +215,8 @@ impl Default for BadgeStyle {
             shadow: true,
             price_backdrop: true,
             price_only: true,
+            badge_offset: [0.0, 0.0],
+            price_offset: [0.0, 0.0],
             colors: default_badge_colors(),
         }
     }

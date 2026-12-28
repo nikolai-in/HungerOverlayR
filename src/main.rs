@@ -1304,6 +1304,11 @@ fn draw_markers_on(
                 | hunger_overlay_native::markers::BadgeAnchor::TopRight
                 | hunger_overlay_native::markers::BadgeAnchor::TopCenter => y,
             };
+            // Fine offset (Marker Editor drag), clamped in-cell.
+            let chip_x =
+                (chip_x + style.badge_offset[0] * cell_w).clamp(x, (x + cell_w - chip_w).max(x));
+            let chip_y =
+                (chip_y + style.badge_offset[1] * cell_h).clamp(y, (y + cell_h - chip_h).max(y));
             if style.backdrop {
                 painter.rect_filled(
                     Rect::from_min_size(
@@ -1359,6 +1364,12 @@ fn draw_markers_on(
                         (x + cell_w - pill_w - 1.0, y + cell_h - pill_h - 1.0)
                     }
                 };
+                let (pill_x, pill_y) = (
+                    (pill_x + style.price_offset[0] * cell_w)
+                        .clamp(x, (x + cell_w - pill_w).max(x)),
+                    (pill_y + style.price_offset[1] * cell_h)
+                        .clamp(y, (y + cell_h - pill_h).max(y)),
+                );
                 if style.price_backdrop {
                     painter.rect_filled(
                         Rect::from_min_size(
