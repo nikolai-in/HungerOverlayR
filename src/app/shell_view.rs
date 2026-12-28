@@ -701,7 +701,7 @@ impl App {
             }
         });
         // footer: character card + collapse toggle, pinned to bottom
-        let footer_h = (if collapsed { 156.0 } else { 148.0 }) * fs;
+        let footer_h = (if collapsed { 166.0 } else { 158.0 }) * fs;
         let spare = (child.available_height() - footer_h).max(0.0);
         child.add_space(spare);
         self.rail_footer(child, images, fs, collapsed);
@@ -894,6 +894,10 @@ impl App {
                 }
             });
         }
+        // Bottom margin: the footer is pinned to the rail's bottom
+        // edge, so without this the Settings row sits flush against
+        // the window border.
+        ui.add_space(10.0 * fs);
     }
 
     fn topbar(&mut self, ui: &mut Ui, _shell_pos: Pos2) {
