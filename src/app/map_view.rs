@@ -149,7 +149,13 @@ impl App {
         });
     }
 
-    pub(super) fn map(&mut self, ui: &mut Ui, images: &mut UiImages, panel_inset: f32) {
+    pub(super) fn map(
+        &mut self,
+        ui: &mut Ui,
+        images: &mut UiImages,
+        panel_inset: f32,
+        notch_corner: bool,
+    ) {
         self.ensure_map_markers();
         let quest_file = self
             .data_dir
@@ -215,6 +221,7 @@ impl App {
                 }
                 self.draw_map_contents(
                     ui, texture, &entries, &entry_tex, map_w, map_h, rect, response, true,
+                    notch_corner,
                 );
             }
             None if image_path.as_deref().is_some_and(|path| {
@@ -878,6 +885,7 @@ impl App {
         viewport: Rect,
         response: Response,
         interactive: bool,
+        notch_corner: bool,
     ) {
         let avail = viewport.size();
         let origin = viewport.min;
@@ -936,72 +944,92 @@ impl App {
         let mut hover_text: Option<String> = None;
         let body = body_font_size(ui);
         let font = FontId::new(body, FontFamily::Proportional);
-        let clip = viewport.intersect(ui.clip_rect());
-        let painter = ui.painter().clone().with_clip_rect(clip);
-        painter.image(
-            texture,
-            img_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        for (e, tex) in entries.iter().zip(entry_tex.iter()) {
-            let p = Pos2::new(
-                img_min.x + e.x as f32 / map_w * img_size.x,
-                img_min.y + e.y as f32 / map_h * img_size.y,
+        let base_clip = viewport.intersect(ui.clip_rect());
+        // With notch_corner, paint in two clipped passes whose
+        // union is the viewport minus the bottom-right 12px
+        // square, so the map never pokes past the frame's
+        // rounded corner arc there.
+        let clips: Vec<Rect> = if notch_corner {
+            vec![
+                base_clip.intersect(Rect::from_min_max(
+                    base_clip.min,
+                    Pos2::new(base_clip.max.x - 12.0, base_clip.max.y),
+                )),
+                base_clip.intersect(Rect::from_min_max(
+                    base_clip.min,
+                    Pos2::new(base_clip.max.x, base_clip.max.y - 12.0),
+                )),
+            ]
+        } else {
+            vec![base_clip]
+        };
+        for clip in clips {
+            let painter = ui.painter().clone().with_clip_rect(clip);
+            painter.image(
+                texture,
+                img_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
             );
-            if e.pin {
-                painter.circle_filled(p, 8.0 * m, c32([0.08, 0.08, 0.08, 0.9]));
-                painter.circle_filled(p, 6.0 * m, c32([0.96, 0.79, 0.4, 1.0]));
-                painter.circle_filled(p, (2.5 * m).max(1.5), c32([0.1, 0.1, 0.1, 1.0]));
-            } else {
-                let (color, outline_a) = if e.dimmed {
-                    ([0.52, 0.52, 0.55, 0.5], 0.5)
+            for (e, tex) in entries.iter().zip(entry_tex.iter()) {
+                let p = Pos2::new(
+                    img_min.x + e.x as f32 / map_w * img_size.x,
+                    img_min.y + e.y as f32 / map_h * img_size.y,
+                );
+                if e.pin {
+                    painter.circle_filled(p, 8.0 * m, c32([0.08, 0.08, 0.08, 0.9]));
+                    painter.circle_filled(p, 6.0 * m, c32([0.96, 0.79, 0.4, 1.0]));
+                    painter.circle_filled(p, (2.5 * m).max(1.5), c32([0.1, 0.1, 0.1, 1.0]));
                 } else {
-                    (
-                        crate::quest_markers::PALETTE
-                            [(e.n.max(1) - 1) % crate::quest_markers::PALETTE.len()],
-                        0.92,
-                    )
-                };
-                painter.circle_filled(p, 11.5 * m, c32([0.08, 0.08, 0.08, outline_a]));
-                painter.circle_filled(p, 9.0 * m, c32([color[0], color[1], color[2], color[3]]));
-                let number = e.n.to_string();
-                painter.text(
-                    Pos2::new(p.x + 1.0, p.y + 1.0),
-                    Align2::CENTER_CENTER,
-                    &number,
-                    font.clone(),
-                    c32([0.0, 0.0, 0.0, 0.85]),
-                );
-                painter.text(
-                    p,
-                    Align2::CENTER_CENTER,
-                    &number,
-                    font.clone(),
-                    Color32::WHITE,
-                );
-            }
-            if let Some(tex) = tex {
-                let bg = Rect::from_min_max(
-                    Pos2::new(p.x + 9.0 * m, p.y - 14.0 * m),
-                    Pos2::new(p.x + 38.0 * m, p.y + 15.0 * m),
-                );
-                painter.rect_filled(bg, CornerRadius::same(4), c32([0.08, 0.08, 0.08, 0.85]));
-                let fg = Rect::from_min_max(
-                    Pos2::new(p.x + 10.5 * m, p.y - 12.5 * m),
-                    Pos2::new(p.x + 36.5 * m, p.y + 13.5 * m),
-                );
-                painter.image(
-                    *tex,
-                    fg,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-            if hovered {
-                if let Some(mp) = pointer_pos {
-                    if (mp.x - p.x).hypot(mp.y - p.y) < 14.0 * m {
-                        hover_text = Some(e.label.clone());
+                    let (color, outline_a) = if e.dimmed {
+                        ([0.52, 0.52, 0.55, 0.5], 0.5)
+                    } else {
+                        (
+                            crate::quest_markers::PALETTE
+                                [(e.n.max(1) - 1) % crate::quest_markers::PALETTE.len()],
+                            0.92,
+                        )
+                    };
+                    painter.circle_filled(p, 11.5 * m, c32([0.08, 0.08, 0.08, outline_a]));
+                    painter.circle_filled(p, 9.0 * m, c32([color[0], color[1], color[2], color[3]]));
+                    let number = e.n.to_string();
+                    painter.text(
+                        Pos2::new(p.x + 1.0, p.y + 1.0),
+                        Align2::CENTER_CENTER,
+                        &number,
+                        font.clone(),
+                        c32([0.0, 0.0, 0.0, 0.85]),
+                    );
+                    painter.text(
+                        p,
+                        Align2::CENTER_CENTER,
+                        &number,
+                        font.clone(),
+                        Color32::WHITE,
+                    );
+                }
+                if let Some(tex) = tex {
+                    let bg = Rect::from_min_max(
+                        Pos2::new(p.x + 9.0 * m, p.y - 14.0 * m),
+                        Pos2::new(p.x + 38.0 * m, p.y + 15.0 * m),
+                    );
+                    painter.rect_filled(bg, CornerRadius::same(4), c32([0.08, 0.08, 0.08, 0.85]));
+                    let fg = Rect::from_min_max(
+                        Pos2::new(p.x + 10.5 * m, p.y - 12.5 * m),
+                        Pos2::new(p.x + 36.5 * m, p.y + 13.5 * m),
+                    );
+                    painter.image(
+                        *tex,
+                        fg,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                if hovered {
+                    if let Some(mp) = pointer_pos {
+                        if (mp.x - p.x).hypot(mp.y - p.y) < 14.0 * m {
+                            hover_text = Some(e.label.clone());
+                        }
                     }
                 }
             }
