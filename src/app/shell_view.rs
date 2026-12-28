@@ -444,7 +444,8 @@ impl App {
                     let in_field = self
                         .shell_field_rect
                         .is_some_and(|r| r.expand(4.0).contains(p));
-                    rail_rect.contains(p) || (topbar_rect.contains(p) && !in_field)
+                    let in_segment = p.x >= o.max.x - 136.0 * fs && topbar_rect.contains(p);
+                    rail_rect.contains(p) || (topbar_rect.contains(p) && !in_field && !in_segment)
                 };
                 if pressed && self.shell_resize_drag.is_none() {
                     if let Some(p) = pos {
@@ -591,7 +592,7 @@ impl App {
             self.nav_item(ui, rail_w - 24.0 * fs, fs, ViewKind::Settings, collapsed, None);
         });
         // footer: character card + collapse toggle, pinned to bottom
-        let footer_h = (if collapsed { 236.0 } else { 104.0 }) * fs;
+        let footer_h = (if collapsed { 196.0 } else { 104.0 }) * fs;
         let spare = (child.available_height() - footer_h).max(0.0);
         child.add_space(spare);
         self.rail_footer(child, fs, collapsed);
@@ -608,6 +609,39 @@ impl App {
     }
 
     fn rail_footer_inner(&mut self, ui: &mut Ui, fs: f32, collapsed: bool) {
+        // Collapse / hide buttons above the character card (a
+        // row when expanded, stacked when collapsed). Exit lives
+        // in the top bar's window-controls segment.
+        let collapse_glyph = if collapsed { "\u{e5cc}" } else { "\u{e5cb}" };
+        let collapse_tip = if collapsed { "Expand rail" } else { "Collapse rail" };
+        if collapsed {
+            ui.horizontal(|ui| {
+                if self.icon_button(ui, collapse_glyph, 36.0 * fs, false, collapse_tip) {
+                    self.prefs.rail_collapsed = !collapsed;
+                    self.save_prefs();
+                }
+            });
+            ui.add_space(8.0 * fs);
+            ui.horizontal(|ui| {
+                if self.icon_button(ui, "\u{e8f5}", 36.0 * fs, false, "Hide overlay (Ctrl+Shift+H)") {
+                    self.set_ui_hidden(true);
+                }
+            });
+            ui.add_space(8.0 * fs);
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0 * fs);
+                if self.icon_button(ui, collapse_glyph, 36.0 * fs, false, collapse_tip) {
+                    self.prefs.rail_collapsed = !collapsed;
+                    self.save_prefs();
+                }
+                ui.add_space(8.0 * fs);
+                if self.icon_button(ui, "\u{e8f5}", 36.0 * fs, false, "Hide overlay (Ctrl+Shift+H)") {
+                    self.set_ui_hidden(true);
+                }
+            });
+            ui.add_space(8.0 * fs);
+        }
         // character card (click = switch character; sync icon syncs)
         let card_w = (if collapsed { 36.0 } else { 192.0 }) * fs;
         let card_h = 44.0 * fs;
@@ -700,52 +734,11 @@ impl App {
         } else if card_clicked {
             self.cycle_character();
         }
-        ui.add_space(8.0 * fs);
         if collapsed {
+            ui.add_space(8.0 * fs);
             ui.horizontal(|ui| {
                 if self.icon_button(ui, "\u{e627}", 36.0 * fs, false, "Sync Journal") {
                     self.sync_journal();
-                }
-            });
-            ui.add_space(8.0 * fs);
-        }
-        // Collapse / hide / exit buttons (a row when expanded,
-        // stacked when collapsed).
-        let collapse_glyph = if collapsed { "\u{e5cc}" } else { "\u{e5cb}" };
-        let collapse_tip = if collapsed { "Expand rail" } else { "Collapse rail" };
-        if collapsed {
-            ui.horizontal(|ui| {
-                if self.icon_button(ui, collapse_glyph, 36.0 * fs, false, collapse_tip) {
-                    self.prefs.rail_collapsed = !collapsed;
-                    self.save_prefs();
-                }
-            });
-            ui.add_space(8.0 * fs);
-            ui.horizontal(|ui| {
-                if self.icon_button(ui, "\u{e8f5}", 36.0 * fs, false, "Hide overlay (Ctrl+Shift+H)") {
-                    self.set_ui_hidden(true);
-                }
-            });
-            ui.add_space(8.0 * fs);
-            ui.horizontal(|ui| {
-                if self.icon_button(ui, "\u{e5cd}", 36.0 * fs, false, "Exit overlay") {
-                    self.quit_requested = true;
-                }
-            });
-        } else {
-            ui.horizontal(|ui| {
-                ui.add_space(4.0 * fs);
-                if self.icon_button(ui, collapse_glyph, 36.0 * fs, false, collapse_tip) {
-                    self.prefs.rail_collapsed = !collapsed;
-                    self.save_prefs();
-                }
-                ui.add_space(8.0 * fs);
-                if self.icon_button(ui, "\u{e8f5}", 36.0 * fs, false, "Hide overlay (Ctrl+Shift+H)") {
-                    self.set_ui_hidden(true);
-                }
-                ui.add_space(8.0 * fs);
-                if self.icon_button(ui, "\u{e5cd}", 36.0 * fs, false, "Exit overlay") {
-                    self.quit_requested = true;
                 }
             });
         }
@@ -764,19 +757,28 @@ impl App {
                 .max_rect(rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        // The whole top bar is the global search field: full
-        // width between the side margins, search icon inside at
-        // the left (the field's left margin reserves its space;
-        // the glyph is painted over). Thin strips above/below
-        // the field remain move-drag surface (see draw_shell).
-        child.add_space(12.0 * fs);
-        let field_w = (child.available_width() - 12.0 * fs).max(120.0 * fs);
+        // Raised top-bar strip (lighter than the board), then
+        // the whole bar is the global search field: frameless
+        // text with the search icon inside at the left (the
+        // field's left margin reserves its space; the glyph is
+        // painted over). The bronze segment at the right edge
+        // carries the window controls (– hide, X exit). Thin
+        // strips above/below the field remain move-drag surface
+        // (see draw_shell).
+        child
+            .painter()
+            .rect_filled(rect, CornerRadius::ZERO, c32([0.086, 0.094, 0.114, 1.0]));
+        child.add_space(16.0 * fs);
+        let seg_w = 132.0 * fs;
+        let field_w = (child.available_width() - seg_w - 8.0 * fs).max(120.0 * fs);
         let resp = child.add(
             egui::TextEdit::singleline(&mut self.search_state.query)
                 .hint_text("Search items, quests, NPCs...")
+                .font(FontId::new(15.0 * fs, FontFamily::Proportional))
                 .desired_width(field_w)
+                .frame(egui::Frame::NONE)
                 .margin(Margin {
-                    left: (30.0 * fs) as i8,
+                    left: (34.0 * fs) as i8,
                     right: 6,
                     top: (7.0 * fs) as i8,
                     bottom: (7.0 * fs) as i8,
@@ -784,12 +786,64 @@ impl App {
         );
         self.shell_field_rect = Some(resp.rect);
         child.painter().text(
-            Pos2::new(resp.rect.min.x + 11.0 * fs, resp.rect.center().y),
+            Pos2::new(resp.rect.min.x + 12.0 * fs, resp.rect.center().y),
             Align2::LEFT_CENTER,
             "\u{ef7a}",
             FontId::new(18.0 * fs, FontFamily::Proportional),
             c32([0.655, 0.671, 0.702, 1.0]),
         );
+        // Window-controls segment (– hide / X exit) on bronze.
+        let seg_rect = Rect::from_min_max(
+            Pos2::new(rect.max.x - seg_w, rect.min.y),
+            rect.max,
+        );
+        let painter = child.painter().clone();
+        painter.rect_filled(seg_rect, CornerRadius::ZERO, c32(PILL_BG));
+        painter.line_segment(
+            [seg_rect.min, Pos2::new(seg_rect.min.x, seg_rect.max.y)],
+            Stroke::new(1.0, c32(CARD_STROKE)),
+        );
+        let half_w = seg_w * 0.5;
+        let minus_rect = Rect::from_min_max(
+            seg_rect.min,
+            Pos2::new(seg_rect.min.x + half_w, seg_rect.max.y),
+        );
+        let x_rect = Rect::from_min_max(
+            Pos2::new(seg_rect.min.x + half_w, seg_rect.min.y),
+            seg_rect.max,
+        );
+        let minus_resp = child.interact(minus_rect, child.auto_id_with("win-hide"), Sense::click());
+        let x_resp = child.interact(x_rect, child.auto_id_with("win-exit"), Sense::click());
+        if minus_resp.hovered() {
+            painter.rect_filled(minus_rect, CornerRadius::ZERO, c32([0.27, 0.21, 0.08, 1.0]));
+        }
+        if x_resp.hovered() {
+            painter.rect_filled(x_rect, CornerRadius::ZERO, c32([0.27, 0.21, 0.08, 1.0]));
+        }
+        painter.text(
+            minus_rect.center(),
+            Align2::CENTER_CENTER,
+            "\u{2013}",
+            FontId::new(18.0 * fs, FontFamily::Proportional),
+            c32([0.92, 0.90, 0.82, 1.0]),
+        );
+        painter.text(
+            x_rect.center(),
+            Align2::CENTER_CENTER,
+            "\u{e5cd}",
+            FontId::new(19.0 * fs, FontFamily::Proportional),
+            c32([0.92, 0.90, 0.82, 1.0]),
+        );
+        let minus_clicked = minus_resp.clicked();
+        let x_clicked = x_resp.clicked();
+        minus_resp.on_hover_text("Hide overlay (Ctrl+Shift+H)");
+        x_resp.on_hover_text("Exit overlay");
+        if minus_clicked {
+            self.set_ui_hidden(true);
+        }
+        if x_clicked {
+            self.quit_requested = true;
+        }
     }
 
     fn shell_content(
@@ -884,7 +938,10 @@ impl App {
                     } else if hits.is_empty() {
                         text_disabled(ui, "No matching entries.");
                     } else {
-                        text_disabled(ui, format!("{} results (up to 200)", hits.len()));
+                        text_disabled(
+                            ui,
+                            format!("{} results — click to open, or press Enter", hits.len()),
+                        );
                     }
                     ui.add_space(6.0 * fs);
                     let ctx = ui.ctx().clone();
@@ -896,12 +953,12 @@ impl App {
                                 let r = &db.records[*index];
                                 let selected = self.search_state.selected == Some(*index);
                                 let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(res_w - 16.0 * fs, 56.0 * fs),
+                                    Vec2::new(res_w - 16.0 * fs, 64.0 * fs),
                                     Sense::click(),
                                 );
                                 let painter = ui.painter().clone();
                                 if selected {
-                                    painter.rect_filled(rect, CornerRadius::same(radius(fs, 6.0)), c32(PILL_BG));
+                                    painter.rect_filled(rect, CornerRadius::same(radius(fs, 10.0)), c32(PILL_BG));
                                     painter.rect_filled(
                                         Rect::from_min_size(
                                             Pos2::new(rect.min.x, rect.min.y + 6.0 * fs),
@@ -916,7 +973,7 @@ impl App {
                                 } else if resp.hovered() {
                                     painter.rect_filled(
                                         rect,
-                                        CornerRadius::same(radius(fs, 6.0)),
+                                        CornerRadius::same(radius(fs, 10.0)),
                                         c32([0.122, 0.129, 0.149, 1.0]),
                                     );
                                 }
@@ -926,18 +983,18 @@ impl App {
                                     painter.image(
                                         texture,
                                         Rect::from_min_size(
-                                            Pos2::new(rect.min.x + 8.0 * fs, rect.min.y + 8.0 * fs),
-                                            Vec2::splat(40.0 * fs),
+                                            Pos2::new(rect.min.x + 10.0 * fs, rect.min.y + 10.0 * fs),
+                                            Vec2::splat(44.0 * fs),
                                         ),
                                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                         Color32::WHITE,
                                     );
                                 }
                                 painter.text(
-                                    Pos2::new(rect.min.x + 60.0 * fs, rect.min.y + 17.0 * fs),
+                                    Pos2::new(rect.min.x + 66.0 * fs, rect.min.y + 24.0 * fs),
                                     Align2::LEFT_CENTER,
                                     r.title.as_str(),
-                                    FontId::new(13.0 * fs, FontFamily::Proportional),
+                                    FontId::new(14.0 * fs, FontFamily::Proportional),
                                     c32([0.949, 0.949, 0.941, 1.0]),
                                 );
                                 let meta = [Some(r.section.as_str()), r.rarity.as_deref()]
@@ -946,7 +1003,7 @@ impl App {
                                     .collect::<Vec<_>>()
                                     .join(" · ");
                                 painter.text(
-                                    Pos2::new(rect.min.x + 60.0 * fs, rect.min.y + 37.0 * fs),
+                                    Pos2::new(rect.min.x + 66.0 * fs, rect.min.y + 44.0 * fs),
                                     Align2::LEFT_CENTER,
                                     meta.as_str(),
                                     FontId::new(11.0 * fs, FontFamily::Proportional),
@@ -955,7 +1012,7 @@ impl App {
                                 if resp.clicked() {
                                     chosen = Some(*index);
                                 }
-                                ui.add_space(6.0 * fs);
+                                ui.add_space(10.0 * fs);
                             }
                             text_disabled(ui, "↑↓ move · Enter open · Esc back to results");
                         });
@@ -973,7 +1030,21 @@ impl App {
                 .show(ui, |ui| {
                     ui.vertical(|ui| match self.search_state.selected {
                         Some(index) => {
-                            self.detail(ui, index, images);
+                            // Floating detail card (inset from the
+                            // column edges, raised surface).
+                            ui.add_space(12.0 * fs);
+                            Frame::new()
+                                .fill(c32([0.086, 0.094, 0.114, 1.0]))
+                                .stroke(Stroke::new(1.0, c32(CARD_STROKE)))
+                                .corner_radius(CornerRadius::same(radius(fs, 12.0)))
+                                .inner_margin(Margin::symmetric(
+                                    (16.0 * fs) as i8,
+                                    (14.0 * fs) as i8,
+                                ))
+                                .outer_margin(Margin::symmetric((12.0 * fs) as i8, 0))
+                                .show(ui, |ui| {
+                                    self.detail(ui, index, images);
+                                });
                         }
                         None => {
                             ui.add_space(24.0 * fs);
