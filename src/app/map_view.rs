@@ -945,21 +945,40 @@ impl App {
         let body = body_font_size(ui);
         let font = FontId::new(body, FontFamily::Proportional);
         let base_clip = viewport.intersect(ui.clip_rect());
-        // With notch_corner, paint in two clipped passes whose
-        // union is the viewport minus the bottom-right 20px
-        // square, so the map never pokes past the frame's
-        // rounded corner arc there.
+        // With notch_corner, paint in clipped passes whose union
+        // is the viewport clipped to the frame stroke's inner
+        // arc at the bottom-right corner (full width above the
+        // arc center, then 1.5px bands following the arc), so
+        // the map neither pokes past the rounded border nor
+        // leaves a square dark notch inside it.
         let clips: Vec<Rect> = if notch_corner {
-            vec![
-                base_clip.intersect(Rect::from_min_max(
-                    base_clip.min,
-                    Pos2::new(base_clip.max.x - 20.0, base_clip.max.y),
-                )),
-                base_clip.intersect(Rect::from_min_max(
-                    base_clip.min,
-                    Pos2::new(base_clip.max.x, base_clip.max.y - 20.0),
-                )),
-            ]
+            let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+            let corner_r = 12.0 * fs;
+            let stroke_w = 2.5;
+            let r_in = corner_r - stroke_w;
+            // Arc center: base_clip's bottom-right is the frame
+            // stroke's inner edge (outer corner inset by stroke).
+            let c = Pos2::new(
+                base_clip.max.x + stroke_w - corner_r,
+                base_clip.max.y + stroke_w - corner_r,
+            );
+            let mut v = vec![base_clip.intersect(Rect::from_min_max(
+                base_clip.min,
+                Pos2::new(base_clip.max.x, c.y),
+            ))];
+            let band_h = 1.5;
+            let bands = (r_in / band_h).ceil() as usize;
+            for i in 0..bands {
+                let y0 = c.y + i as f32 * band_h;
+                let y1 = (y0 + band_h).min(base_clip.max.y);
+                let dy = y1 - c.y;
+                let dx = (r_in * r_in - dy * dy).max(0.0).sqrt();
+                v.push(base_clip.intersect(Rect::from_min_max(
+                    Pos2::new(base_clip.min.x, y0),
+                    Pos2::new(c.x + dx, y1),
+                )));
+            }
+            v
         } else {
             vec![base_clip]
         };

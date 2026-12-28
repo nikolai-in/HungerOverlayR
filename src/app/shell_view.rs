@@ -1190,12 +1190,11 @@ impl App {
         // approx_outer: the content scope's own max_rect bottom
         // lands a few px short of the inner edge, which left a
         // frame-fill band under the map.) The map paint clips
-        // the bleed's square bottom-right corner square out
-        // (see draw_map_contents), so it never pokes past the
-        // frame arc there.
+        // to the frame arc at the bottom-right corner (see
+        // draw_map_contents), so it never pokes past the border.
         let bleed = Rect::from_min_max(
             Pos2::new(content_rect.min.x - 10.0 * fs, bleed_top),
-            Pos2::new(content_rect.max.x - 2.5, approx_outer.max.y - 2.5),
+            Pos2::new(content_rect.max.x, approx_outer.max.y - 2.5),
         );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -1204,10 +1203,8 @@ impl App {
         );
         child.set_clip_rect(bleed);
         self.map(&mut child, images, panel_w + 12.0 * fs, true);
-        // Float the panel below the top bar; its right/bottom
-        // edges run flush to the bleed edges so the panel masks
-        // the bleed rect's square bottom-right corner at the
-        // frame arc.
+        // Float the panel below the top bar, flush to the
+        // right/bottom bleed edges.
         let py = bleed.min.y + 12.0 * fs;
         let panel_h = (bleed.max.y - py - 2.5).max(200.0 * fs);
         let px = bleed.max.x - panel_w - 2.5;
