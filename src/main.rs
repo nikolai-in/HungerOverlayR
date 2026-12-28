@@ -309,6 +309,10 @@ fn main() {
     // Generation of that frame: lets the tick skip cloning the
     // marker frame entirely when nothing changed.
     let mut last_presented_generation: Option<u64> = None;
+    // Quest marker (index into the presented frame's quests)
+    // the cursor hovered at the last sent job, for the map
+    // hover tooltip; a change re-sends the same frame.
+    let mut last_hover: Option<usize> = None;
     let mut marker_worker_dead = false;
     if let Err(error) = platform::set_marker_passthrough(&marker_window) {
         eprintln!("Couldn't make marker window transparent and click-through: {error}");
@@ -607,6 +611,7 @@ fn main() {
                         } else {
                             last_presented_marker_frame = None;
                             last_presented_generation = None;
+                            last_hover = None;
                         }
                         marker_visible = desired_marker_visible;
                     }
@@ -637,42 +642,66 @@ fn main() {
                     if marker_visible && last_marker_render.elapsed() >= Duration::from_millis(100)
                     {
                         let generation = app.live_frame_generation();
+                        // Send a job when the frame changed, or
+                        // when only the hovered map marker did
+                        // (tooltip show/hide on a static frame).
+                        let dest = marker_window
+                            .outer_position()
+                            .map(|position| (position.x, position.y))
+                            .unwrap_or((0, 0));
+                        let mut send: Option<(
+                            hunger_overlay_native::markers::MarkerFrame,
+                            Option<usize>,
+                            Option<u64>,
+                        )> = None;
                         // Skip the clone when the generation says
                         // the presented frame is current.
                         if last_presented_generation != Some(generation) {
                             if let Some(frame) = app.live_visible_frame() {
                                 if last_presented_marker_frame.as_ref() != Some(&frame) {
-                                    last_marker_render = Instant::now();
-                                    let (dest_x, dest_y) = marker_window
-                                        .outer_position()
-                                        .map(|position| (position.x, position.y))
-                                        .unwrap_or((0, 0));
-                                    let job = MarkerWorkerJob {
-                                        hwnd: platform::window_hwnd(&marker_window).unwrap_or(0),
-                                        overlay_hwnd: platform::window_hwnd(&window).unwrap_or(0),
-                                        x: dest_x,
-                                        y: dest_y,
-                                        width: marker_size.0,
-                                        height: marker_size.1,
-                                        frame: frame.clone(),
-                                        font_scale: app.font_scale(),
-                                    };
-                                    match marker_worker_tx.try_send(MarkerWorkerMsg::Draw(job)) {
-                                        Ok(()) => {
-                                            last_presented_marker_frame = Some(frame);
-                                            last_presented_generation = Some(generation);
-                                        }
-                                        Err(mpsc::TrySendError::Full(_)) => {
-                                            // Worker behind; retry next tick.
-                                        }
-                                        Err(mpsc::TrySendError::Disconnected(_)) => {
-                                            if !marker_worker_dead {
-                                                eprintln!(
-                                                    "Marker presenter thread stopped; marker drawing disabled."
-                                                );
-                                                marker_worker_dead = true;
-                                            }
-                                        }
+                                    let hover = hovered_marker(&frame, dest, marker_size);
+                                    send = Some((frame, hover, Some(generation)));
+                                }
+                            }
+                        }
+                        if send.is_none() {
+                            if let Some(frame) = &last_presented_marker_frame {
+                                let hover = hovered_marker(frame, dest, marker_size);
+                                if hover != last_hover {
+                                    send = Some((frame.clone(), hover, None));
+                                }
+                            }
+                        }
+                        if let Some((frame, hover, gen)) = send {
+                            last_marker_render = Instant::now();
+                            let job = MarkerWorkerJob {
+                                hwnd: platform::window_hwnd(&marker_window).unwrap_or(0),
+                                overlay_hwnd: platform::window_hwnd(&window).unwrap_or(0),
+                                x: dest.0,
+                                y: dest.1,
+                                width: marker_size.0,
+                                height: marker_size.1,
+                                frame: frame.clone(),
+                                hover,
+                                font_scale: app.font_scale(),
+                            };
+                            match marker_worker_tx.try_send(MarkerWorkerMsg::Draw(job)) {
+                                Ok(()) => {
+                                    last_presented_marker_frame = Some(frame);
+                                    if let Some(gen) = gen {
+                                        last_presented_generation = Some(gen);
+                                    }
+                                    last_hover = hover;
+                                }
+                                Err(mpsc::TrySendError::Full(_)) => {
+                                    // Worker behind; retry next tick.
+                                }
+                                Err(mpsc::TrySendError::Disconnected(_)) => {
+                                    if !marker_worker_dead {
+                                        eprintln!(
+                                            "Marker presenter thread stopped; marker drawing disabled."
+                                        );
+                                        marker_worker_dead = true;
                                     }
                                 }
                             }
@@ -949,6 +978,9 @@ struct MarkerWorkerJob {
     width: u32,
     height: u32,
     frame: hunger_overlay_native::markers::MarkerFrame,
+    /// Quest marker index (into `frame.quests`) under the
+    /// cursor, for the hover tooltip.
+    hover: Option<usize>,
     font_scale: f32,
 }
 
@@ -1065,8 +1097,9 @@ fn spawn_marker_worker(
             );
             let frame = job.frame.clone();
             let font_scale = job.font_scale;
+            let hover = job.hover;
             let full_output = ctx.run_pass(raw_input, |ctx| {
-                draw_markers(ctx, &frame, font_scale, &mut image_cache);
+                draw_markers(ctx, &frame, hover, font_scale, &mut image_cache);
             });
             let egui::FullOutput {
                 shapes,
@@ -1120,6 +1153,7 @@ fn spawn_marker_worker(
 fn draw_markers(
     ctx: &egui::Context,
     frame: &hunger_overlay_native::markers::MarkerFrame,
+    hover: Option<usize>,
     font_scale: f32,
     image_cache: &mut HashMap<u64, egui::TextureHandle>,
 ) {
@@ -1127,7 +1161,24 @@ fn draw_markers(
         return;
     }
     let painter = ctx.layer_painter(egui::LayerId::background());
-    draw_markers_on(&painter, ctx, frame, font_scale, image_cache);
+    draw_markers_on(&painter, ctx, frame, hover, font_scale, image_cache);
+}
+
+/// Quest marker under the global cursor, in frame coordinates:
+/// screen cursor minus the marker layer's origin, scaled from
+/// job pixels to frame pixels (1:1 in the usual case).
+fn hovered_marker(
+    frame: &hunger_overlay_native::markers::MarkerFrame,
+    dest: (i32, i32),
+    job_size: (u32, u32),
+) -> Option<usize> {
+    if job_size.0 == 0 || job_size.1 == 0 || frame.width <= 0 || frame.height <= 0 {
+        return None;
+    }
+    let (cx, cy) = platform::cursor_screen_pos()?;
+    let fx = (cx - dest.0) as f32 * frame.width as f32 / job_size.0 as f32;
+    let fy = (cy - dest.1) as f32 * frame.height as f32 / job_size.1 as f32;
+    hunger_overlay_native::markers::hovered_quest(frame, fx, fy)
 }
 
 /// Colour for a price token by coin initial: copper/silver/gold.
@@ -1258,6 +1309,7 @@ fn draw_markers_on(
     painter: &egui::Painter,
     ctx: &egui::Context,
     frame: &hunger_overlay_native::markers::MarkerFrame,
+    hover: Option<usize>,
     font_scale: f32,
     image_cache: &mut HashMap<u64, egui::TextureHandle>,
 ) {
@@ -1515,6 +1567,12 @@ fn draw_markers_on(
         draw_image(painter);
     }
 
+    // Hover tooltip for the in-game map marker under the cursor
+    // (index computed presenter-side; see hovered_marker).
+    if let Some(quest) = hover.and_then(|i| frame.quests.get(i)) {
+        draw_marker_tooltip(painter, &font, frame, quest, display_size, mo);
+    }
+
     if frame.show_legends {
         let (badge_corner, quest_corner) = legend_corners(frame.legend_position);
         let same = badge_corner == quest_corner;
@@ -1543,6 +1601,98 @@ fn draw_markers_on(
             };
             draw_quest_legend(painter, &font, frame, display_size, quest_corner, offset);
         }
+    }
+}
+
+/// Hover tooltip for one in-game map marker: a white ring on
+/// the marker plus a legend-styled box above it (below when
+/// there is no room above) naming the quest/pin, mirroring the
+/// quest legend's line format.
+fn draw_marker_tooltip(
+    painter: &egui::Painter,
+    font: &FontId,
+    frame: &hunger_overlay_native::markers::MarkerFrame,
+    quest: &hunger_overlay_native::markers::QuestMarker,
+    display_size: Vec2,
+    mo: f32,
+) {
+    let palette = hunger_overlay_native::quest_markers::PALETTE;
+    let (color, title): ([f32; 4], String) = if quest.number > 0 {
+        let color = if quest.dimmed {
+            [0.55, 0.55, 0.58, 1.0]
+        } else {
+            palette[(quest.number.max(1) as usize - 1) % palette.len()]
+        };
+        let suffix = if quest.dimmed { " (next stage)" } else { "" };
+        (color, format!("{}. {}{}", quest.number, quest.label, suffix))
+    } else {
+        ([0.96, 0.79, 0.4, 1.0], quest.label.clone())
+    };
+    let sub: Option<String> = if quest.count > 1 {
+        Some(format!("{} spots", quest.count))
+    } else {
+        None
+    };
+
+    let center = Pos2::new(
+        quest.frame_x as f32 * (display_size.x / frame.width.max(1) as f32),
+        quest.frame_y as f32 * (display_size.y / frame.height.max(1) as f32),
+    );
+    let radius = (display_size.y * 0.009).max(7.0);
+    painter.circle_stroke(
+        center,
+        radius + 4.0,
+        egui::Stroke::new(2.0, c32a([1.0, 1.0, 1.0, 0.9 * mo])),
+    );
+
+    let ls = frame.badge_style.legend_scale.clamp(0.7, 1.8);
+    let lfont = FontId::new(font.size * ls, font.family.clone());
+    let pad = 8.0 * ls;
+    let line_h = marker_text_size(painter, "Ag", &lfont).y;
+    let dot_w = 18.0 * ls;
+    let text_w = marker_text_size(painter, &title, &lfont)
+        .x
+        .max(sub.as_deref().map_or(0.0, |s| marker_text_size(painter, s, &lfont).x));
+    let width = pad * 2.0 + dot_w + text_w;
+    let height =
+        pad * 2.0 + line_h * if sub.is_some() { 2.0 } else { 1.0 } + if sub.is_some() { 2.0 } else { 0.0 };
+    let x0 = (center.x - width / 2.0).clamp(4.0, (display_size.x - width - 4.0).max(4.0));
+    let above = center.y - radius - 10.0 - height;
+    let y0 = if above >= 4.0 {
+        above
+    } else {
+        (center.y + radius + 12.0).min((display_size.y - height - 4.0).max(4.0))
+    };
+
+    painter.rect_filled(
+        Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(width, height)),
+        CornerRadius::same(6),
+        c32a([0.04, 0.04, 0.05, frame.badge_style.legend_alpha.clamp(0.0, 1.0) * mo]),
+    );
+    painter.rect_stroke(
+        Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(width, height)),
+        CornerRadius::same(6),
+        egui::Stroke::new(1.0, c32a([1.0, 1.0, 1.0, 0.25 * mo])),
+        egui::StrokeKind::Inside,
+    );
+    let dot = Pos2::new(x0 + pad + 5.0 * ls, y0 + pad + line_h / 2.0);
+    painter.circle_filled(dot, 6.5 * ls, c32a([0.08, 0.08, 0.08, 0.9 * mo]));
+    painter.circle_filled(dot, 5.0 * ls, c32a(with_alpha(color, mo)));
+    painter.text(
+        Pos2::new(x0 + pad + dot_w, y0 + pad - 1.0),
+        Align2::LEFT_TOP,
+        &title,
+        lfont.clone(),
+        c32a([1.0, 1.0, 1.0, mo]),
+    );
+    if let Some(sub) = &sub {
+        painter.text(
+            Pos2::new(x0 + pad + dot_w, y0 + pad + line_h + 1.0),
+            Align2::LEFT_TOP,
+            sub,
+            lfont,
+            c32a([0.72, 0.72, 0.74, mo]),
+        );
     }
 }
 
@@ -2030,6 +2180,54 @@ fn logical_monitor_rect(monitor: &MonitorHandle) -> hunger_overlay_native::windo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hunger_overlay_native::markers::{MarkerFrame, QuestMarker};
+
+    #[test]
+    fn marker_hover_tooltip_draws() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let frame = MarkerFrame {
+            width: 800,
+            height: 600,
+            quests: vec![
+                QuestMarker {
+                    number: 2,
+                    frame_x: 400,
+                    frame_y: 300,
+                    label: "Tissue and Blood".into(),
+                    count: 3,
+                    ..Default::default()
+                },
+                QuestMarker {
+                    number: 0,
+                    frame_x: 60,
+                    frame_y: 40,
+                    label: "Silver Dish".into(),
+                    count: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        // Hovered (tooltip drawn for marker 0) and unhovered
+        // passes both produce shapes without panicking; a
+        // hover index past the end is ignored.
+        for hover in [Some(0), Some(1), Some(99), None] {
+            let mut cache: HashMap<u64, egui::TextureHandle> = HashMap::new();
+            let mut out = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| draw_markers(ctx, &frame, hover, 1.0, &mut cache),
+            );
+            assert!(!out.shapes.is_empty(), "hover={hover:?}");
+            out.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn redraw_delay_matrix() {

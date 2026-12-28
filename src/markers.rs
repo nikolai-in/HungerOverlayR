@@ -503,6 +503,25 @@ impl MarkerController {
     }
 }
 
+/// Index of the quest/pin marker under frame point (`x`, `y`)
+/// (frame pixels), for the in-game map hover tooltip. The hit
+/// radius matches the rendered marker radius
+/// (`(height * 0.009).max(7)`) plus a forgiving margin; the
+/// nearest marker wins when markers overlap.
+pub fn hovered_quest(frame: &MarkerFrame, x: f32, y: f32) -> Option<usize> {
+    let radius = (frame.height as f32 * 0.009).max(7.0) + 6.0;
+    let mut best: Option<(usize, f32)> = None;
+    for (i, q) in frame.quests.iter().enumerate() {
+        let dx = x - q.frame_x as f32;
+        let dy = y - q.frame_y as f32;
+        let d2 = dx * dx + dy * dy;
+        if d2 <= radius * radius && best.is_none_or(|(_, bd)| d2 < bd) {
+            best = Some((i, d2));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 pub fn badge_for_keep(kind: crate::keep::KeepEntry, have: i32) -> Option<(BadgeKind, i32)> {
     let left = (kind.need - have.max(0)).max(0);
     let badge_kind = if left == 0 {
@@ -579,6 +598,32 @@ mod tests {
         );
         assert!(parse_price_parts("").is_empty());
         assert!(parse_price_parts("junk").is_empty());
+    }
+
+    #[test]
+    fn hovered_quest_picks_nearest_marker_within_radius() {
+        let at = |x, y, number| QuestMarker {
+            number,
+            frame_x: x,
+            frame_y: y,
+            ..Default::default()
+        };
+        let frame = MarkerFrame {
+            width: 1920,
+            height: 1080,
+            quests: vec![at(100, 100, 1), at(120, 100, 2), at(500, 500, 0)],
+            ..Default::default()
+        };
+        // Radius at 1080p: 1080*0.009 = 9.72, +6 margin ≈ 15.7.
+        assert_eq!(hovered_quest(&frame, 110.0, 100.0), Some(0));
+        assert_eq!(hovered_quest(&frame, 114.0, 100.0), Some(1));
+        assert_eq!(hovered_quest(&frame, 500.0, 512.0), Some(2));
+        assert_eq!(hovered_quest(&frame, 300.0, 300.0), None);
+        assert_eq!(hovered_quest(&frame, 100.0, 130.0), None);
+        assert_eq!(
+            hovered_quest(&MarkerFrame::default(), 0.0, 0.0),
+            None
+        );
     }
 
     #[test]
