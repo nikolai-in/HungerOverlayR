@@ -716,6 +716,8 @@ impl App {
                     self.prefs.rail_collapsed = !collapsed;
                     self.save_prefs();
                 }
+                ui.add_space(8.0 * fs);
+                text_disabled(ui, "Collapse");
             });
             ui.add_space(8.0 * fs);
         }
@@ -1232,16 +1234,20 @@ impl App {
         // nested Area loses the layering fight against the shell
         // whenever the shell is clicked to front).
         let panel_rect = Rect::from_min_size(Pos2::new(px, py), Vec2::new(panel_w, panel_h));
-        // Background drags starting on the panel stay on the
-        // panel (buttons added after sit on top of this).
-        ui.interact(
-            panel_rect,
-            ui.auto_id_with("map-panel-bg"),
-            Sense::click_and_drag(),
-        );
-        let painter = ui.painter().clone();
-        painter.rect_filled(panel_rect, CornerRadius::same(radius(fs, 8.0)), c32([0.063, 0.071, 0.086, 0.97]));
-        painter.rect_stroke(panel_rect, CornerRadius::same(radius(fs, 8.0)), Stroke::new(1.0, c32(CARD_STROKE)), egui::StrokeKind::Inside);
+        // Panel background (expanded only; collapsed shows just
+        // the expand button, no card rect behind it).
+        if !collapsed {
+            // Background drags starting on the panel stay on the
+            // panel (buttons added after sit on top of this).
+            ui.interact(
+                panel_rect,
+                ui.auto_id_with("map-panel-bg"),
+                Sense::click_and_drag(),
+            );
+            let painter = ui.painter().clone();
+            painter.rect_filled(panel_rect, CornerRadius::same(radius(fs, 8.0)), c32([0.063, 0.071, 0.086, 0.97]));
+            painter.rect_stroke(panel_rect, CornerRadius::same(radius(fs, 8.0)), Stroke::new(1.0, c32(CARD_STROKE)), egui::StrokeKind::Inside);
+        }
         let margin = if collapsed { 8.0 } else { 12.0 } * fs;
         let inner_rect = panel_rect.shrink(margin);
         // Lighter widget backgrounds inside the panel so slider
