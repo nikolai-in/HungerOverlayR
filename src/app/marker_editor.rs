@@ -313,7 +313,13 @@ impl App {
         // clamped 1..2). Deliberately independent of panel
         // width — resizing the window must not resize the
         // preview (it clips instead). Badges scale with the box.
-        let scale = (ui.ctx().content_rect().height() / 1080.0).clamp(1.0, 2.0);
+        // The ratio is computed in *physical* pixels and the
+        // box sized back in points: at 150% Windows scaling an
+        // 868pt box would otherwise render 1302 physical px
+        // wide, far larger than the game's 868 at 1080p.
+        let ppp = ui.ctx().pixels_per_point().max(0.01);
+        let physical_h = ui.ctx().content_rect().height() * ppp;
+        let scale = (physical_h / 1080.0).clamp(1.0, 2.0) / ppp;
         let fs = fs * scale;
         let native = tex
             .map(|(_, size)| size)
