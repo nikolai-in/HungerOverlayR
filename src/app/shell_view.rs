@@ -4,59 +4,10 @@
 
 use super::*;
 
-/// Squircle corner points (superellipse exponent 4) for
-/// `rect` with the given corner `radius`, clockwise from the
-/// top edge. egui's built-in rounded rects use circular arcs;
-/// the v1 design language uses squircle ("square-circle")
-/// corners on its surfaces.
-fn squircle_points(rect: Rect, radius: f32) -> Vec<Pos2> {
-    let r = radius
-        .min(rect.width() * 0.5)
-        .min(rect.height() * 0.5)
-        .max(0.0);
-    let sp = |v: f32| v.signum() * v.abs().sqrt();
-    let (x0, y0, x1, y1) = (rect.min.x, rect.min.y, rect.max.x, rect.max.y);
-    let steps = 6;
-    let mut pts = Vec::with_capacity(4 * (steps + 1));
-    for i in 0..=steps {
-        let a = i as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
-        pts.push(Pos2::new(x1 - r + r * sp(a.sin()), y0 + r - r * sp(a.cos())));
-    }
-    for i in 0..=steps {
-        let a = i as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
-        pts.push(Pos2::new(x1 - r + r * sp(a.cos()), y1 - r + r * sp(a.sin())));
-    }
-    for i in 0..=steps {
-        let a = i as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
-        pts.push(Pos2::new(x0 + r - r * sp(a.sin()), y1 - r + r * sp(a.cos())));
-    }
-    for i in 0..=steps {
-        let a = i as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
-        pts.push(Pos2::new(x0 + r - r * sp(a.cos()), y0 + r - r * sp(a.sin())));
-    }
-    pts
-}
-
-fn fill_squircle(painter: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
-    painter.add(egui::epaint::Shape::Path(egui::epaint::PathShape {
-        points: squircle_points(rect, radius),
-        closed: true,
-        fill: color,
-        stroke: egui::epaint::PathStroke::NONE,
-    }));
-}
-
-fn stroke_squircle(painter: &egui::Painter, rect: Rect, radius: f32, stroke: Stroke) {
-    // Path strokes are centered on the path; inset by half the
-    // width so the stroke stays inside `rect` (like
-    // StrokeKind::Inside).
-    let rect = rect.shrink(stroke.width * 0.5);
-    painter.add(egui::epaint::Shape::Path(egui::epaint::PathShape {
-        points: squircle_points(rect, radius),
-        closed: true,
-        fill: Color32::TRANSPARENT,
-        stroke: egui::epaint::PathStroke::new(stroke.width, stroke.color),
-    }));
+/// Corner radius (integer points for egui's `CornerRadius`)
+/// scaled by the font scale.
+fn radius(fs: f32, r: f32) -> u8 {
+    (r * fs).round().clamp(0.0, 255.0) as u8
 }
 
 /// Design tokens (Penpot v1): rail/card surfaces and gold.
@@ -109,7 +60,7 @@ impl App {
             ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
         let painter = ui.painter().clone();
         if active {
-            fill_squircle(&painter, rect, 6.0 * fs, c32(PILL_BG));
+            painter.rect_filled(rect, CornerRadius::same(radius(fs, 6.0)), c32(PILL_BG));
             // Inset vertically by the pill radius so the accent
             // bar stays inside the pill's squircle corner. (Plain
             // rect: a 3px-wide squircle triangulates badly.)
@@ -122,7 +73,7 @@ impl App {
                 c32(GOLD),
             );
         } else if resp.hovered() {
-            fill_squircle(&painter, rect, 6.0 * fs, c32([0.122, 0.129, 0.149, 1.0]));
+            painter.rect_filled(rect, CornerRadius::same(radius(fs, 6.0)), c32([0.122, 0.129, 0.149, 1.0]));
         }
         let icon_color = if active { c32(GOLD) } else { c32([0.655, 0.671, 0.702, 1.0]) };
         let icon_x = if collapsed {
@@ -176,7 +127,7 @@ impl App {
                 rect.center().y - 9.0 * fs
             };
             let brect = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, 18.0 * fs));
-            fill_squircle(&painter, brect, 9.0 * fs, c32(PILL_BG));
+            painter.rect_filled(brect, CornerRadius::same(radius(fs, 9.0)), c32(PILL_BG));
             painter.text(
                 brect.center(),
                 Align2::CENTER_CENTER,
@@ -222,7 +173,7 @@ impl App {
         } else {
             CARD_BG
         };
-        fill_squircle(&painter, rect, size * 0.22, c32(bg));
+        painter.rect_filled(rect, CornerRadius::same((size * 0.22).round() as u8), c32(bg));
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -312,18 +263,27 @@ impl App {
             pos.x.clamp(-(def_size.x - 80.0), (screen.width() - 80.0).max(0.0)),
             pos.y.clamp(0.0, (screen.height() - 40.0).max(0.0)),
         );
-        // The frame itself is transparent: the squircle fill and
-        // border are painted manually below (egui's rounded
-        // rects use circular arcs). The 1.5px transparent stroke
-        // is kept so the outer rect stays def_size + 3px, which
+        // The egui frame paints the fill/border itself at the
+        // window's actual rect, so the background always tracks
+        // moves/resizes exactly (a manually painted background
+        // rect lagged the real rect during drags). The 1.5px
+        // stroke keeps the outer rect at def_size + 3px, which
         // the bounds compensation below relies on.
         let frame = if loose {
             Frame::new().fill(Color32::TRANSPARENT)
         } else {
             Frame::new()
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.5, Color32::TRANSPARENT))
-                .corner_radius(CornerRadius::same(9))
+                .fill(c32([0.043, 0.047, 0.055, window_alpha]))
+                .stroke(Stroke::new(
+                    1.5,
+                    c32([
+                        theme.border[0],
+                        theme.border[1],
+                        theme.border[2],
+                        theme.border[3] * window_alpha,
+                    ]),
+                ))
+                .corner_radius(CornerRadius::same(radius(fs, 12.0)))
                 .inner_margin(Margin::ZERO)
                 .shadow(egui::Shadow::NONE)
         };
@@ -356,29 +316,6 @@ impl App {
             ui.set_min_size(def_size);
             if !loose {
                 ui.set_max_size(def_size);
-            }
-            if !loose {
-                let painter = ui.painter().clone();
-                fill_squircle(
-                    &painter,
-                    approx_outer,
-                    9.0 * fs,
-                    c32([0.043, 0.047, 0.055, window_alpha]),
-                );
-                stroke_squircle(
-                    &painter,
-                    approx_outer,
-                    9.0 * fs,
-                    Stroke::new(
-                        1.5,
-                        c32([
-                            theme.border[0],
-                            theme.border[1],
-                            theme.border[2],
-                            theme.border[3] * window_alpha,
-                        ]),
-                    ),
-                );
             }
             if loose {
                 self.map(ui, images);
@@ -488,6 +425,68 @@ impl App {
                         None => {}
                     }
                 }
+                // Move-dragging by the sidebar or top bar
+                // background (manual tracking, like resize: egui
+                // widget capture loses to the widgets layered in
+                // those areas). Starts after a small movement
+                // threshold so rail button clicks are unaffected;
+                // the search field and hide button are excluded.
+                let rail_w_now = (if self.prefs.rail_collapsed { 72.0 } else { 216.0 }) * fs;
+                let in_move_zone = |p: Pos2| -> bool {
+                    let rail_rect = Rect::from_min_max(
+                        o.min,
+                        Pos2::new(o.min.x + rail_w_now, o.max.y),
+                    );
+                    let topbar_rect = Rect::from_min_max(
+                        Pos2::new(o.min.x + rail_w_now, o.min.y),
+                        Pos2::new(o.max.x, o.min.y + 52.0 * fs),
+                    );
+                    let in_field = self
+                        .shell_field_rect
+                        .is_some_and(|r| r.expand(4.0).contains(p));
+                    let in_hide = Rect::from_min_max(
+                        Pos2::new(o.max.x - 52.0 * fs, o.min.y),
+                        Pos2::new(o.max.x, o.min.y + 52.0 * fs),
+                    )
+                    .contains(p);
+                    rail_rect.contains(p) || (topbar_rect.contains(p) && !in_field && !in_hide)
+                };
+                if pressed && self.shell_resize_drag.is_none() {
+                    if let Some(p) = pos {
+                        if in_move_zone(p) {
+                            self.shell_move_start = Some(p);
+                            self.shell_move_base = Some(clamped_pos);
+                            self.shell_move_drag = false;
+                        }
+                    }
+                }
+                if let (Some(start), Some(base), Some(p)) =
+                    (self.shell_move_start, self.shell_move_base, pos)
+                {
+                    if down {
+                        if !self.shell_move_drag && (p - start).length() > 6.0 * fs {
+                            self.shell_move_drag = true;
+                        }
+                        if self.shell_move_drag {
+                            self.shell_pos = Some(base + (p - start));
+                        }
+                    } else {
+                        self.shell_move_start = None;
+                        self.shell_move_base = None;
+                        self.shell_move_drag = false;
+                    }
+                } else if !down {
+                    self.shell_move_start = None;
+                    self.shell_move_base = None;
+                    self.shell_move_drag = false;
+                }
+                if self.shell_resize_drag.is_none() {
+                    if let Some(p) = pos {
+                        if in_move_zone(p) {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                    }
+                }
             }
         });
         self.suppress_picker = false;
@@ -532,17 +531,29 @@ impl App {
     fn rail_contents(&mut self, ui: &mut Ui, fs: f32) {
         let collapsed = self.prefs.rail_collapsed;
         let rail_w = if collapsed { 72.0 } else { 216.0 } * fs;
-        // rail background (covers the allocated rail rect)
+        // rail background (covers the allocated rail rect; left
+        // corners rounded to match the window frame)
         let bg_rect = ui.max_rect();
-        ui.painter()
-            .rect_filled(bg_rect, CornerRadius::ZERO, c32(RAIL_BG));
+        let win_r = radius(fs, 12.0);
+        ui.painter().rect_filled(
+            bg_rect,
+            CornerRadius {
+                nw: win_r,
+                ne: 0,
+                sw: win_r,
+                se: 0,
+            },
+            c32(RAIL_BG),
+        );
+        // Sidebar move-dragging is handled centrally in
+        // draw_shell (manual pointer tracking); see there.
         let child = ui;
         // logo row
         child.add_space(12.0 * fs);
         child.horizontal(|ui| {
             ui.add_space(if collapsed { 22.0 * fs } else { 12.0 * fs });
             let (tile, _tr) = ui.allocate_exact_size(Vec2::splat(28.0 * fs), Sense::hover());
-            fill_squircle(ui.painter(), tile, 7.0 * fs, c32(PILL_BG));
+            ui.painter().rect_filled(tile, CornerRadius::same(radius(fs, 7.0)), c32(PILL_BG));
             ui.painter().text(
                 tile.center(),
                 Align2::CENTER_CENTER,
@@ -610,8 +621,8 @@ impl App {
             Sense::click(),
         );
         let painter = ui.painter().clone();
-        fill_squircle(&painter, rect, 8.0 * fs, c32(CARD_BG));
-        stroke_squircle(&painter, rect, 8.0 * fs, Stroke::new(1.0, c32(CARD_STROKE)));
+        painter.rect_filled(rect, CornerRadius::same(radius(fs, 8.0)), c32(CARD_BG));
+        painter.rect_stroke(rect, CornerRadius::same(radius(fs, 8.0)), Stroke::new(1.0, c32(CARD_STROKE)), egui::StrokeKind::Inside);
         let avatar_c = Pos2::new(
             if collapsed {
                 rect.center().x
@@ -724,38 +735,31 @@ impl App {
         });
     }
 
-    fn topbar(&mut self, ui: &mut Ui, shell_pos: egui::Pos2) {
+    fn topbar(&mut self, ui: &mut Ui, _shell_pos: Pos2) {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let h = 52.0 * fs;
-        let (rect, drag_resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click_and_drag());
+        // The drag rect only reserves the top-bar height now;
+        // move-dragging is tracked manually in draw_shell (the
+        // expanded search field would otherwise win every press).
+        let (rect, _drag_resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         let view = self.single_view();
-        // drag translate (topbar background drags the shell)
-        if drag_resp.dragged() {
-            let d = drag_resp.drag_delta();
-            self.shell_pos = Some(Pos2::new(shell_pos.x + d.x, shell_pos.y + d.y));
-        }
-        drag_resp.on_hover_cursor(egui::CursorIcon::Grab);
         child.add_space(16.0 * fs);
         child.label(
             RichText::new(view.glyph())
                 .size(20.0 * fs)
                 .color(c32(GOLD)),
         );
-        child.add_space(8.0 * fs);
-        child.label(
-            RichText::new(view.title())
-                .size(17.0 * fs)
-                .color(c32([0.949, 0.949, 0.941, 1.0])),
-        );
         // Right group pinned to the right edge (right-to-left so
         // the button can never overflow the window): hide, then
-        // the search field expanded to fill the remaining width.
+        // the search field expanded to fill the remaining width,
+        // with the search icon inside the field (left margin
+        // reserves its space; the glyph is painted over).
         child.with_layout(
             egui::Layout::right_to_left(egui::Align::Center),
             |child| {
@@ -770,20 +774,25 @@ impl App {
                     self.set_ui_hidden(true);
                 }
                 child.add_space(10.0 * fs);
-                // Expand to fill the rest of the top bar, leaving
-                // room for the search icon placed after it (in
-                // right-to-left order the field comes first).
-                let field_w = (child.available_width() - 44.0 * fs).max(120.0 * fs);
-                child.add(
+                let field_w = child.available_width().max(120.0 * fs);
+                let resp = child.add(
                     egui::TextEdit::singleline(&mut self.search_state.query)
                         .hint_text("Search items, quests, NPCs...")
-                        .desired_width(field_w),
+                        .desired_width(field_w)
+                        .margin(Margin {
+                            left: (30.0 * fs) as i8,
+                            right: 6,
+                            top: 2,
+                            bottom: 2,
+                        }),
                 );
-                child.add_space(8.0 * fs);
-                child.label(
-                    RichText::new("\u{ef7a}")
-                        .size(18.0 * fs)
-                        .color(c32([0.655, 0.671, 0.702, 1.0])),
+                self.shell_field_rect = Some(resp.rect);
+                child.painter().text(
+                    Pos2::new(resp.rect.min.x + 11.0 * fs, resp.rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "\u{ef7a}",
+                    FontId::new(18.0 * fs, FontFamily::Proportional),
+                    c32([0.655, 0.671, 0.702, 1.0]),
                 );
             },
         );
@@ -898,7 +907,7 @@ impl App {
                                 );
                                 let painter = ui.painter().clone();
                                 if selected {
-                                    fill_squircle(&painter, rect, 6.0 * fs, c32(PILL_BG));
+                                    painter.rect_filled(rect, CornerRadius::same(radius(fs, 6.0)), c32(PILL_BG));
                                     painter.rect_filled(
                                         Rect::from_min_size(
                                             Pos2::new(rect.min.x, rect.min.y + 6.0 * fs),
@@ -911,10 +920,9 @@ impl App {
                                         c32(GOLD),
                                     );
                                 } else if resp.hovered() {
-                                    fill_squircle(
-                                        &painter,
+                                    painter.rect_filled(
                                         rect,
-                                        6.0 * fs,
+                                        CornerRadius::same(radius(fs, 6.0)),
                                         c32([0.122, 0.129, 0.149, 1.0]),
                                     );
                                 }
@@ -1013,13 +1021,8 @@ impl App {
             Sense::click_and_drag(),
         );
         let painter = ui.painter().clone();
-        fill_squircle(&painter, panel_rect, 8.0 * fs, c32([0.063, 0.071, 0.086, 0.97]));
-        stroke_squircle(
-            &painter,
-            panel_rect,
-            8.0 * fs,
-            Stroke::new(1.0, c32(CARD_STROKE)),
-        );
+        painter.rect_filled(panel_rect, CornerRadius::same(radius(fs, 8.0)), c32([0.063, 0.071, 0.086, 0.97]));
+        painter.rect_stroke(panel_rect, CornerRadius::same(radius(fs, 8.0)), Stroke::new(1.0, c32(CARD_STROKE)), egui::StrokeKind::Inside);
         let margin = if collapsed { 8.0 } else { 12.0 } * fs;
         let inner_rect = panel_rect.shrink(margin);
         let mut child = ui.new_child(

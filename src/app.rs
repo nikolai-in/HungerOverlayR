@@ -1098,6 +1098,15 @@ pub struct App {
     /// ScrollAreas under the edge zones).
     shell_resize_drag: Option<ShellResize>,
     shell_resize_last: Option<egui::Pos2>,
+    /// In-flight shell move drag (sidebar/top-bar background),
+    /// also tracked manually; starts after a small movement
+    /// threshold so button clicks in the rail are unaffected.
+    shell_move_drag: bool,
+    shell_move_start: Option<egui::Pos2>,
+    shell_move_base: Option<egui::Pos2>,
+    /// Last frame's search field rect (excluded from the
+    /// top-bar move-drag zone so text selection still works).
+    shell_field_rect: Option<egui::Rect>,
 }
 
 impl App {
@@ -1215,6 +1224,10 @@ impl App {
             shell_size_live: None,
             shell_resize_drag: None,
             shell_resize_last: None,
+            shell_move_drag: false,
+            shell_move_start: None,
+            shell_move_base: None,
+            shell_field_rect: None,
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
