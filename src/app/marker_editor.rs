@@ -490,8 +490,12 @@ impl App {
 
         let kind = BadgeKind::Pinned;
         let shown_price = self.scenario_price(Some("3g 23s"));
+        // Markers scale with the mockup cell: in game a cell is
+        // ~79px, so font size scales by cell/native-cell to keep
+        // the marker-to-cell proportions identical when zoomed.
+        let badge_fs = fs * (cell_px / 79.0);
         let (chip_rect, pill_rect) =
-            draw_preview_badge(&painter, cell, kind, 3, shown_price, &style, fs);
+            draw_preview_badge(&painter, cell, kind, 3, shown_price, &style, badge_fs);
 
         let cell_w = cell.width();
         let cell_h = cell.height();
