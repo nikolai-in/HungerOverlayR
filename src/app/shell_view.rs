@@ -373,7 +373,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 10.0 * fs;
                         self.topbar(ui, clamped_pos);
-                        self.shell_content(ui, images, egui_state);
+                        self.shell_content(ui, images, egui_state, approx_outer);
                     });
                 });
                 // Flush separator lines painted exactly on the
@@ -940,6 +940,7 @@ impl App {
         ui: &mut Ui,
         images: &mut UiImages,
         egui_state: &mut egui_winit::State,
+        approx_outer: Rect,
     ) {
         match self.single_view() {
             ViewKind::Search => self.search_single(ui, images),
@@ -957,7 +958,7 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| ui.vertical(|ui| self.keep_items(ui, images)));
             }
-            ViewKind::Map => self.map_single(ui, images, egui_state),
+            ViewKind::Map => self.map_single(ui, images, egui_state, approx_outer),
             ViewKind::Teach => {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1167,6 +1168,7 @@ impl App {
         ui: &mut Ui,
         images: &mut UiImages,
         egui_state: &mut egui_winit::State,
+        approx_outer: Rect,
     ) {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let collapsed = self.prefs.map_panel_collapsed;
@@ -1182,9 +1184,14 @@ impl App {
             .shell_topbar_rect
             .map(|tb| tb.max.y)
             .unwrap_or(content_rect.min.y - 10.0 * fs);
+        // Bottom extends over the frame stroke to the window's
+        // outer edge, so no border line shows under the map.
+        // (Anchored to approx_outer: the content scope's own
+        // max_rect bottom lands a few px short of the inner
+        // edge, which left a frame-fill band under the map.)
         let bleed = Rect::from_min_max(
             Pos2::new(content_rect.min.x - 10.0 * fs, bleed_top),
-            content_rect.max,
+            Pos2::new(content_rect.max.x, approx_outer.max.y),
         );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
