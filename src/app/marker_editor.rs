@@ -253,11 +253,13 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                text_colored(ui, self.theme().heading, "Inventory preview");
+                text_colored(ui, self.theme().heading, "Item mockup");
                 text_disabled(
                     ui,
-                    "Your style overlaid on inventory cells. Quest numbers \
-                     appear on pinned cells.",
+                    "Drag the badge chip or the price to fine-place it \
+                     (offset from its anchor, clamped inside the cell). \
+                     Drag the chip's corner handle to scale. \
+                     Double-click the chip or price to reset its offset.",
                 );
                 if !self.prefs.in_game_markers {
                     text_disabled(
@@ -267,18 +269,16 @@ impl App {
                     );
                 }
                 ui.add_space(8.0);
-                self.inventory_preview_box(ui, images);
+                self.marker_editor_mockup(ui, images);
                 ui.add_space(16.0);
-                text_colored(ui, self.theme().heading, "Item mockup");
+                text_colored(ui, self.theme().heading, "Inventory preview");
                 text_disabled(
                     ui,
-                    "Drag the badge chip or the price to fine-place it \
-                     (offset from its anchor, clamped inside the cell). \
-                     Drag the chip's corner handle to scale. \
-                     Double-click the chip or price to reset its offset.",
+                    "The Items section of an inventory screenshot at native \
+                     pixel size (1:1), your style overlaid on its cells.",
                 );
                 ui.add_space(8.0);
-                self.marker_editor_mockup(ui, images);
+                self.inventory_preview_box(ui, images);
             });
     }
 
@@ -315,17 +315,26 @@ impl App {
         }
     }
 
-    /// The inventory screenshot (assets/inventory-preview.png,
-    /// searched once) with the style overlaid on its cells, or
-    /// synthetic sectioned slots when the asset is absent.
+    /// The inventory screenshot cropped to its Items section
+    /// (see `INV_CROP_*`), shown at native pixel size with the
+    /// style overlaid on its cells, or synthetic slots when the
+    /// asset fails to decode.
     fn inventory_preview_box(&mut self, ui: &mut Ui, images: &mut UiImages) {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let style = self.badge_style();
         let tex = self.inventory_texture(ui, images);
-        let aspect = tex.map(|(_, size)| size.y / size.x).unwrap_or(668.0 / 884.0);
-        let avail_w = ui.available_width().max(60.0);
-        let box_h = avail_w * aspect;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, box_h), Sense::hover());
+        // Native pixel size (the canvas runs at 1pt/px): the crop
+        // is shown 1:1, centred when the panel is wider.
+        let (box_w, box_h) = tex
+            .map(|(_, size)| (size.x, size.y))
+            .unwrap_or((INV_CROP_W as f32, INV_CROP_H as f32));
+        let mut rect = None;
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - box_w) / 2.0).max(0.0));
+            let (r, _) = ui.allocate_exact_size(Vec2::new(box_w, box_h), Sense::hover());
+            rect = Some(r);
+        });
+        let rect = rect.unwrap();
         let painter = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let cells = inventory_cell_fracs();
@@ -348,15 +357,13 @@ impl App {
                 [0.85, 0.35, 0.30, 1.0],
             ];
             painter.rect_filled(rect, CornerRadius::same(4), c32([0.05, 0.055, 0.07, 1.0]));
-            for (label, fy) in [("TOOLBELT", 0.028), ("EQUIPMENT", 0.292), ("ITEMS", 0.562)] {
-                painter.text(
-                    Pos2::new(rect.min.x + rect.width() * 0.039, rect.min.y + rect.height() * fy),
-                    Align2::LEFT_TOP,
-                    label,
-                    FontId::new(13.0 * fs, FontFamily::Proportional),
-                    c32([0.85, 0.86, 0.88, 1.0]),
-                );
-            }
+            painter.text(
+                Pos2::new(rect.min.x + rect.width() * 0.02, rect.min.y + rect.height() * 0.05),
+                Align2::LEFT_TOP,
+                "ITEMS • 21/21",
+                FontId::new(13.0 * fs, FontFamily::Proportional),
+                c32([0.85, 0.86, 0.88, 1.0]),
+            );
             let thumbs: Vec<String> = self
                 .db
                 .as_ref()
@@ -413,7 +420,10 @@ impl App {
             return Some((tex.id(), size));
         }
         const PNG: &[u8] = include_bytes!("../../assets/inventory-preview.png");
-        let img = image::load_from_memory(PNG).ok()?.to_rgba8();
+        let img = image::load_from_memory(PNG)
+            .ok()?
+            .crop_imm(INV_CROP_X, INV_CROP_Y, INV_CROP_W, INV_CROP_H)
+            .to_rgba8();
         let (w, h) = (img.width() as usize, img.height() as usize);
         let pixels: Vec<Color32> = img
             .as_raw()
@@ -579,23 +589,6 @@ impl App {
             self.save_prefs();
         }
 
-        // Sample quest marker (decorative, on top like the overlay).
-        let center = Pos2::new(
-            cell.min.x + cell.width() * 0.68,
-            cell.min.y + cell.height() * 0.38,
-        );
-        let r = cell_px * 0.11;
-        let palette = crate::quest_markers::PALETTE;
-        painter.circle_filled(center, r + 2.0, c32([0.08, 0.08, 0.08, 0.92]));
-        painter.circle_filled(center, r, c32(palette[2 % palette.len()]));
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            "3",
-            FontId::new(13.0 * fs * style.text_scale.clamp(0.6, 2.0), FontFamily::Proportional),
-            Color32::WHITE,
-        );
-
         ui.add_space(6.0);
         text_disabled(
             ui,
@@ -638,31 +631,26 @@ fn clamped_offset(
     ]
 }
 
-/// Cell rectangles (x, y, w, h as fractions of the preview box)
-/// for the inventory screenshot grids, measured from the asset
-/// (884×668) by edge projection: Toolbelt (2 wide + 4 standard
-/// slots) at y=51, Equipment (8) at y=227, Items (10×10×3) at
-/// y=403/487/571, cells ~79×80px on an ~84px pitch.
+/// Items-section crop of the inventory screenshot (source
+/// 884×668): from just above the "ITEMS" label to the bottom
+/// edge. The preview shows this crop at native pixel size.
+const INV_CROP_X: u32 = 16;
+const INV_CROP_Y: u32 = 340;
+const INV_CROP_W: u32 = 868;
+const INV_CROP_H: u32 = 328;
+
+/// Cell rectangles (x, y, w, h as fractions of the cropped
+/// preview box) for the Items grid, measured from the asset by
+/// edge projection: 10 columns (~79px wide on an ~84px pitch)
+/// × rows at source y=403/487/571 (10/10/3 cells), ~79px tall.
 fn inventory_cell_fracs() -> Vec<(f32, f32, f32, f32)> {
-    const W: f32 = 884.0;
-    const H: f32 = 668.0;
+    let (ox, oy, w, h) = (
+        INV_CROP_X as f32,
+        INV_CROP_Y as f32,
+        INV_CROP_W as f32,
+        INV_CROP_H as f32,
+    );
     let mut v: Vec<(f32, f32, f32, f32)> = Vec::new();
-    let mut push = |x: f32, y: f32, w: f32, h: f32| v.push((x / W, y / H, w / W, h / H));
-    for (l, r) in [(34, 198), (203, 366), (371, 454), (457, 534), (539, 621), (623, 706)] {
-        push(l as f32, 51.0, (r - l) as f32, 80.0);
-    }
-    for (l, r) in [
-        (34, 112),
-        (119, 198),
-        (203, 284),
-        (288, 365),
-        (371, 449),
-        (455, 533),
-        (539, 620),
-        (623, 705),
-    ] {
-        push(l as f32, 227.0, (r - l) as f32, 80.0);
-    }
     let item_cols: [(i32, i32); 10] = [
         (34, 112),
         (119, 198),
@@ -678,7 +666,12 @@ fn inventory_cell_fracs() -> Vec<(f32, f32, f32, f32)> {
     for (row, top) in [403.0, 487.0, 571.0].into_iter().enumerate() {
         let n = if row == 2 { 3 } else { 10 };
         for (l, r) in item_cols.iter().take(n) {
-            push(*l as f32, top, (r - l) as f32, 79.0);
+            v.push((
+                (*l as f32 - ox) / w,
+                (top - oy) / h,
+                (*r - *l) as f32 / w,
+                79.0 / h,
+            ));
         }
     }
     v
