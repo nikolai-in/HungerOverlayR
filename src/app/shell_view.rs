@@ -133,11 +133,44 @@ impl App {
             icon_color,
         );
         if !collapsed {
+            // Ellipsis-truncate the label to the row width (minus
+            // icon inset and badge reserve) so long labels at narrow
+            // panel widths clip inside the pill instead of spilling
+            // past the panel edge.
+            let label_font = FontId::new(13.0 * fs, FontFamily::Proportional);
+            let badge_reserve = match &badge {
+                Some(b) => {
+                    painter
+                        .layout_no_wrap(
+                            b.clone(),
+                            FontId::new(11.0 * fs, FontFamily::Proportional),
+                            c32(GOLD),
+                        )
+                        .size()
+                        .x
+                        + 20.0 * fs
+                }
+                None => 4.0 * fs,
+            };
+            let avail = (rect.width() - 46.0 * fs - badge_reserve).max(0.0);
+            let mut text = label.to_string();
+            while !text.is_empty()
+                && painter
+                    .layout_no_wrap(text.clone(), label_font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+                    > avail
+            {
+                text.pop();
+            }
+            if text.len() < label.len() && !text.is_empty() {
+                text.push('…');
+            }
             painter.text(
                 Pos2::new(rect.min.x + 46.0 * fs, rect.center().y),
                 Align2::LEFT_CENTER,
-                label,
-                FontId::new(13.0 * fs, FontFamily::Proportional),
+                text.as_str(),
+                label_font,
                 if active {
                     c32([0.949, 0.949, 0.941, 1.0])
                 } else {

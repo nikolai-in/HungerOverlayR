@@ -181,7 +181,7 @@ impl App {
             .frame(Frame::new().inner_margin(Margin {
                 left: (10.0 * fs) as i8,
                 right: (10.0 * fs) as i8,
-                top: 0,
+                top: (10.0 * fs) as i8,
                 bottom: 0,
             }))
             .show(ui, |ui| {
