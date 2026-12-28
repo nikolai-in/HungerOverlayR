@@ -213,6 +213,35 @@ impl App {
         clicked
     }
 
+    /// Bare icon button (no background fill; the glyph lightens
+    /// on hover). Used for the sidebar collapse toggle.
+    fn bare_icon_button(
+        &self,
+        ui: &mut Ui,
+        glyph: &str,
+        size: f32,
+        tooltip: &str,
+    ) -> bool {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+        let color = if resp.hovered() {
+            c32([0.949, 0.949, 0.941, 1.0])
+        } else {
+            c32([0.655, 0.671, 0.702, 1.0])
+        };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::new(size * 0.55, FontFamily::Proportional),
+            color,
+        );
+        let clicked = resp.clicked();
+        if !tooltip.is_empty() {
+            resp.on_hover_text(tooltip.to_string());
+        }
+        clicked
+    }
+
     /// Draw the single-pane shell (or the loose quick-map picture
     /// when the quick map is active while hidden/holding).
     pub(super) fn draw_shell(
@@ -661,12 +690,25 @@ impl App {
         child.add_space(10.0 * fs);
         child.separator();
         child.add_space(10.0 * fs);
+        // Sync Journal takes the old Settings slot in the nav
+        // (swapped: Settings now lives in the character card).
         child.horizontal(|ui| {
             ui.add_space(12.0 * fs);
-            self.nav_item(ui, rail_w - 24.0 * fs, fs, ViewKind::Settings, collapsed, None);
+            if self.nav_row(
+                ui,
+                rail_w - 24.0 * fs,
+                fs,
+                "\u{e627}",
+                "Sync Journal",
+                false,
+                collapsed,
+                None,
+            ) {
+                self.sync_journal();
+            }
         });
         // footer: character card + collapse toggle, pinned to bottom
-        let footer_h = (if collapsed { 148.0 } else { 104.0 }) * fs;
+        let footer_h = (if collapsed { 156.0 } else { 104.0 }) * fs;
         let spare = (child.available_height() - footer_h).max(0.0);
         child.add_space(spare);
         self.rail_footer(child, fs, collapsed);
@@ -683,13 +725,14 @@ impl App {
     }
 
     fn rail_footer_inner(&mut self, ui: &mut Ui, fs: f32, collapsed: bool) {
-        // Collapse button above the character card. Hide/exit
-        // live in the top bar's window buttons (minimize/close).
-        let collapse_glyph = if collapsed { "\u{e5cc}" } else { "\u{e5cb}" };
+        // Collapse toggle above the character card: bare panel
+        // icon (no button background). Hide/exit live in the
+        // top bar's window buttons (minimize/close).
+        let collapse_glyph = if collapsed { "\u{f716}" } else { "\u{f717}" };
         let collapse_tip = if collapsed { "Expand rail" } else { "Collapse rail" };
         if collapsed {
             ui.horizontal(|ui| {
-                if self.icon_button(ui, collapse_glyph, 36.0 * fs, false, collapse_tip) {
+                if self.bare_icon_button(ui, collapse_glyph, 40.0 * fs, collapse_tip) {
                     self.prefs.rail_collapsed = !collapsed;
                     self.save_prefs();
                 }
@@ -697,8 +740,7 @@ impl App {
             ui.add_space(8.0 * fs);
         } else {
             ui.horizontal(|ui| {
-                ui.add_space(4.0 * fs);
-                if self.icon_button(ui, collapse_glyph, 36.0 * fs, false, collapse_tip) {
+                if self.bare_icon_button(ui, collapse_glyph, 40.0 * fs, collapse_tip) {
                     self.prefs.rail_collapsed = !collapsed;
                     self.save_prefs();
                 }
@@ -772,36 +814,37 @@ impl App {
                 c32([0.655, 0.671, 0.702, 1.0]),
             );
         }
-        // Sync affordance inside the card (expanded only; when
-        // collapsed it gets its own button below the card).
-        let mut sync_clicked = false;
+        // Settings affordance inside the card (expanded only;
+        // when collapsed it gets its own button below the card).
+        // (Swapped with Sync Journal, which is now a nav row.)
+        let mut gear_clicked = false;
         if !collapsed {
-            let sync_rect = Rect::from_min_size(
-                Pos2::new(rect.max.x - 32.0 * fs, rect.center().y - 14.0 * fs),
-                Vec2::splat(28.0 * fs),
+            let gear_rect = Rect::from_min_size(
+                Pos2::new(rect.max.x - 44.0 * fs, rect.center().y - 20.0 * fs),
+                Vec2::splat(40.0 * fs),
             );
-            let sync_resp =
-                ui.interact(sync_rect, ui.auto_id_with("rail-sync"), Sense::click());
+            let gear_resp =
+                ui.interact(gear_rect, ui.auto_id_with("rail-settings"), Sense::click());
             painter.text(
-                sync_rect.center(),
+                gear_rect.center(),
                 Align2::CENTER_CENTER,
-                "\u{e627}",
-                FontId::new(18.0 * fs, FontFamily::Proportional),
+                "\u{e8b8}",
+                FontId::new(20.0 * fs, FontFamily::Proportional),
                 c32([0.655, 0.671, 0.702, 1.0]),
             );
-            sync_clicked = sync_resp.clicked();
-            sync_resp.on_hover_text("Sync Journal");
+            gear_clicked = gear_resp.clicked();
+            gear_resp.on_hover_text("Settings");
         }
-        if sync_clicked {
-            self.sync_journal();
+        if gear_clicked {
+            self.set_single_view(ViewKind::Settings);
         } else if card_clicked {
             self.cycle_character();
         }
         if collapsed {
             ui.add_space(8.0 * fs);
             ui.horizontal(|ui| {
-                if self.icon_button(ui, "\u{e627}", 36.0 * fs, false, "Sync Journal") {
-                    self.sync_journal();
+                if self.icon_button(ui, "\u{e8b8}", 40.0 * fs, false, "Settings") {
+                    self.set_single_view(ViewKind::Settings);
                 }
             });
         }
@@ -1224,25 +1267,26 @@ impl App {
         painter.rect_stroke(panel_rect, CornerRadius::same(radius(fs, 8.0)), Stroke::new(1.0, c32(CARD_STROKE)), egui::StrokeKind::Inside);
         let margin = if collapsed { 8.0 } else { 12.0 } * fs;
         let inner_rect = panel_rect.shrink(margin);
+        // Lighter widget backgrounds inside the panel so slider
+        // tracks and checkbox squares stay visible against the
+        // panel surface.
+        let mut panel_style = (**ui.style()).clone();
+        panel_style.visuals.widgets.inactive.bg_fill = c32([0.16, 0.17, 0.20, 1.0]);
+        panel_style.visuals.widgets.inactive.weak_bg_fill = c32([0.16, 0.17, 0.20, 1.0]);
+        panel_style.visuals.widgets.hovered.bg_fill = c32([0.22, 0.23, 0.27, 1.0]);
+        panel_style.visuals.extreme_bg_color = c32([0.055, 0.06, 0.075, 1.0]);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(inner_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
+                .layout(egui::Layout::top_down(egui::Align::Min))
+                .style(std::sync::Arc::new(panel_style)),
         );
         if collapsed {
+            // Single expand button (right_panel_open).
             child.vertical_centered(|ui| {
-                if self.icon_button(ui, "\u{e5cc}", 36.0 * fs, false, "Expand panel") {
+                if self.icon_button(ui, "\u{f704}", 36.0 * fs, false, "Expand panel") {
                     self.prefs.map_panel_collapsed = false;
                     self.save_prefs();
-                }
-                ui.add_space(10.0 * fs);
-                for glyph in ["\u{e429}", "\u{f10d}", "\u{ef7a}"] {
-                    ui.label(
-                        RichText::new(glyph)
-                            .size(20.0 * fs)
-                            .color(c32(GOLD)),
-                    );
-                    ui.add_space(14.0 * fs);
                 }
             });
         } else {
@@ -1263,7 +1307,7 @@ impl App {
                                 |ui| {
                                     if self.icon_button(
                                         ui,
-                                        "\u{e5cb}",
+                                        "\u{f705}",
                                         28.0 * fs,
                                         false,
                                         "Collapse panel",
