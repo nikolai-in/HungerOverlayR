@@ -439,6 +439,47 @@ fn slugify(s: &str) -> String {
     words_of(s).join("-")
 }
 
+/// Slug in the legacy companion db's style, derived from the display
+/// name: accents transliterated, apostrophes become hyphens
+/// ("Gardon's Gambit" → "gardon-s-gambit", "Évian" → "evian").
+/// HungerMine's own slugs strip apostrophes instead
+/// ("gardons-gambit"), which would break quest ids (progress keys)
+/// and item paths shared with legacy map/icon data. Validated
+/// against legacy db.json: quests 99/99, items 506/508 (two items
+/// carry site-specific suffixes neither rule reproduces).
+pub fn legacy_slug(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        let mapped: &str = match c {
+            'à' | 'á' | 'â' | 'ä' | 'À' | 'Á' | 'Â' | 'Ä' => "a",
+            'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => "e",
+            'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => "i",
+            'ò' | 'ó' | 'ô' | 'ö' | 'Ò' | 'Ó' | 'Ô' | 'Ö' => "o",
+            'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => "u",
+            'ç' | 'Ç' => "c",
+            'ñ' | 'Ñ' => "n",
+            'ÿ' | 'Ÿ' => "y",
+            'æ' | 'Æ' => "ae",
+            'œ' | 'Œ' => "oe",
+            'ß' => "ss",
+            '\'' | '’' | '‘' => "-",
+            _ => "",
+        };
+        if !mapped.is_empty() {
+            out.push_str(mapped);
+            continue;
+        }
+        for lc in c.to_lowercase() {
+            if lc.is_ascii_alphanumeric() {
+                out.push(lc);
+            } else if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
 fn humanize(s: &str) -> String {
     words_of(s)
         .iter()
@@ -572,6 +613,12 @@ struct Ctx {
     skins: Vec<MineSkin>,
     skin_by_id: HashMap<String, usize>,
     icons: HashMap<String, String>,
+    /// Record slugs (legacy style, see legacy_slug) keyed by the
+    /// HungerMine asset id / quest tag / recipe id / NPC tag.
+    item_slug: HashMap<String, String>,
+    quest_slug: HashMap<String, String>,
+    npc_slug: HashMap<String, String>,
+    recipe_slug: HashMap<String, String>,
     // Reverse indexes for item Obtain/Uses tabs.
     recipes_by_crafted: HashMap<String, Vec<usize>>,
     recipes_using: HashMap<String, Vec<(usize, i64)>>,
@@ -587,7 +634,22 @@ impl Ctx {
         self.item_by_id.get(item_id).map(|&i| &self.items[i])
     }
     fn item_path(&self, item_id: &str) -> Option<String> {
-        self.item(item_id).map(|i| format!("/items/{}", i.slug))
+        self.item_slug
+            .get(item_id)
+            .map(|s| format!("/items/{s}"))
+            .or_else(|| self.item(item_id).map(|i| format!("/items/{}", i.slug)))
+    }
+    fn item_record_slug(&self, item_id: &str) -> String {
+        self.item_slug
+            .get(item_id)
+            .cloned()
+            .unwrap_or_else(|| self.item(item_id).map(|i| i.slug.clone()).unwrap_or_default())
+    }
+    fn quest_record_slug(&self, q: &MineQuest) -> String {
+        self.quest_slug
+            .get(&q.tag)
+            .cloned()
+            .unwrap_or_else(|| q.slug.clone())
     }
     fn item_name(&self, item_id: &str) -> String {
         self.item(item_id)
@@ -600,7 +662,9 @@ impl Ctx {
             .map(clean_rarity)
     }
     fn recipe_path(&self, idx: usize) -> String {
-        format!("/recipes/{}", self.recipes[idx].slug)
+        let r = &self.recipes[idx];
+        let slug = self.recipe_slug.get(&r.id).unwrap_or(&r.slug);
+        format!("/recipes/{slug}")
     }
     fn npc(&self, tag: &str) -> Option<&MineNpc> {
         self.npc_by_tag.get(tag).map(|&i| &self.npcs[i])
@@ -611,12 +675,12 @@ impl Ctx {
             .unwrap_or_else(|| humanize(tag.rsplit('.').next().unwrap_or(tag)))
     }
     fn npc_path(&self, tag: &str) -> String {
-        match self.npc(tag) {
-            Some(n) => format!("/npcs/{}", n.slug),
-            None => format!("/npcs/{}", slugify(tag.rsplit('.').next().unwrap_or(tag))),
-        }
+        format!("/npcs/{}", self.npc_slug(tag))
     }
     fn npc_slug(&self, tag: &str) -> String {
+        if let Some(s) = self.npc_slug.get(tag) {
+            return s.clone();
+        }
         match self.npc(tag) {
             Some(n) => n.slug.clone(),
             None => slugify(tag.rsplit('.').next().unwrap_or(tag)),
@@ -635,10 +699,11 @@ impl Ctx {
             .as_deref()
             .map(|t| self.npc_slug(t))
             .unwrap_or_default();
+        let slug = self.quest_record_slug(q);
         if giver.is_empty() {
-            format!("/quests/{}", q.slug)
+            format!("/quests/{slug}")
         } else {
-            format!("/quests/{}/{}", giver, q.slug)
+            format!("/quests/{giver}/{slug}")
         }
     }
     fn skin_path(&self, idx: usize) -> String {
@@ -840,6 +905,10 @@ pub fn load_from_dir(dir: &Path) -> Option<Database> {
         professions,
         skins,
         icons,
+        item_slug: HashMap::new(),
+        quest_slug: HashMap::new(),
+        npc_slug: HashMap::new(),
+        recipe_slug: HashMap::new(),
         recipes_by_crafted: HashMap::new(),
         recipes_using: HashMap::new(),
         quests_rewarding: HashMap::new(),
@@ -848,6 +917,63 @@ pub fn load_from_dir(dir: &Path) -> Option<Database> {
         loot_by_item: HashMap::new(),
         skins_using: HashMap::new(),
     };
+    // Record slugs in legacy style (see legacy_slug), unique per
+    // section with HungerMine slug as fallback.
+    fn unique_slug(preferred: String, fallback: &str, used: &mut HashSet<String>) -> String {
+        if used.insert(preferred.clone()) {
+            return preferred;
+        }
+        if used.insert(fallback.to_string()) {
+            return fallback.to_string();
+        }
+        unique_id(fallback, used)
+    }
+    {
+        let mut used = HashSet::new();
+        ctx.item_slug = ctx
+            .items
+            .iter()
+            .map(|it| {
+                (
+                    it.id.clone(),
+                    unique_slug(legacy_slug(&it.name), &it.slug, &mut used),
+                )
+            })
+            .collect();
+        let mut used = HashSet::new();
+        ctx.quest_slug = ctx
+            .quests
+            .iter()
+            .map(|q| {
+                (
+                    q.tag.clone(),
+                    unique_slug(legacy_slug(&q.name), &q.slug, &mut used),
+                )
+            })
+            .collect();
+        let mut used = HashSet::new();
+        ctx.npc_slug = ctx
+            .npcs
+            .iter()
+            .map(|n| {
+                (
+                    n.tag.clone(),
+                    unique_slug(legacy_slug(&n.name), &n.slug, &mut used),
+                )
+            })
+            .collect();
+        let mut used = HashSet::new();
+        ctx.recipe_slug = ctx
+            .recipes
+            .iter()
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    unique_slug(legacy_slug(&r.name), &r.slug, &mut used),
+                )
+            })
+            .collect();
+    }
     build_indexes(&mut ctx, &loot);
 
     let skin_metas: Vec<SkinMeta> = ctx
@@ -961,7 +1087,7 @@ fn build_professions(ctx: &Ctx) -> Vec<Record> {
     ctx.professions
         .iter()
         .map(|p| {
-            let slug = slugify(&p.name);
+            let slug = legacy_slug(&p.name);
             let kind = p
                 .def_type
                 .strip_prefix("Profession.Type.")
@@ -1063,9 +1189,10 @@ fn build_quests(ctx: &Ctx) -> Vec<Record> {
         .iter()
         .enumerate()
         .map(|(qi, q)| {
+            let qslug = ctx.quest_record_slug(q);
             let mut rec = Record {
                 section: "quests".to_string(),
-                id: q.slug.clone(),
+                id: qslug.clone(),
                 url: ctx.quest_path(qi),
                 title: q.name.clone(),
                 kind: Some(q.kind.clone()),
@@ -1089,7 +1216,10 @@ fn build_quests(ctx: &Ctx) -> Vec<Record> {
                 rec.giver_name = Some(g.clone());
             }
             if let Some(first) = q.requires.first() {
-                rec.after = ctx.quest_by_tag.get(first).map(|&i| ctx.quests[i].slug.clone());
+                rec.after = ctx
+                    .quest_by_tag
+                    .get(first)
+                    .map(|&i| ctx.quest_record_slug(&ctx.quests[i]));
             }
             if let Some(h) = &q.hand_in_instruction {
                 if !h.is_empty() {
@@ -1139,9 +1269,9 @@ fn build_quests(ctx: &Ctx) -> Vec<Record> {
             for st in &q.stages {
                 for o in &st.objectives {
                     let kind = quest_objective_kind(&o.kind).to_string();
-                    let mut key = format!("{}|#{idx}", q.slug);
+                    let mut key = format!("{qslug}|#{idx}");
                     if let Some(tok) = objective_target_token(o) {
-                        key.push_str(&format!(" {}|{tok}", q.slug));
+                        key.push_str(&format!(" {qslug}|{tok}"));
                     }
                     idx += 1;
                     let mut items = Vec::new();
@@ -1203,7 +1333,8 @@ fn build_recipes(ctx: &Ctx, skin_metas: &[SkinMeta]) -> Vec<Record> {
     ctx.recipes
         .iter()
         .map(|r| {
-            let mut rec = base_record("recipes", r.slug.clone(), r.name.clone());
+            let rec_slug = ctx.recipe_slug.get(&r.id).cloned().unwrap_or_else(|| r.slug.clone());
+            let mut rec = base_record("recipes", rec_slug, r.name.clone());
             rec.kind = Some(
                 r.def_type
                     .strip_prefix("InventoryDefinition_")
@@ -1292,7 +1423,7 @@ fn build_items(ctx: &Ctx, loot: &MineLoot) -> Vec<Record> {
     ctx.items
         .iter()
         .map(|item| {
-            let mut rec = base_record("items", item.slug.clone(), item.name.clone());
+            let mut rec = base_record("items", ctx.item_record_slug(&item.id), item.name.clone());
             rec.kind = Some(
                 item.category
                     .rsplit('/')
@@ -1385,7 +1516,7 @@ fn build_items(ctx: &Ctx, loot: &MineLoot) -> Vec<Record> {
                     .map(|&(ni, w)| {
                         let mut r = row(
                             ctx.npcs[ni].name.clone(),
-                            Some(format!("/npcs/{}", ctx.npcs[ni].slug)),
+                            Some(ctx.npc_path(&ctx.npcs[ni].tag)),
                             Some("Vendor stock".to_string()),
                             None,
                         );
@@ -1521,7 +1652,8 @@ fn build_npcs(ctx: &Ctx) -> Vec<Record> {
     ctx.npcs
         .iter()
         .map(|n| {
-            let mut rec = base_record("npcs", n.slug.clone(), n.name.clone());
+            let nslug = ctx.npc_slug.get(&n.tag).cloned().unwrap_or_else(|| n.slug.clone());
+            let mut rec = base_record("npcs", nslug, n.name.clone());
             rec.kind = Some(
                 n.function_title
                     .clone()
@@ -1609,7 +1741,11 @@ fn build_characters(ctx: &Ctx, characters: &[MineCharacter]) -> Vec<Record> {
     characters
         .iter()
         .map(|c| {
-            let mut rec = base_record("characters", c.slug.clone(), c.name.clone());
+            let cslug = {
+                let s = legacy_slug(&c.name);
+                if s.is_empty() { c.slug.clone() } else { s }
+            };
+            let mut rec = base_record("characters", cslug, c.name.clone());
             rec.kind = Some(match &c.tagline {
                 Some(t) => format!("Playable character · {t}"),
                 None => "Playable character".to_string(),
@@ -1807,7 +1943,8 @@ mod tests {
             dir.join("items.json"),
             r#"[
                 {"id":"ID_Common_Flour","slug":"flour","name":"Flour","category":"Generic/Common","rarity":"common","valueCopper":3,"maxStack":10,"icon":{"texture":"T_UI_Item_Flour"},"properties":{}},
-                {"id":"ID_Common_Rye","slug":"rye","name":"Rye","category":"Generic/Common","rarity":"common","valueCopper":125,"icon":{"texture":"T_UI_Item_Rye"},"properties":{}}
+                {"id":"ID_Common_Rye","slug":"rye","name":"Rye","category":"Generic/Common","rarity":"common","valueCopper":125,"icon":{"texture":"T_UI_Item_Rye"},"properties":{}},
+                {"id":"ID_Uncommon_Tongs","slug":"blacksmiths-tongs","name":"Blacksmith's Tongs","category":"Tools","rarity":"rare","valueCopper":500,"properties":{}}
             ]"#,
         )
         .unwrap();
@@ -1817,7 +1954,8 @@ mod tests {
                 {"tag":"Quest.Eloise.Q01","slug":"a-warm-welcome","name":"A Warm Welcome","kind":"story","giverTag":"Character.NPC.Eloise","giver":"Eloise","difficulty":"Medium","requires":[],"rewards":{"items":[],"money":{"copper":35,"silver":50,"gold":0,"totalCopper":5035}},"stages":[{"objectives":[
                     {"class":"BP_Talk01","kind":"Talk","id":"Quest.Eloise.Q01.Talk01","instruction":"Talk to Louis.","targetNpcTag":"Character.NPC.Louis"},
                     {"class":"BP_Fetch01","kind":"FetchGeneral","id":"Quest.Eloise.Q01.Fetch01","instruction":"Find 10x Flour.","handInNpcTag":"Character.NPC.Eloise","items":[{"itemId":"ID_Common_Flour","qty":10}]}
-                ]}]}
+                ]}]},
+                {"tag":"Quest.Louis.Q02","slug":"gardons-gambit","name":"Gardon's Gambit","kind":"story","giverTag":"Character.NPC.Louis","giver":"Louis","requires":["Quest.Eloise.Q01"],"rewards":{},"stages":[]}
             ]"#,
         )
         .unwrap();
@@ -1882,6 +2020,18 @@ mod tests {
         assert_eq!(crate::db::price_text(flour).as_deref(), Some("3c"));
         let rye = db.record_by_path("/items/rye").expect("rye").1;
         assert_eq!(crate::db::price_text(rye).as_deref(), Some("1s 25c"));
+        // Apostrophe names use legacy-style slugs (progress keys and
+        // legacy map/icon paths depend on them), not HungerMine's.
+        let tongs = db
+            .record_by_path("/items/blacksmith-s-tongs")
+            .expect("tongs legacy slug")
+            .1;
+        assert_eq!(tongs.title, "Blacksmith's Tongs");
+        let gambit = db
+            .quests()
+            .find(|q| q.id == "gardon-s-gambit")
+            .expect("quest legacy slug");
+        assert_eq!(gambit.after.as_deref(), Some("a-warm-welcome"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1926,7 +2076,7 @@ fn build_gathering(ctx: &Ctx, gathering: &MineGathering) -> Vec<Record> {
         let Some(item) = ctx.item(&item_id) else {
             continue;
         };
-        let mut rec = base_record("gathering", item.slug.clone(), item.name.clone());
+        let mut rec = base_record("gathering", ctx.item_record_slug(&item.id), item.name.clone());
         rec.kind = Some("Gathering".to_string());
         rec.category = Some("/gathering".to_string());
         rec.rarity = item.rarity.as_deref().map(clean_rarity);

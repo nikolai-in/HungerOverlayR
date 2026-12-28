@@ -10,7 +10,12 @@ use super::{
 };
 
 pub fn accepted(score: f64, margin: f64) -> bool {
-    (score >= 0.93 && margin >= 0.05) || (score >= 0.85 && margin >= 0.15)
+    // Tuned on HungerStash.mp4 + HungerStash2.mp4 replay probes:
+    // the 0.85/margin>=0.10 arm recovers whole rows of correctly
+    // matched items whose runner-up is a near-identical sibling
+    // (e.g. Muriel's Box bags at score 0.90-0.92, margin 0.14;
+    // Silver Keys at 0.87/0.12-0.14), verified against crops.
+    (score >= 0.93 && margin >= 0.02) || (score >= 0.85 && margin >= 0.10)
 }
 
 fn cell_samples(frame: &Frame<'_>, c: Cell) -> Vec<f32> {
