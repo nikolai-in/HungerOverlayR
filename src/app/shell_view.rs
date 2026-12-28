@@ -648,18 +648,14 @@ impl App {
             ..rect
         };
         let pointer_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
-        // NOTE: intentionally NOT adopting the measured outer rect
-        // into shell_size_live here. The window auto-grows to wide
-        // content (detail rows), and feeding the measured size back
-        // as the next frame's def_size ratchets the panel wider
-        // every frame. shell_size_live changes only via the custom
-        // resize handles above; bounds are likewise only persisted
-        // when the measured size matches the intended def_size.
-        let size_matches_def = (content_rect.width as f32 - def_size.x).abs() <= 2.0
-            && (content_rect.height as f32 - def_size.y).abs() <= 2.0;
+        if !pointer_down && !loose {
+            let s = Vec2::new(content_rect.width as f32, content_rect.height as f32);
+            if s.x >= min_size.x && s.y >= min_size.y {
+                self.shell_size_live = Some(s);
+            }
+        }
         if self.prefs.bounds != Some(content_rect)
             && !pointer_down
-            && size_matches_def
             && self
                 .last_view_save
                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250))
