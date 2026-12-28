@@ -1192,17 +1192,16 @@ impl App {
         let collapsed = self.prefs.map_panel_collapsed;
         let panel_w = if collapsed { 52.0 } else { 300.0 } * fs;
         let content_rect = ui.max_rect();
-        // Full bleed: expand the map viewport over the content
-        // spacing gaps to the separator lines at top/left (and
-        // the window bottom), like the right side which runs
-        // under the floating panel. The top edge is the top
-        // bar's bottom (the scope rect itself starts at the
-        // window top, above the bar).
-        // Top panel outer bottom is at content top + 52*fs; its
-        // separator line sits 10*fs (outer margin) + ~1px above
-        // that. Bleed starts just below the line.
-        let bleed_top = approx_outer.min.y + 2.5 + 42.0 * fs + 1.0;
-        // Bottom flush with the frame stroke's inner edge
+        // Full bleed: the central panel starts right at the
+        // rail/top-bar separator lines, plus the 1px outer-margin
+        // reserve egui leaves for each line. Cover only that
+        // reserve so the map runs flush up to the lines at
+        // top/left (the lines themselves stay visible), and to
+        // the window bottom/right like the side running under
+        // the floating panel. (The pre-panel layout had 10px
+        // spacing gaps here; with Panels those constants would
+        // bleed the map ~10px into the rail and top bar.)
+        // Bottom/right flush with the frame stroke's inner edge
         // (approx_outer minus the 2.5px stroke): the map runs
         // right up to the bronze border. (Anchored to
         // approx_outer: the content scope's own max_rect bottom
@@ -1211,7 +1210,7 @@ impl App {
         // to the frame arc at the bottom-right corner (see
         // draw_map_contents), so it never pokes past the border.
         let bleed = Rect::from_min_max(
-            Pos2::new(content_rect.min.x - 10.0 * fs, bleed_top),
+            Pos2::new(content_rect.min.x - 1.0, content_rect.min.y - 1.0),
             Pos2::new(approx_outer.max.x - 2.5, approx_outer.max.y - 2.5),
         );
         let mut child = ui.new_child(
