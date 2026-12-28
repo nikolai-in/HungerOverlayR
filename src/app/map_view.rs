@@ -221,7 +221,7 @@ impl App {
                 }
                 self.draw_map_contents(
                     ui, texture, &entries, &entry_tex, map_w, map_h, rect, response, true,
-                    notch_corner,
+                    notch_corner, panel_inset,
                 );
             }
             None if image_path.as_deref().is_some_and(|path| {
@@ -878,13 +878,20 @@ impl App {
         response: Response,
         interactive: bool,
         notch_corner: bool,
+        panel_inset: f32,
     ) {
         let avail = viewport.size();
         let origin = viewport.min;
         let fit_scale = (avail.x / map_w).min(avail.y / map_h);
         let fit_size = Vec2::new(map_w * fit_scale, map_h * fit_scale);
         let pointer_pos = ui.ctx().input(|i| i.pointer.latest_pos());
-        let hovered = interactive && pointer_pos.is_some_and(|p| viewport.contains(p));
+        // Wheel zoom only outside the floating panel inset:
+        // scrolling the panel itself must not zoom the map
+        // (it reads the raw scroll delta, which the panel's
+        // ScrollArea also consumes).
+        let hovered = interactive
+            && pointer_pos
+                .is_some_and(|p| viewport.contains(p) && p.x < viewport.max.x - panel_inset);
         if !interactive {
             self.map.dragging = false;
         }
