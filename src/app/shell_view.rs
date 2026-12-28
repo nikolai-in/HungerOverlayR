@@ -10,6 +10,27 @@ fn radius(fs: f32, r: f32) -> u8 {
     (r * fs).round().clamp(0.0, 255.0) as u8
 }
 
+/// Standard Windows window-button glyphs drawn with lines:
+/// 0 = minimize (hide), anything else = close (X).
+fn win_glyph(painter: &egui::Painter, rect: Rect, kind: u8, fs: f32, color: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.5 * fs.max(0.6), color);
+    let g = 11.0 * fs;
+    match kind {
+        0 => {
+            painter.line_segment(
+                [Pos2::new(c.x - g * 0.5, c.y), Pos2::new(c.x + g * 0.5, c.y)],
+                s,
+            );
+        }
+        _ => {
+            let d = g * 0.55;
+            painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], s);
+            painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], s);
+        }
+    }
+}
+
 /// Design tokens (Penpot v1): rail/card surfaces and gold.
 const RAIL_BG: [f32; 4] = [0.059, 0.063, 0.075, 1.0]; // #0F1013
 const CARD_BG: [f32; 4] = [0.086, 0.094, 0.114, 1.0]; // #16181D
@@ -320,7 +341,12 @@ impl App {
             if loose {
                 self.map(ui, images);
             } else {
+                let mut rail_rect_cap: Option<Rect> = None;
                 ui.horizontal(|ui| {
+                    // Flush separators: no item spacing at the
+                    // rail/content boundary, so no board-color
+                    // sliver shows beside the painted line.
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     // The rail must allocate its space in the
                     // parent layout (a bare new_child would leave
                     // the cursor at x=0 and the content column
@@ -331,21 +357,50 @@ impl App {
                     // available_height(), whose placer feedback
                     // ratcheted the window +3px/frame).
                     let rail_h = def_size.y;
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(rail_w, rail_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_min_width(rail_w);
-                            self.rail_contents(ui, fs);
-                        },
+                    rail_rect_cap = Some(
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(rail_w, rail_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_width(rail_w);
+                                self.rail_contents(ui, fs);
+                            },
+                        )
+                        .response
+                        .rect,
                     );
-                    ui.separator();
                     ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         self.topbar(ui, clamped_pos);
-                        ui.separator();
                         self.shell_content(ui, images, egui_state);
                     });
                 });
+                // Flush separator lines painted exactly on the
+                // rail/content and topbar/content boundaries
+                // (no item-spacing sliver of board color beside
+                // them, unlike separator widgets).
+                if let Some(rail_rect) = rail_rect_cap {
+                    let painter = ui.painter().clone();
+                    let line_col = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                    let line = Stroke::new(1.0, line_col);
+                    let cx = rail_rect.max.x;
+                    painter.line_segment(
+                        [
+                            Pos2::new(cx, approx_outer.min.y + 1.5),
+                            Pos2::new(cx, approx_outer.max.y - 1.5),
+                        ],
+                        line,
+                    );
+                    if let Some(tb) = self.shell_topbar_rect {
+                        painter.line_segment(
+                            [
+                                Pos2::new(cx, tb.max.y),
+                                Pos2::new(approx_outer.max.x - 1.5, tb.max.y),
+                            ],
+                            line,
+                        );
+                    }
+                }
                 // Custom resize edges/corner, tracked manually
                 // from pointer events (egui's own resize is off,
                 // and widget drag capture loses to the ScrollAreas
@@ -444,7 +499,7 @@ impl App {
                     let in_field = self
                         .shell_field_rect
                         .is_some_and(|r| r.expand(4.0).contains(p));
-                    let in_segment = p.x >= o.max.x - 136.0 * fs && topbar_rect.contains(p);
+                    let in_segment = p.x >= o.max.x - 96.0 * fs && topbar_rect.contains(p);
                     rail_rect.contains(p) || (topbar_rect.contains(p) && !in_field && !in_segment)
                 };
                 if pressed && self.shell_resize_drag.is_none() {
@@ -592,7 +647,7 @@ impl App {
             self.nav_item(ui, rail_w - 24.0 * fs, fs, ViewKind::Settings, collapsed, None);
         });
         // footer: character card + collapse toggle, pinned to bottom
-        let footer_h = (if collapsed { 196.0 } else { 104.0 }) * fs;
+        let footer_h = (if collapsed { 148.0 } else { 104.0 }) * fs;
         let spare = (child.available_height() - footer_h).max(0.0);
         child.add_space(spare);
         self.rail_footer(child, fs, collapsed);
@@ -609,9 +664,8 @@ impl App {
     }
 
     fn rail_footer_inner(&mut self, ui: &mut Ui, fs: f32, collapsed: bool) {
-        // Collapse / hide buttons above the character card (a
-        // row when expanded, stacked when collapsed). Exit lives
-        // in the top bar's window-controls segment.
+        // Collapse button above the character card. Hide/exit
+        // live in the top bar's window buttons (minimize/close).
         let collapse_glyph = if collapsed { "\u{e5cc}" } else { "\u{e5cb}" };
         let collapse_tip = if collapsed { "Expand rail" } else { "Collapse rail" };
         if collapsed {
@@ -622,22 +676,12 @@ impl App {
                 }
             });
             ui.add_space(8.0 * fs);
-            ui.horizontal(|ui| {
-                if self.icon_button(ui, "\u{e8f5}", 36.0 * fs, false, "Hide overlay (Ctrl+Shift+H)") {
-                    self.set_ui_hidden(true);
-                }
-            });
-            ui.add_space(8.0 * fs);
         } else {
             ui.horizontal(|ui| {
                 ui.add_space(4.0 * fs);
                 if self.icon_button(ui, collapse_glyph, 36.0 * fs, false, collapse_tip) {
                     self.prefs.rail_collapsed = !collapsed;
                     self.save_prefs();
-                }
-                ui.add_space(8.0 * fs);
-                if self.icon_button(ui, "\u{e8f5}", 36.0 * fs, false, "Hide overlay (Ctrl+Shift+H)") {
-                    self.set_ui_hidden(true);
                 }
             });
             ui.add_space(8.0 * fs);
@@ -752,6 +796,7 @@ impl App {
         // expanded search field would otherwise win every press).
         let (rect, _drag_resp) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+        self.shell_topbar_rect = Some(rect);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -761,15 +806,24 @@ impl App {
         // the whole bar is the global search field: frameless
         // text with the search icon inside at the left (the
         // field's left margin reserves its space; the glyph is
-        // painted over). The bronze segment at the right edge
-        // carries the window controls (– hide, X exit). Thin
+        // painted over). Standard window buttons (minimize /
+        // maximize / close) sit at the right edge. Thin
         // strips above/below the field remain move-drag surface
         // (see draw_shell).
         child
             .painter()
             .rect_filled(rect, CornerRadius::ZERO, c32([0.086, 0.094, 0.114, 1.0]));
         child.add_space(16.0 * fs);
-        let seg_w = 132.0 * fs;
+        let seg_w = 92.0 * fs;
+        // Icon as a real layout widget before the (frameless)
+        // field, so it sits in line before the text — an
+        // overlaid glyph overlapped the placeholder start.
+        let icon_resp = child.label(
+            RichText::new("\u{ef7a}")
+                .size(18.0 * fs)
+                .color(c32([0.655, 0.671, 0.702, 1.0])),
+        );
+        child.add_space(8.0 * fs);
         let field_w = (child.available_width() - seg_w - 8.0 * fs).max(120.0 * fs);
         let resp = child.add(
             egui::TextEdit::singleline(&mut self.search_state.query)
@@ -778,70 +832,62 @@ impl App {
                 .desired_width(field_w)
                 .frame(egui::Frame::NONE)
                 .margin(Margin {
-                    left: (34.0 * fs) as i8,
+                    left: 2,
                     right: 6,
                     top: (7.0 * fs) as i8,
                     bottom: (7.0 * fs) as i8,
                 }),
         );
-        self.shell_field_rect = Some(resp.rect);
-        child.painter().text(
-            Pos2::new(resp.rect.min.x + 12.0 * fs, resp.rect.center().y),
-            Align2::LEFT_CENTER,
-            "\u{ef7a}",
-            FontId::new(18.0 * fs, FontFamily::Proportional),
-            c32([0.655, 0.671, 0.702, 1.0]),
-        );
-        // Window-controls segment (– hide / X exit) on bronze.
+        self.shell_field_rect = Some(Rect::from_min_max(
+            Pos2::new(icon_resp.rect.min.x, resp.rect.min.y),
+            resp.rect.max,
+        ));
+        // Standard Windows window buttons (minimize / close) at
+        // the top-right of the strip: transparent over the
+        // strip, light hover (red for close, like Windows; the
+        // close hover follows the window's rounded corner).
         let seg_rect = Rect::from_min_max(
             Pos2::new(rect.max.x - seg_w, rect.min.y),
             rect.max,
         );
         let painter = child.painter().clone();
-        painter.rect_filled(seg_rect, CornerRadius::ZERO, c32(PILL_BG));
-        painter.line_segment(
-            [seg_rect.min, Pos2::new(seg_rect.min.x, seg_rect.max.y)],
-            Stroke::new(1.0, c32(CARD_STROKE)),
-        );
         let half_w = seg_w * 0.5;
-        let minus_rect = Rect::from_min_max(
+        let min_rect = Rect::from_min_max(
             seg_rect.min,
             Pos2::new(seg_rect.min.x + half_w, seg_rect.max.y),
         );
-        let x_rect = Rect::from_min_max(
+        let close_rect = Rect::from_min_max(
             Pos2::new(seg_rect.min.x + half_w, seg_rect.min.y),
             seg_rect.max,
         );
-        let minus_resp = child.interact(minus_rect, child.auto_id_with("win-hide"), Sense::click());
-        let x_resp = child.interact(x_rect, child.auto_id_with("win-exit"), Sense::click());
-        if minus_resp.hovered() {
-            painter.rect_filled(minus_rect, CornerRadius::ZERO, c32([0.27, 0.21, 0.08, 1.0]));
+        let min_resp = child.interact(min_rect, child.auto_id_with("win-min"), Sense::click());
+        let close_resp = child.interact(close_rect, child.auto_id_with("win-close"), Sense::click());
+        if min_resp.hovered() {
+            painter.rect_filled(min_rect, CornerRadius::ZERO, c32([1.0, 1.0, 1.0, 0.12]));
         }
-        if x_resp.hovered() {
-            painter.rect_filled(x_rect, CornerRadius::ZERO, c32([0.27, 0.21, 0.08, 1.0]));
+        if close_resp.hovered() {
+            painter.rect_filled(
+                close_rect,
+                CornerRadius {
+                    nw: 0,
+                    ne: radius(fs, 10.0),
+                    sw: 0,
+                    se: 0,
+                },
+                c32([0.91, 0.12, 0.14, 1.0]),
+            );
         }
-        painter.text(
-            minus_rect.center(),
-            Align2::CENTER_CENTER,
-            "\u{2013}",
-            FontId::new(18.0 * fs, FontFamily::Proportional),
-            c32([0.92, 0.90, 0.82, 1.0]),
-        );
-        painter.text(
-            x_rect.center(),
-            Align2::CENTER_CENTER,
-            "\u{e5cd}",
-            FontId::new(19.0 * fs, FontFamily::Proportional),
-            c32([0.92, 0.90, 0.82, 1.0]),
-        );
-        let minus_clicked = minus_resp.clicked();
-        let x_clicked = x_resp.clicked();
-        minus_resp.on_hover_text("Hide overlay (Ctrl+Shift+H)");
-        x_resp.on_hover_text("Exit overlay");
-        if minus_clicked {
+        let glyph_col = c32([0.949, 0.949, 0.941, 1.0]);
+        win_glyph(&painter, min_rect, 0, fs, glyph_col);
+        win_glyph(&painter, close_rect, 2, fs, glyph_col);
+        let min_clicked = min_resp.clicked();
+        let close_clicked = close_resp.clicked();
+        min_resp.on_hover_text("Hide overlay (Ctrl+Shift+H)");
+        close_resp.on_hover_text("Exit overlay");
+        if min_clicked {
             self.set_ui_hidden(true);
         }
-        if x_clicked {
+        if close_clicked {
             self.quit_requested = true;
         }
     }
@@ -890,7 +936,9 @@ impl App {
         };
         let res_w = 470.0 * fs;
         ui.horizontal_top(|ui| {
-            ui.scope_builder(
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let scope_rect = ui
+                .scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(Rect::from_min_size(
                         ui.cursor().min,
@@ -1020,8 +1068,21 @@ impl App {
                         self.search_state.selected = Some(index);
                     }
                 },
-            );
-            ui.separator();
+            )
+            .response
+            .rect;
+            // Flush separator on the results/detail boundary
+            // (spacing is zeroed, so no board-color sliver).
+            if let Some(tb) = self.shell_topbar_rect {
+                let col = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(scope_rect.max.x, tb.max.y),
+                        Pos2::new(scope_rect.max.x, scope_rect.max.y),
+                    ],
+                    Stroke::new(1.0, col),
+                );
+            }
             // Detail column (fills the rest). ScrollArea content
             // inherits the parent layout, so force vertical here
             // (parent is horizontal_top).
