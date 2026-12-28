@@ -684,10 +684,33 @@ fn main() {
                         // Skip the clone when the generation says
                         // the presented frame is current.
                         if last_presented_generation != Some(generation) {
-                            if let Some(frame) = app.live_visible_frame() {
-                                if last_presented_marker_frame.as_ref() != Some(&frame) {
-                                    let hover = hovered_marker(&frame, dest, marker_size);
-                                    send = Some((frame, hover, Some(generation)));
+                            match app.live_visible_frame() {
+                                Some(frame) => {
+                                    if last_presented_marker_frame.as_ref() != Some(&frame) {
+                                        let hover = hovered_marker(&frame, dest, marker_size);
+                                        send = Some((frame, hover, Some(generation)));
+                                    }
+                                }
+                                None => {
+                                    // Frame cleared/suppressed/disabled:
+                                    // present an empty frame once so the
+                                    // surface clears. In borderless the
+                                    // window hides anyway; in exclusive
+                                    // mode it stays shown, so without
+                                    // this the last frame's markers would
+                                    // linger on screen indefinitely.
+                                    if let Some(prev) = &last_presented_marker_frame {
+                                        if !prev.badges.is_empty() || !prev.quests.is_empty() {
+                                            let mut empty = prev.clone();
+                                            empty.badges.clear();
+                                            empty.quests.clear();
+                                            send = Some((empty, None, Some(generation)));
+                                        } else {
+                                            last_presented_generation = Some(generation);
+                                        }
+                                    } else {
+                                        last_presented_generation = Some(generation);
+                                    }
                                 }
                             }
                         }
@@ -1163,6 +1186,12 @@ fn spawn_marker_worker(
                 ..
             } = full_output;
             let primitives = ctx.tessellate(shapes, 1.0);
+            // Clear first (like the canvas path): egui only emits a
+            // Clear primitive for layers explicitly cleared, and
+            // without this an empty frame would read back the
+            // previous frame's pixels (stale markers on a surface
+            // that stays visible in exclusive mode).
+            painter.clear([job.width, job.height], [0.0, 0.0, 0.0, 0.0]);
             painter.paint_and_update_textures(
                 [job.width, job.height],
                 1.0,
