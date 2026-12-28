@@ -399,12 +399,9 @@ fn main() {
                     app.toggle_markers_bind();
                 }
                 Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::SyncJournal)) => {
-                    // Sync runs on its own thread now; safe from here too.
-                    if app.ui_hidden() {
-                        app.set_ui_hidden(false);
-                    }
-                    visible = app.canvas_visible();
-                    window.set_visible(visible);
+                    // Sync runs on its own thread and completion is
+                    // polled from the tick, so it works while hidden:
+                    // don't pop the overlay out just to sync.
                     app.sync_journal();
                 }
                 Event::UserEvent(PlatformEvent::Hotkey(HotkeyEvent::ToggleItemPrices)) => {
