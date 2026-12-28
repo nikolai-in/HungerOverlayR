@@ -1062,18 +1062,39 @@ impl App {
                     } else {
                         text_disabled(
                             ui,
-                            format!("{} results — click to open, or press Enter", hits.len()),
+                            format!("{} results — click to open", hits.len()),
                         );
                     }
                     ui.add_space(6.0 * fs);
                     let ctx = ui.ctx().clone();
                     let mut chosen: Option<usize> = None;
-                    egui::ScrollArea::vertical()
+                    // Virtualised rows: only visible hits are
+                    // laid out/painted (uniform 64·fs rows).
+                    let row_h = 64.0 * fs;
+                    let stride = row_h + 10.0 * fs;
+                    let mut scroll_area = egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for index in &hits {
-                                let r = &db.records[*index];
-                                let selected = self.search_state.selected == Some(*index);
+                        .id_salt("search-results");
+                    if self.search_state.scroll_to_selected {
+                        self.search_state.scroll_to_selected = false;
+                        if let Some(pos) = self
+                            .search_state
+                            .selected
+                            .and_then(|sel| hits.iter().position(|h| *h == sel))
+                        {
+                            let offset =
+                                (pos as f32 * stride - (ui.available_height() - row_h) * 0.5)
+                                    .max(0.0);
+                            scroll_area = scroll_area.vertical_scroll_offset(offset);
+                        }
+                    }
+                    let prev_spacing_y = ui.spacing().item_spacing.y;
+                    ui.spacing_mut().item_spacing.y = 10.0 * fs;
+                    scroll_area.show_rows(ui, row_h, hits.len(), |ui, range| {
+                        for row in range {
+                            let index = hits[row];
+                            let r = &db.records[index];
+                            let selected = self.search_state.selected == Some(index);
                                 let (rect, resp) = ui.allocate_exact_size(
                                     Vec2::new(
                                         (ui.available_width() - 6.0 * fs).max(60.0),
@@ -1135,12 +1156,11 @@ impl App {
                                     c32([0.655, 0.671, 0.702, 1.0]),
                                 );
                                 if resp.clicked() {
-                                    chosen = Some(*index);
+                                    chosen = Some(index);
                                 }
-                                ui.add_space(10.0 * fs);
-                            }
-                            text_disabled(ui, "↑↓ move · Enter open · Esc back to results");
-                        });
+                        }
+                    });
+                    ui.spacing_mut().item_spacing.y = prev_spacing_y;
                     if let Some(index) = chosen {
                         self.search_state.selected = Some(index);
                     }

@@ -196,8 +196,16 @@ impl App {
                     let dupes = self.learn.learned_duplicate_count();
                     if dupes > 0 {
                         let resp = small_btn(ui, format!("Clean up {dupes} duplicates##teach-dedup"));
-                        if resp.clone().clicked() && self.learn.dedup_learned() > 0 {
-                            self.live.reload_index();
+                        if resp.clone().clicked() {
+                            self.confirm = Some(ConfirmRequest {
+                                title: "Clean up duplicate learned icons?".to_string(),
+                                body: format!(
+                                    "{dupes} duplicate learned crop(s) will be deleted, \
+                                     keeping the most typical crop per item. This can't be undone."
+                                ),
+                                confirm_label: "Clean up".to_string(),
+                                action: ConfirmAction::DedupLearned,
+                            });
                         }
                         resp.on_hover_text(
                             "Removes duplicate learned crops of the same item (highlight/cursor/shifted variants), keeping the most typical one per item.",
@@ -225,9 +233,17 @@ impl App {
                                 .unwrap_or_else(|| p.clone()),
                             _ => item_path.clone().unwrap_or_else(|| file.clone()),
                         };
-                        ui.label(title);
-                        if small_btn(ui, "Forget").clicked() && self.learn.unlearn(file).is_ok() {
-                            self.live.reload_index();
+                        ui.label(title.clone());
+                        if small_btn(ui, "Forget").clicked() {
+                            self.confirm = Some(ConfirmRequest {
+                                title: "Forget this taught icon?".to_string(),
+                                body: format!(
+                                    "“{title}” will be removed from the learned icons \
+                                     and the matcher will reload. This can't be undone."
+                                ),
+                                confirm_label: "Forget".to_string(),
+                                action: ConfirmAction::ForgetLearned(file.clone()),
+                            });
                         }
                     });
                 }

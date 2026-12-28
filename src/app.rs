@@ -860,6 +860,33 @@ struct SearchState {
     query: String,
     active_section: Option<String>,
     selected: Option<usize>,
+    /// Set when the selection was made outside the results list
+    /// (Keep/Quests "open"): the list scrolls to the selected row
+    /// once (via `vertical_scroll_offset`, since `show_rows` does
+    /// not render off-screen rows for `scroll_to_me` to act on).
+    scroll_to_selected: bool,
+}
+
+/// A destructive action awaiting confirmation in the modal dialog.
+#[derive(Clone)]
+enum ConfirmAction {
+    /// Forget a taught icon crop (deletes the learned file).
+    ForgetLearned(String),
+    /// Delete duplicate learned crops (keeps one per item).
+    DedupLearned,
+    /// Delete the user preset at this index in `map.presets`.
+    DeletePreset(usize),
+    /// Remove the pin at this index in `prefs.map_pins`.
+    RemovePin(usize),
+}
+
+/// Pending confirmation modal (see `App::draw_confirm`).
+#[derive(Clone)]
+struct ConfirmRequest {
+    title: String,
+    body: String,
+    confirm_label: String,
+    action: ConfirmAction,
 }
 
 /// Teach-view state: filter text and inbox selection. (The
@@ -967,8 +994,6 @@ struct MapState {
     preset_status: Option<String>,
     zoom: f32,
     pan: [f32; 2],
-    /// Accumulated clock for the map-loading spinner animation.
-    spinner_t: f32,
     /// Map viewport drag in progress (pan continues outside the
     /// viewport once started inside it).
     dragging: bool,
@@ -987,7 +1012,6 @@ impl Default for MapState {
             preset_status: None,
             zoom: 1.0,
             pan: [0.0, 0.0],
-            spinner_t: 0.0,
             dragging: false,
         }
     }
@@ -1026,6 +1050,8 @@ pub struct App {
     progress: DecodedProgress,
     prefs: NativePrefs,
     search_state: SearchState,
+    /// Pending destructive-action confirmation modal, if any.
+    confirm: Option<ConfirmRequest>,
     keep_query: String,
     keep_tab: KeepTab,
     keep_hide_complete: bool,
@@ -1174,6 +1200,7 @@ impl App {
             progress: merged,
             prefs,
             search_state: SearchState::default(),
+            confirm: None,
             keep_query: String::new(),
             keep_tab: KeepTab::All,
             keep_hide_complete: false,
@@ -2046,6 +2073,97 @@ impl App {
     /// inside the single fullscreen OS window. Positions/sizes
     /// persist per view (launcher uses the legacy panel bounds).
     /// Polls live in the event loop (AboutToWait), not here.
+    /// Render the pending confirmation modal (if any) on top of
+    /// everything. Shown every frame while `self.confirm` is set;
+    /// backdrop click / Esc cancels, the confirm button runs the
+    /// deferred destructive action (`perform_confirm`).
+    fn draw_confirm(&mut self, ctx: &egui::Context) {
+        if self.ui_hidden {
+            return;
+        }
+        let Some(req) = self.confirm.clone() else {
+            return;
+        };
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+        let theme = self.theme();
+        let frame = egui::Frame::new()
+            .fill(c32([0.086, 0.094, 0.114, 1.0]))
+            .stroke(egui::Stroke::new(1.0, c32(theme.border)))
+            .corner_radius(egui::CornerRadius::same((12.0 * fs).round() as u8))
+            .inner_margin(egui::Margin::symmetric(
+                (16.0 * fs) as i8,
+                (12.0 * fs) as i8,
+            ));
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let resp = egui::Modal::new(egui::Id::unique("confirm-dialog"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_max_width(340.0 * fs);
+                ui.label(
+                    egui::RichText::new(&req.title)
+                        .size(15.0 * fs)
+                        .strong()
+                        .color(c32([0.949, 0.949, 0.941, 1.0])),
+                );
+                ui.add_space(6.0 * fs);
+                ui.label(&req.body);
+                ui.add_space(12.0 * fs);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let confirm_btn = egui::Button::new(
+                        egui::RichText::new(&req.confirm_label).color(c32([1.0, 0.55, 0.45, 1.0])),
+                    );
+                    if ui.add(confirm_btn).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.confirm = None;
+            self.perform_confirm(req.action);
+        } else if cancelled || resp.should_close() {
+            self.confirm = None;
+        }
+    }
+
+    /// Run a confirmed destructive action deferred via `confirm`.
+    fn perform_confirm(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::ForgetLearned(file) => {
+                if self.learn.unlearn(&file).is_ok() {
+                    self.live.reload_index();
+                }
+            }
+            ConfirmAction::DedupLearned => {
+                if self.learn.dedup_learned() > 0 {
+                    self.live.reload_index();
+                }
+            }
+            ConfirmAction::DeletePreset(idx) => {
+                if let Some(list) = &mut self.map.presets {
+                    if idx < list.len() {
+                        let removed = list.remove(idx);
+                        self.map.preset_status =
+                            Some(format!("Deleted preset '{}'.", removed.name));
+                    }
+                }
+                if let Some(list) = &self.map.presets {
+                    save_map_presets(&self.data_dir, list);
+                }
+            }
+            ConfirmAction::RemovePin(idx) => {
+                if idx < self.prefs.map_pins.len() {
+                    self.prefs.map_pins.remove(idx);
+                    self.live_badges_dirty = true;
+                    self.save_prefs();
+                }
+            }
+        }
+    }
+
     pub fn draw_canvas(
         &mut self,
         ctx: &egui::Context,
@@ -2083,6 +2201,7 @@ impl App {
         // interface; it hides itself while the overlay is hidden
         // (except the loose quick-map picture).
         self.draw_shell(ctx, images, egui_state, canvas_alpha);
+        self.draw_confirm(ctx);
     }
 
     /// Whether the physical screen point is inside any drawn

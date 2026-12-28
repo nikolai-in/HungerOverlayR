@@ -137,6 +137,8 @@ impl App {
         }
         if let Some(index) = selected {
             self.search_state.selected = Some(index);
+            // Bring the selected row into view in the results list.
+            self.search_state.scroll_to_selected = true;
             // Detail lives in Search's right column now.
             self.set_single_view(ViewKind::Search);
         }

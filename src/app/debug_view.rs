@@ -506,6 +506,7 @@ impl App {
                     egui::ScrollArea::vertical()
                         .max_height(180.0)
                         .auto_shrink([false, false])
+                        .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for line in &lines {
                                 text_disabled(ui, line.as_str());

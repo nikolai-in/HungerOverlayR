@@ -241,25 +241,21 @@ impl App {
                 }
             }) =>
             {
-                // Loading spinner: eight dots pulsing around a circle,
-                // with a label beneath. Centered on the visible
-                // area (the floating panel covers the right inset).
+                // Built-in spinner with a label beneath, centred
+                // on the visible area (the floating panel covers
+                // the right inset). Loose (quick-mode) map: the
+                // transparent background lets only the
+                // spinner/label show through.
                 let (_, rect) = ui.allocate_space(avail);
                 let center = Pos2::new(rect.center().x - panel_inset * 0.5, rect.center().y);
                 let radius = 13.0 * fs;
-                let dt = ui.ctx().input(|i| i.predicted_dt);
-                self.map.spinner_t += dt;
-                let t = self.map.spinner_t;
-                // Loose (quick-mode) map: transparent background so
-                // only the spinner/label show through.
+                egui::Spinner::new()
+                    .color(c32([0.85, 0.85, 0.85, 1.0]))
+                    .paint_at(
+                        ui,
+                        Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
+                    );
                 let painter = ui.painter().clone();
-                for i in 0..8 {
-                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                    let pulse = 0.5 + 0.5 * (t * 4.0 - a).cos();
-                    let alpha = 0.15 + 0.85 * pulse;
-                    let p = Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius);
-                    painter.circle_filled(p, 2.4 * fs, c32([0.85, 0.85, 0.85, alpha]));
-                }
                 let body = body_font_size(ui);
                 painter.text(
                     Pos2::new(center.x, center.y + radius + 8.0),
@@ -410,9 +406,17 @@ impl App {
                     pins.len()
                 );
                 ui.horizontal(|ui| {
-                    if small_btn(ui, &label).clicked() {
+                    let resp = small_btn(ui, &label);
+                    if resp.clone().clicked() {
                         action = Some(PresetAction::Toggle(pins.clone()));
                     }
+                    resp.context_menu(|ui| {
+                        let toggle = if active { "Turn off" } else { "Turn on" };
+                        if ui.button(toggle).clicked() {
+                            action = Some(PresetAction::Toggle(pins.clone()));
+                            ui.close();
+                        }
+                    });
                     text_disabled(ui, if active { "on" } else { "off" });
                 });
             }
@@ -456,8 +460,25 @@ impl App {
                                 if resp.clone().clicked() {
                                     action = Some(PresetAction::Toggle(preset.pins.clone()));
                                 }
+                                let preset_name_resp = resp.clone();
+                                resp.context_menu(|ui| {
+                                    let toggle = if active { "Turn off" } else { "Turn on" };
+                                    if ui.button(toggle).clicked() {
+                                        action = Some(PresetAction::Toggle(preset.pins.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy JSON").clicked() {
+                                        action = Some(PresetAction::Copy((*preset).clone()));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Delete…").clicked() {
+                                        action = Some(PresetAction::Delete(*idx));
+                                        ui.close();
+                                    }
+                                });
                                 if shown != preset.name {
-                                    resp.on_hover_text(preset.name.as_str());
+                                    preset_name_resp.on_hover_text(preset.name.as_str());
                                 }
                                 let copy_resp = small_btn(ui, format!("⧉##preset-copy-{idx}"));
                                 if copy_resp.clone().clicked() {
@@ -465,9 +486,11 @@ impl App {
                                 }
                                 copy_resp
                                     .on_hover_text("Copy preset JSON to clipboard (shareable).");
-                                if small_btn(ui, format!("✕##preset-del-{idx}")).clicked() {
+                                let del_resp = small_btn(ui, format!("✕##preset-del-{idx}"));
+                                if del_resp.clone().clicked() {
                                     action = Some(PresetAction::Delete(*idx));
                                 }
+                                del_resp.on_hover_text("Delete preset…");
                             });
                         }
                     });
@@ -501,16 +524,21 @@ impl App {
             match action {
                 Some(PresetAction::Toggle(pins)) => self.toggle_pin_group(&pins),
                 Some(PresetAction::Delete(idx)) => {
-                    if let Some(list) = &mut self.map.presets {
-                        if idx < list.len() {
-                            let removed = list.remove(idx);
-                            self.map.preset_status =
-                                Some(format!("Deleted preset '{}'.", removed.name));
-                        }
-                    }
-                    if let Some(list) = &self.map.presets {
-                        save_map_presets(&self.data_dir, list);
-                    }
+                    let name = self
+                        .map
+                        .presets
+                        .as_ref()
+                        .and_then(|list| list.get(idx))
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default();
+                    self.confirm = Some(ConfirmRequest {
+                        title: "Delete this preset?".to_string(),
+                        body: format!(
+                            "Preset “{name}” will be deleted. Your current pins are not affected."
+                        ),
+                        confirm_label: "Delete".to_string(),
+                        action: ConfirmAction::DeletePreset(idx),
+                    });
                 }
                 Some(PresetAction::ExportAll) => {
                     let n = user_presets.len();
@@ -602,14 +630,22 @@ impl App {
             self.save_prefs();
         }
         let mut marker_size = self.prefs.marker_size.clamp(0.5, 2.5);
-        if ui
-            .add(
-                egui::Slider::new(&mut marker_size, 0.5..=2.5)
-                    .text("Marker size")
-                    .custom_formatter(|v, _| format!("{v:.1}")),
-            )
-            .changed()
-        {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed = ui
+                .add(
+                    egui::Slider::new(&mut marker_size, 0.5..=2.5)
+                        .text("Marker size")
+                        .custom_formatter(|v, _| format!("{v:.1}")),
+                )
+                .changed();
+            let before = marker_size;
+            egui::reset_button_with(ui, &mut marker_size, "Reset", 1.0);
+            if marker_size != before {
+                changed = true;
+            }
+        });
+        if changed {
             self.prefs.marker_size = snap_to(marker_size, 0.1);
             self.save_prefs();
         }
@@ -673,6 +709,7 @@ impl App {
         // containers from the marker data). Mutations apply after the
         // markers borrow ends.
         let mut remove_idx: Option<usize> = None;
+        let mut remove_label = String::new();
         let mut add_pin: Option<String> = None;
         if let Some(markers) = &self.map.markers {
             for (idx, pin) in self.prefs.map_pins.iter().enumerate() {
@@ -681,15 +718,25 @@ impl App {
                         crate::quest_markers::pin_spots(markers, &self.map.selected, pin, 0.0)
                             .len();
                     ui.horizontal(|ui| {
-                        if small_btn(ui, format!("✕##pin-remove-{idx}")).clicked() {
+                        let remove_resp = small_btn(ui, format!("✕##pin-remove-{idx}"));
+                        if remove_resp.clone().clicked() {
                             remove_idx = Some(idx);
+                            remove_label = info.label.clone();
                         }
+                        remove_resp.on_hover_text("Remove pin…");
                         ui.label(RichText::new("●").color(c32([0.96, 0.79, 0.4, 1.0])));
-                        if spots > 0 {
-                            ui.label(format!("{} ({spots})", info.label));
+                        let label_resp = if spots > 0 {
+                            ui.label(format!("{} ({spots})", info.label))
                         } else {
-                            ui.label(&info.label);
-                        }
+                            ui.label(&info.label)
+                        };
+                        label_resp.context_menu(|ui| {
+                            if ui.button("Remove pin…").clicked() {
+                                remove_idx = Some(idx);
+                                remove_label = info.label.clone();
+                                ui.close();
+                            }
+                        });
                     });
                 }
             }
@@ -746,11 +793,15 @@ impl App {
             }
         }
         if let Some(idx) = remove_idx {
-            if idx < self.prefs.map_pins.len() {
-                self.prefs.map_pins.remove(idx);
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
+            self.confirm = Some(ConfirmRequest {
+                title: "Remove this pin?".to_string(),
+                body: format!(
+                    "“{remove_label}” will be removed from your map pins. \
+                     You can re-add it with the search below."
+                ),
+                confirm_label: "Remove".to_string(),
+                action: ConfirmAction::RemovePin(idx),
+            });
         }
         if let Some(pin) = add_pin {
             if !self.prefs.map_pins.contains(&pin) {

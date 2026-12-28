@@ -11,21 +11,39 @@ impl App {
     /// Pinned-opacity slider (shared by Panel & display and the Quick map section).
     pub(super) fn pinned_opacity_control(&mut self, ui: &mut Ui, id_suffix: &str) {
         let mut pinned_opacity = self.prefs.pinned_opacity.clamp(0.05, 1.0);
-        let resp = ui.add(
-            egui::Slider::new(&mut pinned_opacity, 0.05..=1.0)
-                .text(format!(
-                    "Pinned opacity (when hidden){}",
-                    id_suffix.split("##").next().unwrap_or("")
-                ))
-                .custom_formatter(|v, _| format!("{v:.2}")),
-        );
-        if resp.changed() {
+        let mut slider_resp = None;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::Slider::new(&mut pinned_opacity, 0.05..=1.0)
+                    .text(format!(
+                        "Pinned opacity (when hidden){}",
+                        id_suffix.split("##").next().unwrap_or("")
+                    ))
+                    .custom_formatter(|v, _| format!("{v:.2}")),
+            );
+            changed = resp.changed();
+            let before = pinned_opacity;
+            egui::reset_button_with(
+                ui,
+                &mut pinned_opacity,
+                "Reset",
+                0.72,
+            );
+            if pinned_opacity != before {
+                changed = true;
+            }
+            slider_resp = Some(resp);
+        });
+        if changed {
             self.prefs.pinned_opacity = snap_to(pinned_opacity, 0.05);
             self.save_prefs();
         }
-        resp.on_hover_text(
-            "Opacity used by pinned windows while the overlay is hidden. Pinned windows are click-through while hidden; show the overlay again to interact with them.",
-        );
+        if let Some(resp) = slider_resp {
+            resp.on_hover_text(
+                "Opacity used by pinned windows while the overlay is hidden. Pinned windows are click-through while hidden; show the overlay again to interact with them.",
+            );
+        }
     }
 
     /// Quick-map controls: key mode + opacity (shared by the
@@ -67,17 +85,30 @@ impl App {
         }
         text_disabled(ui, "Quick map key: set it in the Key binds section.");
         let mut quick_opacity = self.prefs.quick_map_opacity.clamp(0.05, 1.0);
-        if ui
-            .add(
-                egui::Slider::new(&mut quick_opacity, 0.05..=1.0)
-                    .text(format!(
-                        "Quick map opacity{}",
-                        id_suffix.split("##").next().unwrap_or("")
-                    ))
-                    .custom_formatter(|v, _| format!("{v:.2}")),
-            )
-            .changed()
-        {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed = ui
+                .add(
+                    egui::Slider::new(&mut quick_opacity, 0.05..=1.0)
+                        .text(format!(
+                            "Quick map opacity{}",
+                            id_suffix.split("##").next().unwrap_or("")
+                        ))
+                        .custom_formatter(|v, _| format!("{v:.2}")),
+                )
+                .changed();
+            let before = quick_opacity;
+            egui::reset_button_with(
+                ui,
+                &mut quick_opacity,
+                "Reset",
+                default_quick_map_opacity(),
+            );
+            if quick_opacity != before {
+                changed = true;
+            }
+        });
+        if changed {
             self.prefs.quick_map_opacity = snap_to(quick_opacity, 0.05);
             self.live_badges_dirty = true;
             self.save_prefs();
@@ -228,7 +259,10 @@ impl App {
                 .clone();
             match &state {
                 UpdateUiState::Checking => {
-                    text_disabled(ui, "Checking for updates...");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        text_disabled(ui, "Checking for updates...");
+                    });
                 }
                 UpdateUiState::UpToDate => {
                     text_disabled(ui, "You're up to date.");
@@ -241,7 +275,10 @@ impl App {
                     ui.label(format!("Update available: v{}{size}", offer.version));
                 }
                 UpdateUiState::Downloading => {
-                    text_disabled(ui, "Downloading update...");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        text_disabled(ui, "Downloading update...");
+                    });
                 }
                 UpdateUiState::Ready { .. } => {
                     text_disabled(ui, "Update downloaded and verified.");
@@ -300,29 +337,50 @@ impl App {
 
     fn settings_markers(&mut self, ui: &mut Ui, images: &mut UiImages) {
         let mut chance_pct = self.prefs.min_chance * 100.0;
-        let resp = ui.add(
-            egui::Slider::new(&mut chance_pct, 0.0..=50.0)
-                .text("Drop chance filter (%)")
-                .custom_formatter(|v, _| format!("{v:.0}")),
-        );
-        if resp.changed() {
+        let mut slider_resp = None;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::Slider::new(&mut chance_pct, 0.0..=50.0)
+                    .text("Drop chance filter (%)")
+                    .custom_formatter(|v, _| format!("{v:.0}")),
+            );
+            changed = resp.changed();
+            let before = chance_pct;
+            egui::reset_button_with(ui, &mut chance_pct, "Reset", 10.0);
+            if chance_pct != before {
+                changed = true;
+            }
+            slider_resp = Some(resp);
+        });
+        if changed {
             self.prefs.min_chance =
                 (snap_to(chance_pct as f32, 1.0) as f64 / 100.0).clamp(0.0, 0.5);
             self.live_badges_dirty = true;
             self.save_prefs();
         }
-        resp.on_hover_text(
-            "Quest markers below this chance are hidden; items you pin explicitly always show.",
-        );
+        if let Some(resp) = slider_resp {
+            resp.on_hover_text(
+                "Quest markers below this chance are hidden; items you pin explicitly always show.",
+            );
+        }
         let mut marker_opacity = self.prefs.marker_opacity.clamp(0.2, 1.0);
-        if ui
-            .add(
-                egui::Slider::new(&mut marker_opacity, 0.2..=1.0)
-                    .text("Map marker opacity")
-                    .custom_formatter(|v, _| format!("{v:.2}")),
-            )
-            .changed()
-        {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed = ui
+                .add(
+                    egui::Slider::new(&mut marker_opacity, 0.2..=1.0)
+                        .text("Map marker opacity")
+                        .custom_formatter(|v, _| format!("{v:.2}")),
+                )
+                .changed();
+            let before = marker_opacity;
+            egui::reset_button_with(ui, &mut marker_opacity, "Reset", 1.0);
+            if marker_opacity != before {
+                changed = true;
+            }
+        });
+        if changed {
             self.prefs.marker_opacity = snap_to(marker_opacity, 0.05);
             self.live_badges_dirty = true;
             self.save_prefs();
@@ -486,18 +544,30 @@ impl App {
             crate::data_dir::appdata_data_dir().display()
         ));
         match &dl_state {
-            DataDownloadUiState::Running { downloaded, total } => {
-                let text = match total {
-                    Some(t) if *t > 0 => format!(
-                        "Downloading… {:.1} / {:.1} MB ({}%)",
-                        *downloaded as f64 / 1_000_000.0,
-                        *t as f64 / 1_000_000.0,
-                        (*downloaded as f64 / *t as f64 * 100.0).min(100.0) as u64,
-                    ),
-                    _ => format!("Downloading… {:.1} MB", *downloaded as f64 / 1_000_000.0),
-                };
-                text_disabled(ui, text);
-            }
+            DataDownloadUiState::Running { downloaded, total } => match total {
+                Some(t) if *t > 0 => {
+                    let frac = (*downloaded as f32 / *t as f32).clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(ui.available_width().max(60.0))
+                            .text(format!(
+                                "{:.1} / {:.1} MB",
+                                *downloaded as f64 / 1_000_000.0,
+                                *t as f64 / 1_000_000.0,
+                            ))
+                            .show_percentage(),
+                    );
+                }
+                _ => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        text_disabled(
+                            ui,
+                            format!("Downloading… {:.1} MB", *downloaded as f64 / 1_000_000.0),
+                        );
+                    });
+                }
+            },
             DataDownloadUiState::Failed(e) => {
                 text_colored(ui, [1.0, 0.55, 0.32, 1.0], e.as_str());
             }
@@ -523,14 +593,22 @@ impl App {
         });
         ui.add_space(6.0);
         let mut opacity = self.prefs.opacity.clamp(0.3, 1.0);
-        if ui
-            .add(
-                egui::Slider::new(&mut opacity, 0.3..=1.0)
-                    .text("Opacity")
-                    .custom_formatter(|v, _| format!("{v:.2}")),
-            )
-            .changed()
-        {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed = ui
+                .add(
+                    egui::Slider::new(&mut opacity, 0.3..=1.0)
+                        .text("Opacity")
+                        .custom_formatter(|v, _| format!("{v:.2}")),
+                )
+                .changed();
+            let before = opacity;
+            egui::reset_button_with(ui, &mut opacity, "Reset", 1.0);
+            if opacity != before {
+                changed = true;
+            }
+        });
+        if changed {
             self.set_opacity_from_ui(snap_to(opacity, 0.05));
         }
         self.pinned_opacity_control(ui, "");
@@ -545,14 +623,22 @@ impl App {
             self.save_prefs();
         }
         let mut font_scale = self.prefs.font_scale.clamp(0.75, 1.75);
-        if ui
-            .add(
-                egui::Slider::new(&mut font_scale, 0.75..=1.75)
-                    .text("Font size")
-                    .custom_formatter(|v, _| format!("{v:.2}")),
-            )
-            .changed()
-        {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed = ui
+                .add(
+                    egui::Slider::new(&mut font_scale, 0.75..=1.75)
+                        .text("Font size")
+                        .custom_formatter(|v, _| format!("{v:.2}")),
+                )
+                .changed();
+            let before = font_scale;
+            egui::reset_button_with(ui, &mut font_scale, "Reset", 1.0);
+            if font_scale != before {
+                changed = true;
+            }
+        });
+        if changed {
             self.set_font_scale(snap_to(font_scale, 0.05));
         }
         {
