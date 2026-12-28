@@ -84,54 +84,26 @@ impl App {
         }
     }
 
-    pub(super) fn settings(&mut self, ui: &mut Ui, images: &mut UiImages) {
-        // The window auto-fits its height (capped in view_window);
-        // this scroll area fills whatever height that leaves.
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::CollapsingHeader::new("Interface")
-                    .default_open(true)
-                    .show(ui, |ui| self.settings_interface(ui, true));
-                egui::CollapsingHeader::new("Updates")
-                    .default_open(true)
-                    .show(ui, |ui| self.settings_updates(ui));
-                egui::CollapsingHeader::new("Quick map")
-                    .default_open(true)
-                    .show(ui, |ui| self.settings_quickmap(ui));
-                egui::CollapsingHeader::new("In-game markers")
-                    .default_open(true)
-                    .show(ui, |ui| self.settings_markers(ui, images));
-                egui::CollapsingHeader::new("Game data")
-                    .default_open(true)
-                    .show(ui, |ui| self.settings_gamedata(ui));
-                egui::CollapsingHeader::new("Panel & display")
-                    .default_open(true)
-                    .show(ui, |ui| self.settings_panel(ui));
-                self.key_binds_section(ui);
-                egui::CollapsingHeader::new("Game window & data").show(ui, |ui| {
-                    self.settings_gamewindow(ui);
-                });
-                egui::CollapsingHeader::new("Game configuration (read-only)").show(ui, |ui| {
-                    self.settings_gameconfig(ui);
-                });
-            });
-    }
-
     /// Single-pane Settings: section nav on the left, one
     /// section's content on the right.
     pub(super) fn settings_single(&mut self, ui: &mut Ui, images: &mut UiImages) {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let sections: [(&str, &str, &str, &str); 7] = [
-            ("interface", "\u{e250}", "Interface", "Pick how the overlay is laid out. You can switch any time — views, pins and stock are shared."),
             ("updates", "\u{f090}", "Updates", "Version and update checks."),
             ("quickmap", "\u{ec1c}", "Quick map", "Hold or toggle a key to peek at a large map over the game."),
             ("markers", "\u{e55c}", "Markers", "In-game item badges and map markers."),
             ("gamedata", "\u{f20e}", "Game data", "Catalog data folder, character and game window."),
             ("panel", "\u{e40a}", "Panel and display", "Opacity, font size, accent and frame rate."),
             ("keybinds", "\u{e312}", "Key binds", "Global shortcuts, editable."),
+            ("debug", "\u{e868}", "Debug", "Live pipeline status, capture and recognition diagnostics."),
         ];
-        let current = self.prefs.settings_section.clone();
+        // Unknown stored sections (e.g. the removed Interface
+        // section) fall back to the first section.
+        let current = if sections.iter().any(|(k, _, _, _)| *k == self.prefs.settings_section) {
+            self.prefs.settings_section.clone()
+        } else {
+            sections[0].0.to_string()
+        };
         ui.horizontal_top(|ui| {
             ui.scope_builder(
                 egui::UiBuilder::new()
@@ -158,11 +130,6 @@ impl App {
                             self.save_prefs();
                         }
                     }
-                    ui.add_space(10.0 * fs);
-                    text_disabled(
-                        ui,
-                        "Section nav replaces the endless scroll. Every setting lives in exactly one section.",
-                    );
                 },
             );
             ui.separator();
@@ -174,17 +141,11 @@ impl App {
                     ui.vertical(|ui| {
                         let section = sections
                             .iter()
-                            .find(|(k, _, _, _)| *k == self.prefs.settings_section)
+                            .find(|(k, _, _, _)| *k == current)
                             .unwrap_or(&sections[0]);
-                        ui.label(
-                            RichText::new(section.2)
-                                .size(17.0 * fs)
-                                .color(c32([0.949, 0.949, 0.941, 1.0])),
-                        );
                         text_disabled(ui, section.3);
                         ui.add_space(8.0 * fs);
                         match section.0 {
-                            "interface" => self.settings_interface(ui, false),
                             "updates" => self.settings_updates(ui),
                             "quickmap" => self.settings_quickmap(ui),
                             "markers" => self.settings_markers(ui, images),
@@ -199,180 +160,11 @@ impl App {
                             }
                             "panel" => self.settings_panel(ui),
                             "keybinds" => self.key_binds_section(ui),
-                            _ => self.settings_interface(ui, false),
+                            "debug" => self.debug(ui, images),
+                            _ => self.settings_updates(ui),
                         }
                     });
                 });
-        });
-    }
-
-    /// Interface section: layout mode cards (the one place the
-    /// mode switch lives) + the defaults everyone uses.
-    fn settings_interface(&mut self, ui: &mut Ui, intro: bool) {
-        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
-        if intro {
-            text_disabled(
-                ui,
-                "Pick how the overlay is laid out. You can switch any time — views, pins and stock are shared.",
-            );
-            ui.add_space(6.0 * fs);
-        }
-        let modes: [(&str, &str, &str, &str); 2] = [
-            (
-                "single",
-                "Single pane",
-                "Recommended default. One window with a nav rail — Search, Quests, Keep, Map, Teach, Settings and Debug swap inside the same shell.",
-                "\u{e9b0}",
-            ),
-            (
-                "multi",
-                "Multi-window",
-                "Floating windows like before: pin windows while hidden, loose quick-map picture, per-window opacity. For power users.",
-                "\u{e89e}",
-            ),
-        ];
-        let mut chosen: Option<&str> = None;
-        ui.horizontal(|ui| {
-            for (key, title, desc, glyph) in modes {
-                let selected = self.prefs.interface_mode == key;
-                let frame = Frame::new()
-                    .fill(if selected {
-                        c32([0.20, 0.153, 0.059, 1.0])
-                    } else {
-                        c32([0.086, 0.094, 0.114, 1.0])
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if selected {
-                            c32([0.89, 0.714, 0.333, 1.0])
-                        } else {
-                            c32([0.149, 0.157, 0.180, 1.0])
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(
-                        (12.0 * fs) as i8,
-                        (10.0 * fs) as i8,
-                    ));
-                // Frame content inherits the parent layout (the
-                // cards row is horizontal), so force vertical
-                // stacking inside the card.
-                let resp = frame.show(ui, |ui| {
-                    ui.set_width(300.0 * fs);
-                    ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if selected { "●" } else { "○" })
-                                .size(15.0 * fs)
-                                .color(if selected {
-                                    c32([0.89, 0.714, 0.333, 1.0])
-                                } else {
-                                    c32([0.655, 0.671, 0.702, 1.0])
-                                }),
-                        );
-                        ui.label(
-                            RichText::new(title)
-                                .size(14.0 * fs)
-                                .color(c32([0.949, 0.949, 0.941, 1.0])),
-                        );
-                        ui.label(
-                            RichText::new(glyph)
-                                .size(20.0 * fs)
-                                .color(c32([0.89, 0.714, 0.333, 1.0])),
-                        );
-                    });
-                    text_disabled(ui, desc);
-                    });
-                });
-                let click = ui.interact(
-                    resp.response.rect,
-                    ui.auto_id_with(format!("mode-card-{key}")),
-                    Sense::click(),
-                );
-                if click.clicked() {
-                    chosen = Some(key);
-                }
-                ui.add_space(10.0 * fs);
-            }
-        });
-        if let Some(mode) = chosen {
-            self.set_interface_mode(mode);
-        }
-        ui.add_space(10.0 * fs);
-        text_colored(ui, [0.89, 0.714, 0.333, 1.0], "Defaults everyone uses");
-        ui.add_space(4.0 * fs);
-        let mut in_game_markers = self.prefs.in_game_markers;
-        if ui
-            .checkbox(&mut in_game_markers, "In-game item markers")
-            .changed()
-        {
-            self.set_in_game_markers(in_game_markers);
-        }
-        if ui
-            .checkbox(
-                &mut self.prefs.click_through,
-                "Click-through (mouse passes to the game)",
-            )
-            .changed()
-        {
-            self.click_through_changed = Some(self.prefs.click_through);
-            self.save_prefs();
-        }
-        let mut opacity = self.prefs.opacity.clamp(0.3, 1.0);
-        if ui
-            .add(
-                egui::Slider::new(&mut opacity, 0.3..=1.0)
-                    .text("Opacity")
-                    .custom_formatter(|v, _| format!("{v:.2}")),
-            )
-            .changed()
-        {
-            self.set_opacity_from_ui(snap_to(opacity, 0.05));
-        }
-        let mut font_scale = self.prefs.font_scale.clamp(0.75, 1.75);
-        if ui
-            .add(
-                egui::Slider::new(&mut font_scale, 0.75..=1.75)
-                    .text("Font size")
-                    .custom_formatter(|v, _| format!("{v:.2}")),
-            )
-            .changed()
-        {
-            self.set_font_scale(snap_to(font_scale, 0.05));
-        }
-        ui.horizontal(|ui| {
-            ui.label("Accent colour");
-            for (label, value) in [("Brass", "brass"), ("Blue", "blue"), ("Green", "green")] {
-                if ui
-                    .selectable_label(self.prefs.accent == value, label)
-                    .clicked()
-                    && self.prefs.accent != value
-                {
-                    self.prefs.accent = value.to_string();
-                    self.save_prefs();
-                }
-            }
-        });
-        ui.add_space(10.0 * fs);
-        text_colored(ui, [0.89, 0.714, 0.333, 1.0], "Game data");
-        text_disabled(ui, format!("Data folder: {}", self.data_dir.display()));
-        if let Some(generated) = self.db.as_ref().and_then(|d| d.generated_at.as_deref()) {
-            let date = generated.split('T').next().unwrap_or(generated);
-            text_disabled(
-                ui,
-                format!(
-                    "Catalog records: {} — Game data dated {date}",
-                    self.db.as_ref().map(|d| d.records.len()).unwrap_or(0)
-                ),
-            );
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Download game data").clicked() {
-                self.start_data_download();
-            }
-            if ui.button("Check for updates").clicked() {
-                self.check_for_update();
-            }
         });
     }
 

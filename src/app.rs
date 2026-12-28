@@ -26,10 +26,8 @@ use crate::{
 mod debug_view;
 mod detail_view;
 mod keep_view;
-mod launcher_view;
 mod map_view;
 mod quests_view;
-mod search_view;
 mod settings_view;
 mod shell_view;
 mod teach_view;
@@ -213,20 +211,6 @@ fn small_btn(ui: &mut Ui, label: impl AsRef<str>) -> Response {
     let h = (fs * 1.75).max(22.0);
     let w = tw + fs * 1.4;
     ui.add(Button::new(visible).min_size(Vec2::new(w, h)))
-}
-
-/// Scale a colour's alpha by `factor`. Explicit draw-list colours
-/// ignore `StyleVar::Alpha` (it only reaches style/widget colours),
-/// so manually drawn art — the title-bar glyphs in `view_window` —
-/// must apply the canvas opacity itself or it stays fully opaque
-/// whatever the Opacity slider says (cf. `draw_map_contents`).
-fn scaled_alpha(color: [f32; 4], factor: f32) -> [f32; 4] {
-    [
-        color[0],
-        color[1],
-        color[2],
-        (color[3] * factor).clamp(0.0, 1.0),
-    ]
 }
 
 /// One drawable marker in map coordinates (quest step or pin).
@@ -598,12 +582,7 @@ struct NativePrefs {
     /// (0.3..1.0; takes over from the global opacity then).
     #[serde(default = "default_pinned_opacity")]
     pinned_opacity: f32,
-    /// Interface layout: "single" (one shell with nav rail,
-    /// the v1 default) or "multi" (floating windows, v0 style).
-    /// See Settings → Interface.
-    #[serde(default = "default_interface_mode")]
-    interface_mode: String,
-    /// Current view in single-pane mode (view key).
+    /// Current view in the shell (view key).
     #[serde(default = "default_single_view")]
     single_view: String,
     /// Settings section shown in single-pane mode.
@@ -617,16 +596,12 @@ struct NativePrefs {
     map_panel_collapsed: bool,
 }
 
-fn default_interface_mode() -> String {
-    "single".to_string()
-}
-
 fn default_single_view() -> String {
     "search".to_string()
 }
 
 fn default_settings_section() -> String {
-    "interface".to_string()
+    "updates".to_string()
 }
 
 fn default_pinned_opacity() -> f32 {
@@ -701,7 +676,6 @@ impl Default for NativePrefs {
             capture_fps: 10,
             quick_map_last: None,
             pinned_opacity: 0.72,
-            interface_mode: default_interface_mode(),
             single_view: default_single_view(),
             settings_section: default_settings_section(),
             rail_collapsed: false,
@@ -993,26 +967,11 @@ struct MapState {
     preset_status: Option<String>,
     zoom: f32,
     pan: [f32; 2],
-    /// Last Map window size (aspect-lock width source).
-    last_size: [f32; 2],
-    /// Last Map window rect (sidebar anchors to its right edge).
-    window_rect: Option<crate::window_bounds::Rect>,
     /// Accumulated clock for the map-loading spinner animation.
     spinner_t: f32,
     /// Map viewport drag in progress (pan continues outside the
     /// viewport once started inside it).
     dragging: bool,
-    /// Measured Map-window chrome (outer size minus viewport
-    /// size), so the frame can fit the map aspect exactly:
-    /// window height = viewport height at the map's aspect plus
-    /// this chrome, leaving no letterbox margins in the viewport.
-    chrome_w: f32,
-    chrome_h: f32,
-    /// Slug + chrome the current derived window size was fitted
-    /// for. Fitting is event-driven (on slug/chrome change only)
-    /// so manual resizes are never fought frame-to-frame.
-    fit_slug: Option<String>,
-    fit_chrome: [f32; 2],
 }
 
 impl Default for MapState {
@@ -1028,16 +987,18 @@ impl Default for MapState {
             preset_status: None,
             zoom: 1.0,
             pan: [0.0, 0.0],
-            last_size: [0.0, 0.0],
-            window_rect: None,
             spinner_t: 0.0,
             dragging: false,
-            chrome_w: 0.0,
-            chrome_h: 0.0,
-            fit_slug: None,
-            fit_chrome: [0.0, 0.0],
         }
     }
+}
+
+/// Which shell edge/corner a resize drag started on.
+#[derive(Clone, Copy, PartialEq)]
+enum ShellResize {
+    East,
+    South,
+    SouthEast,
 }
 
 pub struct App {
@@ -1115,11 +1076,6 @@ pub struct App {
     thread_cpu_prev: Vec<(u32, f64)>,
     thread_cpu_at: Option<Instant>,
     thread_cpu_rows: Vec<(String, f64)>,
-    /// Map-sidebar height a fit-size was last applied for (the
-    /// sidebar mirrors the Map window height; a one-frame
-    /// `fixed_size` sets egui's stored desired size, then the
-    /// width stays user-resizable).
-    sidebar_fit_h: f32,
     /// Preferences edited since the last disk write. `save_prefs`
     /// only marks this (slider drags fire it per change event);
     /// `poll_live` flushes after a short idle, and the main loop
@@ -1133,10 +1089,15 @@ pub struct App {
     /// Single-pane shell top-left (points), while dragging or
     /// after a drag this session; None = use saved bounds.
     shell_pos: Option<egui::Pos2>,
-    /// Last frame's shell outer rect (live size floor for the
-    /// single-pane window; updated every frame, unlike the
-    /// debounced persisted bounds).
-    shell_rect_live: Option<egui::Rect>,
+    /// Live shell content size driven by the custom resize
+    /// handles (inner size, i.e. outer minus the 3px frame);
+    /// seeded from the persisted bounds on first frame.
+    shell_size_live: Option<egui::Vec2>,
+    /// In-flight shell resize drag (tracked manually from
+    /// pointer events; egui widget drag capture loses to the
+    /// ScrollAreas under the edge zones).
+    shell_resize_drag: Option<ShellResize>,
+    shell_resize_last: Option<egui::Pos2>,
 }
 
 impl App {
@@ -1150,6 +1111,11 @@ impl App {
         }
         if (prefs.font_scale - 0.75).abs() < f32::EPSILON {
             prefs.font_scale = 1.0;
+        }
+        // Debug moved from the rail into Settings → Debug.
+        if prefs.single_view == "debug" {
+            prefs.single_view = "settings".to_string();
+            prefs.settings_section = "debug".to_string();
         }
         let db = Database::load_from_file(&data_dir.join("db.json")).map(std::sync::Arc::new);
         let (quest_indices, item_indices) = match &db {
@@ -1242,12 +1208,13 @@ impl App {
             thread_cpu_prev: Vec::new(),
             thread_cpu_at: None,
             thread_cpu_rows: Vec::new(),
-            sidebar_fit_h: 0.0,
             prefs_pending: false,
             prefs_changed_at: None,
             suppress_picker: false,
             shell_pos: None,
-            shell_rect_live: None,
+            shell_size_live: None,
+            shell_resize_drag: None,
+            shell_resize_last: None,
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
@@ -1284,60 +1251,33 @@ impl App {
         self.quit_requested = true;
     }
 
-    /// Toggle a secondary view window (Alt+1..7 in the main loop).
-    /// In single-pane mode Alt+digit jumps straight to the view
-    /// (the shell always shows exactly one view).
+    /// Jump to a view (Alt+1..7 in the main loop). The shell
+    /// always shows exactly one view; Debug lives in Settings.
     pub fn toggle_view(&mut self, kind: ViewKind) {
-        if self.is_single() {
-            self.set_single_view(kind);
-            return;
-        }
-        let open = self.view_open(kind);
-        self.set_view_open(kind, !open);
-        // Opening the Map also brings up its sidebar window.
-        if kind == ViewKind::Map && !open {
-            self.set_view_open(ViewKind::MapSidebar, true);
-        }
-    }
-
-    /// Single-pane interface (one shell, nav rail) vs the v0
-    /// multi-window floating layout. See Settings → Interface.
-    pub fn is_single(&self) -> bool {
-        self.prefs.interface_mode == "single"
+        self.set_single_view(kind);
     }
 
     pub fn single_view(&self) -> ViewKind {
-        ViewKind::from_key(&self.prefs.single_view).unwrap_or(ViewKind::Search)
+        match ViewKind::from_key(&self.prefs.single_view) {
+            Some(ViewKind::Debug) => ViewKind::Settings,
+            Some(kind) => kind,
+            None => ViewKind::Search,
+        }
     }
 
     pub fn set_single_view(&mut self, kind: ViewKind) {
-        match kind {
+        let kind = match kind {
             ViewKind::Launcher | ViewKind::Detail | ViewKind::MapSidebar => return,
-            _ => {}
-        }
+            // Debug moved into Settings (its own section there).
+            ViewKind::Debug => {
+                self.prefs.settings_section = "debug".to_string();
+                ViewKind::Settings
+            }
+            k => k,
+        };
         if self.prefs.single_view != kind.key() {
             self.prefs.single_view = kind.key().to_string();
             self.save_prefs();
-        }
-    }
-
-    pub fn set_interface_mode(&mut self, mode: &str) {
-        if self.prefs.interface_mode != mode {
-            self.prefs.interface_mode = mode.to_string();
-            // Bounds are shared between the shell and the
-            // multi-mode launcher; a shell-sized rect would make
-            // a giant launcher, so drop bounds that look
-            // shell-written when switching to multi (the
-            // launcher then takes its compact default size).
-            if mode == "multi" {
-                if let Some(b) = self.prefs.bounds {
-                    if b.width >= 880 && b.height >= 560 {
-                        self.prefs.bounds = None;
-                    }
-                }
-            }
-            self.save_prefs();
-            self.ui_dirty = true;
         }
     }
 
@@ -2064,12 +2004,9 @@ impl App {
     /// shown normally, while hidden if a pinned window remains to
     /// draw, and whenever the quick-map picture is active.
     pub fn canvas_visible(&self) -> bool {
-        if self.is_single() {
-            // Single-pane: the shell hides with the overlay;
-            // only the quick-map loose picture stays up.
-            return !self.ui_hidden || self.quick_map_active_now();
-        }
-        !self.ui_hidden || self.any_pinned_open() || self.quick_map_active_now()
+        // The shell hides with the overlay; only the quick-map
+        // loose picture stays up while hidden.
+        !self.ui_hidden || self.quick_map_active_now()
     }
 
     pub fn view_bounds(&self, kind: ViewKind) -> Option<crate::window_bounds::Rect> {
@@ -2129,632 +2066,12 @@ impl App {
                 self.scan_ms_history.pop_front();
             }
         }
-        // Single-pane interface: one shell window (rail + top bar
-        // + content) instead of floating per-view windows.
-        if self.is_single() {
-            self.draw_shell(ctx, images, egui_state, canvas_alpha);
-            return;
-        }
-        // Hidden (hide/show hotkey): only pinned windows draw. The
-        // OS canvas itself follows `canvas_visible` in main.rs, so
-        // with nothing pinned it is not shown at all.
-        let hidden = self.ui_hidden;
-        if !hidden || self.view_pinned(ViewKind::Launcher) {
-            self.view_window(ctx, ViewKind::Launcher, images, egui_state, canvas_alpha);
-        }
-        // Quick map (hold/toggle key): rising edge switches to the
-        // player's last known map at fit zoom. Toggle mode uses the
-        // Map pin (see toggle_quick_map_bind); the loose Map window
-        // itself is the picture in both cases.
-        let quick_active = self.quick_map_active_now();
-        if quick_active && !self.quick_map_was_active {
-            if let Some(pos) = &self.prefs.quick_map_last {
-                if pos.slug != self.map.selected {
-                    self.map.selected = pos.slug.clone();
-                }
-                self.map.zoom = 1.0;
-                self.map.pan = [0.0, 0.0];
-            }
-        }
-        for kind in ViewKind::SECONDARY {
-            let open = match kind {
-                ViewKind::Detail => self.search_state.selected.is_some(),
-                k => self.view_open(k),
-            };
-            let show = (open && (!hidden || self.view_pinned(kind)))
-                || (kind == ViewKind::Map && quick_active);
-            if show {
-                self.view_window(ctx, kind, images, egui_state, canvas_alpha);
-            }
-        }
-        ctx.set_style_of(egui::Theme::Dark, base_style);
-        self.quick_map_was_active = quick_active;
+        // The shell (rail + top bar + content) is the only
+        // interface; it hides itself while the overlay is hidden
+        // (except the loose quick-map picture).
+        self.draw_shell(ctx, images, egui_state, canvas_alpha);
     }
 
-    /// Aspect ratio (w/h) of the currently selected map tab map.
-    fn map_aspect(&self) -> Option<f32> {
-        self.map.markers.as_ref().and_then(|markers| {
-            markers
-                .maps
-                .iter()
-                .find(|map| map.slug == self.map.selected)
-                .map(|map| (map.w.max(1.0) / map.h.max(1.0)) as f32)
-        })
-    }
-
-    fn view_window(
-        &mut self,
-        ctx: &egui::Context,
-        kind: ViewKind,
-        images: &mut UiImages,
-        egui_state: &mut egui_winit::State,
-        canvas_alpha: f32,
-    ) {
-        let saved = if kind == ViewKind::Launcher {
-            self.prefs.bounds
-        } else {
-            self.view_bounds(kind)
-        };
-        let (dw, dh) = kind.default_size();
-        let idx = ViewKind::SECONDARY
-            .iter()
-            .position(|k| *k == kind)
-            .unwrap_or(0) as f32;
-        let (mut pos, mut size) = match saved {
-            Some(r) => (
-                Vec2::new(r.x as f32, r.y as f32),
-                Vec2::new(r.width.max(1) as f32, r.height.max(1) as f32),
-            ),
-            None => (
-                Vec2::new(24.0 + idx * 36.0, 24.0 + idx * 36.0),
-                Vec2::new(dw as f32, dh as f32),
-            ),
-        };
-        // Minimum window sizes: the launcher must never shrink
-        // below its content (Exit would become unreachable), and
-        // the Map gets a floor so the image stays readable.
-        // Floors scale with font scale.
-        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
-        let window_min = match kind {
-            ViewKind::Launcher => Vec2::new(300.0 * fs, 150.0 * fs),
-            ViewKind::Map => Vec2::new(520.0 * fs, 460.0 * fs),
-            ViewKind::MapSidebar => Vec2::new(200.0 * fs, 220.0 * fs),
-            ViewKind::Detail => Vec2::new(340.0 * fs, 280.0 * fs),
-            _ => Vec2::new(300.0 * fs, 220.0 * fs),
-        };
-        size = size.max(window_min);
-        let theme = self.theme();
-        let loose_map = kind == ViewKind::Map && self.loose_map_now();
-        let window_alpha = if kind == ViewKind::Map {
-            self.map_alpha()
-        } else {
-            canvas_alpha
-        };
-
-        // One-frame forced size (egui stores it as the desired
-        // size): the Map frame fit (event-driven, on slug/chrome
-        // change only) and the sidebar height mirroring the Map.
-        let mut fit_size: Option<Vec2> = None;
-        if kind == ViewKind::Map {
-            if let Some(aspect) = self.map_aspect() {
-                let needs_fit = self.map.fit_slug.as_deref() != Some(self.map.selected.as_str())
-                    || (self.map.chrome_h > 0.0
-                        && ((self.map.chrome_w - self.map.fit_chrome[0]).abs() > 4.0
-                            || (self.map.chrome_h - self.map.fit_chrome[1]).abs() > 4.0));
-                if needs_fit {
-                    let w = size.x.max(520.0 * fs).max(
-                        ((460.0 * fs - self.map.chrome_h).max(0.0) * aspect) + self.map.chrome_w,
-                    );
-                    let h = ((w - self.map.chrome_w).max(1.0) / aspect) + self.map.chrome_h;
-                    self.map.fit_slug = Some(self.map.selected.clone());
-                    self.map.fit_chrome = [self.map.chrome_w, self.map.chrome_h];
-                    fit_size = Some(Vec2::new(w, h));
-                }
-            }
-        } else if kind == ViewKind::MapSidebar {
-            if let Some(m) = self.map.window_rect {
-                if (m.height as f32 - self.sidebar_fit_h).abs() > 1.0 {
-                    self.sidebar_fit_h = m.height as f32;
-                    fit_size = Some(Vec2::new(size.x, m.height as f32));
-                }
-            }
-        }
-
-        // Keep the default position reachable if the canvas moved
-        // to a smaller/different monitor than the bounds were
-        // saved on (at least 80 px horizontally and the title
-        // strip must stay on screen vertically).
-        let screen = ctx
-            .input(|i| i.raw.screen_rect)
-            .unwrap_or_else(|| Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)));
-        if screen.width() > 80.0 && screen.height() > 40.0 {
-            pos.x = pos.x.clamp(-(size.x - 80.0), screen.width() - 80.0);
-            pos.y = pos.y.clamp(0.0, screen.height() - 40.0);
-        }
-        // Sidebar anchors to the Map window's right edge.
-        if kind == ViewKind::MapSidebar {
-            if let Some(m) = self.map.window_rect {
-                pos.x = (m.x as f32 + m.width as f32).min((screen.width() - 80.0).max(0.0));
-                pos.y = m.y as f32;
-            }
-        }
-
-        let frame = if loose_map {
-            // Loose (quick-mode) Map: no frame at all — just the
-            // map texture over the game.
-            Frame::new().fill(Color32::TRANSPARENT)
-        } else {
-            Frame::new()
-                .fill(c32([0.055, 0.06, 0.065, window_alpha]))
-                .stroke(Stroke::new(
-                    1.5,
-                    c32([
-                        theme.border[0],
-                        theme.border[1],
-                        theme.border[2],
-                        theme.border[3] * window_alpha,
-                    ]),
-                ))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric((10.0 * fs) as i8, (8.0 * fs) as i8))
-                .shadow(egui::Shadow::NONE)
-        };
-
-        // Slimmer title bar than egui's default (which inherits
-        // the window frame's 8px vertical margins): 3px top/bottom
-        // here, content padding unchanged. Fill is the inactive
-        // title colour; the active fill comes from the style's
-        // "open" widget visuals (see canvas_style).
-        let title_frame = Frame::new()
-            .fill(c32([
-                theme.title_bg[0],
-                theme.title_bg[1],
-                theme.title_bg[2],
-                theme.title_bg[3] * window_alpha,
-            ]))
-            .inner_margin(Margin::symmetric((10.0 * fs) as i8, (3.0 * fs) as i8))
-            .corner_radius(CornerRadius::same(9));
-        let mut window = egui::Window::new(kind.title())
-            .collapsible(false)
-            .title_bar(!loose_map)
-            .title_frame(title_frame)
-            .movable(!loose_map)
-            .frame(frame)
-            .min_size(window_min)
-            .default_pos(Pos2::new(pos.x, pos.y))
-            .default_size(size);
-        if kind == ViewKind::MapSidebar && self.map.window_rect.is_some() {
-            window = window.fixed_pos(Pos2::new(pos.x, pos.y));
-        }
-        if kind == ViewKind::Launcher || kind == ViewKind::Settings {
-            // Height auto-fits the content (the launcher is a
-            // compact menu; Settings scrolls internally when
-            // taller than the cap below); width stays resizable.
-            window = window.resizable(egui::Vec2b::new(true, false));
-        }
-        if kind == ViewKind::Settings {
-            let cap = (screen.height() - 60.0).max(220.0 * fs);
-            window = window.max_size(Vec2::new(f32::INFINITY, cap));
-        }
-        // ImGui windows scroll their content when it exceeds the
-        // window; egui windows don't unless asked. Enable the
-        // built-in vertical scroll for the content windows (not
-        // the Map — it pans/zooms itself — nor Launcher/Settings,
-        // which auto-fit/scroll internally already).
-        if matches!(
-            kind,
-            ViewKind::Search
-                | ViewKind::Quests
-                | ViewKind::Keep
-                | ViewKind::Teach
-                | ViewKind::Detail
-                | ViewKind::Debug
-                | ViewKind::MapSidebar
-        ) {
-            window = window.vscroll(true);
-        }
-        if let Some(fit) = fit_size {
-            window = window.resize(|r| r.fixed_size(fit));
-        }
-
-        let dirty_message = self.dirty_message.clone();
-        let selected_index = self.search_state.selected;
-        // The Map's alpha can differ from the canvas alpha
-        // (quick/pinned opacity): restyle around its show so the
-        // title-bar fill (baked into the style) matches, then
-        // restore the canvas style for the remaining windows.
-        let map_style_override = kind == ViewKind::Map && (window_alpha - canvas_alpha).abs() > f32::EPSILON;
-        if map_style_override {
-            ctx.set_style_of(
-                egui::Theme::Dark,
-                canvas_style(&theme, fs, window_alpha),
-            );
-        }
-        let resp = window.show(ctx, |ui| {
-            ui.set_opacity(window_alpha);
-            // During egui's first-frame sizing pass the content
-            // sees screen-wide available space; width-filling
-            // widgets (TextEdit/ComboBox desired_width(available))
-            // would demand that width and blow the window up to
-            // fullscreen. Clamp to the intended content width for
-            // that pass only (normal frames are unaffected, so
-            // user resizes still work).
-            if ui.is_sizing_pass() {
-                ui.set_max_width((size.x - 20.0 * fs - 4.0).max(60.0));
-            }
-            match kind {
-                ViewKind::Launcher => self.launcher_content(ui, images),
-                ViewKind::Search => self.search(ui, images),
-                ViewKind::Quests => self.quests(ui, images),
-                ViewKind::Keep => self.keep_items(ui, images),
-                ViewKind::Map => self.map(ui, images),
-                ViewKind::MapSidebar => self.map_sidebar(ui, images, egui_state, false),
-                ViewKind::Teach => self.teach(ui, images),
-                ViewKind::Settings => self.settings(ui, images),
-                ViewKind::Debug => self.debug(ui, images),
-                ViewKind::Detail => match selected_index {
-                    Some(index) => {
-                        // Fill the window height even for short
-                        // records (egui windows shrink to fit
-                        // sparse content otherwise).
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if small_btn(ui, "Close").clicked() {
-                                    self.search_state.selected = None;
-                                }
-                                if self.search_state.selected.is_some() {
-                                    self.detail(ui, index, images);
-                                }
-                            });
-                    }
-                    None => {
-                        text_disabled(ui, "Nothing selected.");
-                    }
-                },
-            }
-            if let Some(message) = &dirty_message {
-                ui.separator();
-                text_disabled(ui, message.as_str());
-            }
-        });
-        if map_style_override {
-            ctx.set_style_of(
-                egui::Theme::Dark,
-                canvas_style(&theme, fs, canvas_alpha),
-            );
-        }
-        let Some(resp) = resp else {
-            return;
-        };
-        let outer = resp.response.rect;
-        let rect = crate::window_bounds::Rect {
-            x: outer.min.x.round() as i32,
-            y: outer.min.y.round() as i32,
-            width: outer.width().round() as i32,
-            height: outer.height().round() as i32,
-        };
-        // Canvas alpha is pushed via Ui::set_opacity for widgets;
-        // the manually painted title-bar art below uses explicit
-        // colours, so scale those by the window alpha itself.
-        let alpha = window_alpha;
-        let theme = self.theme();
-        let pinned = self.view_pinned(kind);
-        let mut close_requested = false;
-        let mut pin_requested = false;
-        let mut update_requested = false;
-        {
-            let painter = egui::Painter::new(ctx.clone(), resp.response.layer_id, screen);
-            let wp = outer.min;
-            let ws = outer.size();
-            let strip_h = 27.0 * fs + 2.0;
-            let y0 = wp.y + (strip_h - 20.0).max(0.0) / 2.0;
-            let (x0, px0) = if kind == ViewKind::Launcher {
-                (wp.x + ws.x - 26.0, wp.x + ws.x - 26.0)
-            } else {
-                (wp.x + ws.x - 26.0, wp.x + ws.x - 48.0)
-            };
-            let pointer = ctx.input(|i| i.pointer.clone());
-            let click_pos = pointer.latest_pos();
-            let clicked = pointer.button_clicked(egui::PointerButton::Primary);
-            let layer = Some(resp.response.layer_id);
-            // Geometric hit test PLUS egui's own topmost-layer
-            // test: a purely geometric test also fires for windows
-            // obscured by another window, so one click could close
-            // a behind window whose ✕ happened to sit under the
-            // cursor.
-            let in_rect = |rx: f32, ry: f32| {
-                click_pos.is_some_and(|p| {
-                    ctx.layer_id_at(p) == layer
-                        && p.x >= rx
-                        && p.x <= rx + 20.0
-                        && p.y >= ry
-                        && p.y <= ry + 20.0
-                })
-            };
-            let hovered = kind != ViewKind::Launcher && !loose_map && in_rect(x0, y0);
-            let pin_hovered = kind != ViewKind::Launcher && !loose_map && in_rect(px0, y0);
-            let sidebar_hovered = kind == ViewKind::Map && !loose_map && in_rect(px0 - 22.0, y0);
-            let update_state = if kind == ViewKind::Launcher {
-                Some(
-                    self.update_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone(),
-                )
-            } else {
-                None
-            };
-            let ver_text = version_label();
-            let fs_body = 14.0 * fs;
-            let ver_w = painter
-                .layout_no_wrap(
-                    ver_text.clone(),
-                    FontId::new(fs_body, FontFamily::Proportional),
-                    Color32::WHITE,
-                )
-                .size()
-                .x;
-            // egui centres the title, so on the narrow launcher
-            // the right-aligned version can overlap it: only draw
-            // the version when it clears the centred title; the
-            // update button then hugs the right edge instead.
-            let title_w = painter
-                .layout_no_wrap(
-                    kind.title().to_string(),
-                    FontId::new(18.0 * fs, FontFamily::Proportional),
-                    Color32::WHITE,
-                )
-                .size()
-                .x;
-            let ver_visible = wp.x + ws.x - ver_w - 10.0 > wp.x + ws.x / 2.0 + title_w / 2.0 + 8.0;
-            let upd_x = if ver_visible {
-                wp.x + ws.x - ver_w - 40.0
-            } else {
-                wp.x + ws.x - 30.0
-            };
-            let upd_hovered = kind == ViewKind::Launcher
-                && matches!(
-                    update_state,
-                    Some(UpdateUiState::Available(_) | UpdateUiState::Ready { .. })
-                )
-                && in_rect(upd_x, y0);
-            // Enlarged view glyph at the left of the title bar
-            // (built-in title glyphs read too small).
-            let glyph_col = c32(scaled_alpha(
-                if resp.response.has_focus() {
-                    theme.heading
-                } else {
-                    [0.75, 0.72, 0.65, 0.85]
-                },
-                alpha,
-            ));
-            if !loose_map {
-                painter.text(
-                    Pos2::new(wp.x + 10.0 * fs + 8.0, wp.y + strip_h / 2.0),
-                    Align2::CENTER_CENTER,
-                    kind.glyph(),
-                    FontId::new(fs_body * 1.15, FontFamily::Proportional),
-                    glyph_col,
-                );
-            }
-            // Font Awesome thumbtack (U+F08D), accent-filled when
-            // pinned. (No pin on the launcher.)
-            if kind != ViewKind::Launcher && !loose_map {
-                if pin_hovered {
-                    painter.rect_filled(
-                        Rect::from_min_size(Pos2::new(px0, y0), Vec2::splat(20.0)),
-                        CornerRadius::same(4),
-                        c32(scaled_alpha([1.0, 1.0, 1.0, 0.18], alpha)),
-                    );
-                }
-                let pin_col = c32(scaled_alpha(
-                    if pinned {
-                        theme.heading
-                    } else if pin_hovered {
-                        [1.0, 1.0, 1.0, 1.0]
-                    } else {
-                        [0.85, 0.85, 0.85, 0.7]
-                    },
-                    alpha,
-                ));
-                painter.text(
-                    Pos2::new(px0 + 10.0, y0 + 10.0),
-                    Align2::CENTER_CENTER,
-                    "\u{f10d}",
-                    FontId::new(fs_body * 1.15, FontFamily::Proportional),
-                    pin_col,
-                );
-            }
-            // Map sidebar toggle (sliders glyph, left of the pin
-            // button): shows/hides the sidebar panel.
-            if kind == ViewKind::Map && !loose_map {
-                let sx = px0 - 22.0;
-                if sidebar_hovered {
-                    painter.rect_filled(
-                        Rect::from_min_size(Pos2::new(sx, y0), Vec2::splat(20.0)),
-                        CornerRadius::same(4),
-                        c32(scaled_alpha([1.0, 1.0, 1.0, 0.18], alpha)),
-                    );
-                }
-                let scol = c32(scaled_alpha(
-                    if self.view_open(ViewKind::MapSidebar) {
-                        theme.heading
-                    } else {
-                        [0.85, 0.85, 0.85, 0.7]
-                    },
-                    alpha,
-                ));
-                painter.text(
-                    Pos2::new(sx + 10.0, y0 + 10.0),
-                    Align2::CENTER_CENTER,
-                    "\u{e429}",
-                    FontId::new(fs_body * 1.15, FontFamily::Proportional),
-                    scol,
-                );
-            }
-            // Version in the launcher header (top-right, vertically
-            // centred in the title bar), with the update button
-            // (fa-cloud-arrow-down) to its left while an update is
-            // available/downloaded.
-            if kind == ViewKind::Launcher {
-                if ver_visible {
-                    painter.text(
-                        Pos2::new(wp.x + ws.x - 10.0, wp.y + strip_h / 2.0),
-                        Align2::RIGHT_CENTER,
-                        &ver_text,
-                        FontId::new(fs_body, FontFamily::Proportional),
-                        glyph_col,
-                    );
-                }
-                if matches!(
-                    update_state,
-                    Some(
-                        UpdateUiState::Available(_)
-                            | UpdateUiState::Ready { .. }
-                            | UpdateUiState::Downloading
-                    )
-                ) {
-                    if upd_hovered {
-                        painter.rect_filled(
-                            Rect::from_min_size(Pos2::new(upd_x, y0), Vec2::splat(20.0)),
-                            CornerRadius::same(4),
-                            c32(scaled_alpha([1.0, 1.0, 1.0, 0.18], alpha)),
-                        );
-                    }
-                    let col = c32(scaled_alpha(
-                        if upd_hovered {
-                            [1.0, 1.0, 1.0, 1.0]
-                        } else {
-                            theme.heading
-                        },
-                        alpha,
-                    ));
-                    painter.text(
-                        Pos2::new(upd_x + 10.0, y0 + 10.0),
-                        Align2::CENTER_CENTER,
-                        "\u{f090}",
-                        FontId::new(fs_body * 1.15, FontFamily::Proportional),
-                        col,
-                    );
-                }
-            }
-            if hovered {
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(x0, y0), Vec2::splat(20.0)),
-                    CornerRadius::same(4),
-                    c32(scaled_alpha([0.72, 0.30, 0.25, 0.9], alpha)),
-                );
-            }
-            let col = c32(scaled_alpha(
-                if hovered {
-                    [1.0, 1.0, 1.0, 1.0]
-                } else {
-                    [0.80, 0.72, 0.55, 0.9]
-                },
-                alpha,
-            ));
-            if kind != ViewKind::Launcher && !loose_map {
-                let stroke = Stroke::new(1.5, col);
-                painter.line_segment(
-                    [
-                        Pos2::new(x0 + 5.0, y0 + 5.0),
-                        Pos2::new(x0 + 15.0, y0 + 15.0),
-                    ],
-                    stroke,
-                );
-                painter.line_segment(
-                    [
-                        Pos2::new(x0 + 5.0, y0 + 15.0),
-                        Pos2::new(x0 + 15.0, y0 + 5.0),
-                    ],
-                    stroke,
-                );
-            }
-            // Resize grip (visual only; egui handles the drag).
-            if !loose_map {
-                let grip = Stroke::new(1.5, c32(scaled_alpha([1.0, 1.0, 1.0, 0.35], alpha)));
-                for i in 0..3 {
-                    let o = i as f32 * 5.0;
-                    painter.line_segment(
-                        [
-                            Pos2::new(wp.x + ws.x - 8.0 - o, wp.y + ws.y - 8.0),
-                            Pos2::new(wp.x + ws.x - 8.0, wp.y + ws.y - 8.0 - o),
-                        ],
-                        grip,
-                    );
-                }
-            }
-            if clicked && hovered {
-                close_requested = true;
-            }
-            if clicked && pin_hovered {
-                pin_requested = true;
-            }
-            if clicked && sidebar_hovered {
-                let open = self.view_open(ViewKind::MapSidebar);
-                self.set_view_open(ViewKind::MapSidebar, !open);
-            }
-            if clicked && upd_hovered {
-                update_requested = true;
-            }
-        }
-        if kind == ViewKind::Map {
-            self.map.window_rect = Some(rect);
-        }
-        if pin_requested {
-            let pinned_now = self.view_pinned(kind);
-            self.set_view_pinned(kind, !pinned_now);
-        }
-        if update_requested {
-            let state = self
-                .update_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            match &state {
-                UpdateUiState::Available(offer) => {
-                    let offer = offer.clone();
-                    self.download_update(&offer);
-                }
-                UpdateUiState::Ready { .. } => {
-                    self.set_view_open(ViewKind::Settings, true);
-                }
-                _ => {}
-            }
-        }
-        if close_requested {
-            if kind == ViewKind::Detail {
-                self.search_state.selected = None;
-            } else {
-                self.set_view_open(kind, false);
-            }
-        }
-        self.ui_rects.push((kind, rect));
-        if kind == ViewKind::Map {
-            self.map.last_size = [rect.width as f32, rect.height as f32];
-        }
-        // Persist moved/resized windows (debounced, not mid-drag).
-        let stored = if kind == ViewKind::Launcher {
-            self.prefs.bounds
-        } else {
-            self.view_bounds(kind)
-        };
-        let pointer_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
-        if stored != Some(rect)
-            && !pointer_down
-            && self
-                .last_view_save
-                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250))
-        {
-            self.last_view_save = Some(std::time::Instant::now());
-            if kind == ViewKind::Launcher {
-                self.save_bounds(rect);
-            } else {
-                self.save_view_bounds(kind, rect);
-            }
-        }
-    }
 
     /// Whether the physical screen point is inside any drawn
     /// window (drives OS cursor pass-through for the fullscreen
@@ -3251,27 +2568,6 @@ mod tests {
         assert!(parse_preset_json(r#"{"name":"D"}"#)[0].pins.is_empty());
     }
 
-    #[test]
-    fn scaled_alpha_multiplies_and_clamps() {
-        // Title-bar icons are explicit draw-list colours: the canvas
-        // opacity must reach them via scaled_alpha, not StyleVar.
-        assert_eq!(
-            scaled_alpha([0.8, 0.7, 0.6, 0.85], 0.5),
-            [0.8, 0.7, 0.6, 0.425]
-        );
-        assert_eq!(
-            scaled_alpha([1.0, 1.0, 1.0, 1.0], 1.0),
-            [1.0, 1.0, 1.0, 1.0]
-        );
-        assert_eq!(
-            scaled_alpha([1.0, 1.0, 1.0, 0.9], 1.5),
-            [1.0, 1.0, 1.0, 1.0]
-        );
-        assert_eq!(
-            scaled_alpha([1.0, 1.0, 1.0, 0.9], 0.0),
-            [1.0, 1.0, 1.0, 0.0]
-        );
-    }
 
     #[test]
     fn default_preferences_have_safe_drop_filter_and_empty_progress() {

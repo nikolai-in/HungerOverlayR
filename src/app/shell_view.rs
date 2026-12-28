@@ -1,10 +1,63 @@
 //! Single-pane shell (v1 design): one window with a nav rail,
-//! top bar (global search + quick actions) and a content area
-//! that swaps views in place. Multi-window mode (the floating
-//! per-view windows in `view_window`) is unchanged when the
-//! Interface setting chooses it.
+//! top bar (global search + hide) and a content area that
+//! swaps views in place.
 
 use super::*;
+
+/// Squircle corner points (superellipse exponent 4) for
+/// `rect` with the given corner `radius`, clockwise from the
+/// top edge. egui's built-in rounded rects use circular arcs;
+/// the v1 design language uses squircle ("square-circle")
+/// corners on its surfaces.
+fn squircle_points(rect: Rect, radius: f32) -> Vec<Pos2> {
+    let r = radius
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
+    let sp = |v: f32| v.signum() * v.abs().sqrt();
+    let (x0, y0, x1, y1) = (rect.min.x, rect.min.y, rect.max.x, rect.max.y);
+    let steps = 6;
+    let mut pts = Vec::with_capacity(4 * (steps + 1));
+    for i in 0..=steps {
+        let a = i as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
+        pts.push(Pos2::new(x1 - r + r * sp(a.sin()), y0 + r - r * sp(a.cos())));
+    }
+    for i in 0..=steps {
+        let a = i as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
+        pts.push(Pos2::new(x1 - r + r * sp(a.cos()), y1 - r + r * sp(a.sin())));
+    }
+    for i in 0..=steps {
+        let a = i as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
+        pts.push(Pos2::new(x0 + r - r * sp(a.sin()), y1 - r + r * sp(a.cos())));
+    }
+    for i in 0..=steps {
+        let a = i as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
+        pts.push(Pos2::new(x0 + r - r * sp(a.cos()), y0 + r - r * sp(a.sin())));
+    }
+    pts
+}
+
+fn fill_squircle(painter: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
+    painter.add(egui::epaint::Shape::Path(egui::epaint::PathShape {
+        points: squircle_points(rect, radius),
+        closed: true,
+        fill: color,
+        stroke: egui::epaint::PathStroke::NONE,
+    }));
+}
+
+fn stroke_squircle(painter: &egui::Painter, rect: Rect, radius: f32, stroke: Stroke) {
+    // Path strokes are centered on the path; inset by half the
+    // width so the stroke stays inside `rect` (like
+    // StrokeKind::Inside).
+    let rect = rect.shrink(stroke.width * 0.5);
+    painter.add(egui::epaint::Shape::Path(egui::epaint::PathShape {
+        points: squircle_points(rect, radius),
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new(stroke.width, stroke.color),
+    }));
+}
 
 /// Design tokens (Penpot v1): rail/card surfaces and gold.
 const RAIL_BG: [f32; 4] = [0.059, 0.063, 0.075, 1.0]; // #0F1013
@@ -56,14 +109,20 @@ impl App {
             ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
         let painter = ui.painter().clone();
         if active {
-            painter.rect_filled(rect, CornerRadius::same(6), c32(PILL_BG));
+            fill_squircle(&painter, rect, 6.0 * fs, c32(PILL_BG));
+            // Inset vertically by the pill radius so the accent
+            // bar stays inside the pill's squircle corner. (Plain
+            // rect: a 3px-wide squircle triangulates badly.)
             painter.rect_filled(
-                Rect::from_min_size(rect.min, Vec2::new(3.0 * fs, h)),
-                CornerRadius::same(2),
+                Rect::from_min_size(
+                    Pos2::new(rect.min.x, rect.min.y + 6.0 * fs),
+                    Vec2::new(3.0 * fs, (h - 12.0 * fs).max(0.0)),
+                ),
+                CornerRadius::same(1),
                 c32(GOLD),
             );
         } else if resp.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(6), c32([0.122, 0.129, 0.149, 1.0]));
+            fill_squircle(&painter, rect, 6.0 * fs, c32([0.122, 0.129, 0.149, 1.0]));
         }
         let icon_color = if active { c32(GOLD) } else { c32([0.655, 0.671, 0.702, 1.0]) };
         let icon_x = if collapsed {
@@ -117,7 +176,7 @@ impl App {
                 rect.center().y - 9.0 * fs
             };
             let brect = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, 18.0 * fs));
-            painter.rect_filled(brect, CornerRadius::same(9), c32(PILL_BG));
+            fill_squircle(&painter, brect, 9.0 * fs, c32(PILL_BG));
             painter.text(
                 brect.center(),
                 Align2::CENTER_CENTER,
@@ -163,7 +222,7 @@ impl App {
         } else {
             CARD_BG
         };
-        painter.rect_filled(rect, CornerRadius::same(8), c32(bg));
+        fill_squircle(&painter, rect, size * 0.22, c32(bg));
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -232,74 +291,94 @@ impl App {
             saved.map(|r| r.x as f32).unwrap_or(24.0),
             saved.map(|r| r.y as f32).unwrap_or(24.0),
         );
-        // A saved size below the shell minimums is treated as
-        // absent (older launcher bounds are much smaller). The
-        // persisted size (not the live rect) floors the window,
-        // so a layout measurement quirk cannot ratchet the size
-        // up frame by frame; user resizes persist via save_bounds.
-        let def_size = match saved {
-            Some(r) if r.width as f32 >= 880.0 * fs && r.height as f32 >= 560.0 * fs => {
-                Vec2::new(r.width as f32, r.height as f32)
-            }
-            _ => Vec2::new(1280.0 * fs, 800.0 * fs),
+        // Size source order: the live size driven by the custom
+        // resize handles, then the persisted bounds (a saved
+        // size below the shell minimums reads as absent — older
+        // launcher bounds were much smaller), then the design
+        // board size. The live size is the fixed point of the
+        // outer-rect compensation below, so it cannot ratchet.
+        let min_size = Vec2::new(880.0 * fs, 560.0 * fs);
+        let def_size = match self.shell_size_live {
+            Some(s) if s.x >= min_size.x && s.y >= min_size.y => s,
+            _ => match saved {
+                Some(r) if r.width as f32 >= min_size.x && r.height as f32 >= min_size.y => {
+                    Vec2::new(r.width as f32, r.height as f32)
+                }
+                _ => Vec2::new(1280.0 * fs, 800.0 * fs),
+            },
         };
         let pos = self.shell_pos.unwrap_or(def_pos);
         let clamped_pos = Pos2::new(
             pos.x.clamp(-(def_size.x - 80.0), (screen.width() - 80.0).max(0.0)),
             pos.y.clamp(0.0, (screen.height() - 40.0).max(0.0)),
         );
+        // The frame itself is transparent: the squircle fill and
+        // border are painted manually below (egui's rounded
+        // rects use circular arcs). The 1.5px transparent stroke
+        // is kept so the outer rect stays def_size + 3px, which
+        // the bounds compensation below relies on.
         let frame = if loose {
             Frame::new().fill(Color32::TRANSPARENT)
         } else {
             Frame::new()
-                .fill(c32([0.043, 0.047, 0.055, window_alpha]))
-                .stroke(Stroke::new(
-                    1.5,
-                    c32([
-                        theme.border[0],
-                        theme.border[1],
-                        theme.border[2],
-                        theme.border[3] * window_alpha,
-                    ]),
-                ))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.5, Color32::TRANSPARENT))
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(Margin::ZERO)
                 .shadow(egui::Shadow::NONE)
         };
-        let mut window = egui::Window::new("shell")
+        // egui's built-in resize (edges/corner) is disabled: the
+        // shell drives its size from `shell_size_live` via the
+        // custom handles below, so drags are never fought by
+        // the content floor.
+        let window = egui::Window::new("shell")
             .title_bar(false)
             .collapsible(false)
             .movable(false)
-            .resizable(true)
+            .resizable(false)
             .frame(frame)
-            .min_size(Vec2::new(880.0 * fs, 560.0 * fs))
+            .min_size(min_size)
             .fixed_pos(clamped_pos)
             .default_size(def_size);
-        if loose {
-            window = window.resizable(false);
-        }
+        let approx_outer = Rect::from_min_size(clamped_pos, def_size + Vec2::splat(3.0));
         let resp = window.show(ctx, |ui| {
             ui.set_opacity(window_alpha);
             if ui.is_sizing_pass() {
                 ui.set_max_width((def_size.x - 4.0).max(60.0));
             }
-            // Floor the measured content size at the shell size
-            // so the window does not collapse to the tallest
-            // column's natural height (rail allocation alone
-            // measured 519 in the sizing pass). Skip the floor
-            // while the user drags a resize edge/corner so
-            // shrink-drags are not fought.
-            let near_edge = self.shell_rect_live.is_some_and(|r| {
-                let (down, pos) = ctx.input(|i| {
-                    (
-                        i.pointer.button_down(egui::PointerButton::Primary),
-                        i.pointer.latest_pos(),
-                    )
-                });
-                down && pos.is_some_and(|p| r.expand(10.0).contains(p) && !r.shrink(14.0).contains(p))
-            });
-            if !near_edge {
-                ui.set_min_size(def_size);
+            // Floor (and cap) the measured content size at the
+            // live shell size: the floor stops the window
+            // collapsing to the tallest column's natural height,
+            // the cap stops available-width widgets (top bar,
+            // fill scroll areas) ratcheting the width so it can
+            // never shrink. The live size is driven by the
+            // resize handles below.
+            ui.set_min_size(def_size);
+            if !loose {
+                ui.set_max_size(def_size);
+            }
+            if !loose {
+                let painter = ui.painter().clone();
+                fill_squircle(
+                    &painter,
+                    approx_outer,
+                    9.0 * fs,
+                    c32([0.043, 0.047, 0.055, window_alpha]),
+                );
+                stroke_squircle(
+                    &painter,
+                    approx_outer,
+                    9.0 * fs,
+                    Stroke::new(
+                        1.5,
+                        c32([
+                            theme.border[0],
+                            theme.border[1],
+                            theme.border[2],
+                            theme.border[3] * window_alpha,
+                        ]),
+                    ),
+                );
             }
             if loose {
                 self.map(ui, images);
@@ -330,6 +409,85 @@ impl App {
                         self.shell_content(ui, images, egui_state);
                     });
                 });
+                // Custom resize edges/corner, tracked manually
+                // from pointer events (egui's own resize is off,
+                // and widget drag capture loses to the ScrollAreas
+                // under the edge zones). Right/bottom edges only —
+                // the left/top stay put like a normal window.
+                let o = approx_outer;
+                let zone_at = |p: Pos2| -> Option<ShellResize> {
+                    let edge = 10.0 * fs;
+                    let corner = 18.0 * fs;
+                    if p.x >= o.max.x - corner && p.y >= o.max.y - corner && p.x <= o.max.x && p.y <= o.max.y {
+                        Some(ShellResize::SouthEast)
+                    } else if p.x >= o.max.x - edge && p.x <= o.max.x && p.y > o.min.y && p.y < o.max.y - corner {
+                        Some(ShellResize::East)
+                    } else if p.y >= o.max.y - edge && p.y <= o.max.y && p.x > o.min.x && p.x < o.max.x - corner {
+                        Some(ShellResize::South)
+                    } else {
+                        None
+                    }
+                };
+                let (down, pressed, pos) = ctx.input(|i| {
+                    (
+                        i.pointer.button_down(egui::PointerButton::Primary),
+                        i.pointer.any_pressed(),
+                        i.pointer.latest_pos(),
+                    )
+                });
+                if pressed {
+                    if let Some(p) = pos {
+                        if let Some(kind) = zone_at(p) {
+                            self.shell_resize_drag = Some(kind);
+                            self.shell_resize_last = Some(p);
+                        }
+                    }
+                }
+                if let (Some(kind), Some(p)) = (self.shell_resize_drag, pos) {
+                    if down {
+                        let last = self.shell_resize_last.unwrap_or(p);
+                        let d = p - last;
+                        self.shell_resize_last = Some(p);
+                        if d != Vec2::ZERO {
+                            let mut size = self.shell_size_live.unwrap_or(def_size);
+                            match kind {
+                                ShellResize::East => size.x += d.x,
+                                ShellResize::South => size.y += d.y,
+                                ShellResize::SouthEast => {
+                                    size.x += d.x;
+                                    size.y += d.y;
+                                }
+                            }
+                            size.x = size
+                                .x
+                                .clamp(min_size.x, (screen.width() - 24.0).max(min_size.x));
+                            size.y = size
+                                .y
+                                .clamp(min_size.y, (screen.height() - 24.0).max(min_size.y));
+                            self.shell_size_live = Some(size);
+                        }
+                    } else {
+                        self.shell_resize_drag = None;
+                        self.shell_resize_last = None;
+                    }
+                } else if !down {
+                    self.shell_resize_drag = None;
+                    self.shell_resize_last = None;
+                }
+                if let Some(p) = pos {
+                    match self.shell_resize_drag.or_else(|| zone_at(p)) {
+                        Some(ShellResize::SouthEast) => {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeSouthEast)
+                        }
+                        Some(ShellResize::East) => {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeEast)
+                        }
+                        Some(ShellResize::South) => {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeSouth)
+                        }
+                        None => {}
+                    }
+                }
             }
         });
         self.suppress_picker = false;
@@ -341,19 +499,25 @@ impl App {
             width: outer.width().round() as i32,
             height: outer.height().round() as i32,
         };
-        self.shell_rect_live = Some(outer);
         self.ui_rects.push((ViewKind::Launcher, rect));
-        // Persist shell bounds (debounced, like view windows).
-        // The outer rect is consistently the floored content
-        // size + 3px (frame stroke/margins); persist the
-        // content size so the saved bounds are a fixed point
-        // instead of ratcheting +3px per save.
+        // Persist shell bounds (debounced, not mid-drag). The
+        // outer rect is consistently the floored content size
+        // + 3px (frame stroke/margins); persist the content
+        // size so the saved bounds are a fixed point instead
+        // of ratcheting +3px per save. When no resize drag is
+        // in flight the live size tracks the same fixed point.
         let content_rect = crate::window_bounds::Rect {
             width: (rect.width - 3).max(1),
             height: (rect.height - 3).max(1),
             ..rect
         };
         let pointer_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+        if !pointer_down && !loose {
+            let s = Vec2::new(content_rect.width as f32, content_rect.height as f32);
+            if s.x >= min_size.x && s.y >= min_size.y {
+                self.shell_size_live = Some(s);
+            }
+        }
         if self.prefs.bounds != Some(content_rect)
             && !pointer_down
             && self
@@ -378,7 +542,7 @@ impl App {
         child.horizontal(|ui| {
             ui.add_space(if collapsed { 22.0 * fs } else { 12.0 * fs });
             let (tile, _tr) = ui.allocate_exact_size(Vec2::splat(28.0 * fs), Sense::hover());
-            ui.painter().rect_filled(tile, CornerRadius::same(7), c32(PILL_BG));
+            fill_squircle(ui.painter(), tile, 7.0 * fs, c32(PILL_BG));
             ui.painter().text(
                 tile.center(),
                 Align2::CENTER_CENTER,
@@ -416,12 +580,10 @@ impl App {
         child.add_space(10.0 * fs);
         child.separator();
         child.add_space(10.0 * fs);
-        for kind in [ViewKind::Settings, ViewKind::Debug] {
-            child.horizontal(|ui| {
-                ui.add_space(12.0 * fs);
-                self.nav_item(ui, rail_w - 24.0 * fs, fs, kind, collapsed, None);
-            });
-        }
+        child.horizontal(|ui| {
+            ui.add_space(12.0 * fs);
+            self.nav_item(ui, rail_w - 24.0 * fs, fs, ViewKind::Settings, collapsed, None);
+        });
         // footer: character card + collapse toggle, pinned to bottom
         let footer_h = (if collapsed { 148.0 } else { 104.0 }) * fs;
         let spare = (child.available_height() - footer_h).max(0.0);
@@ -448,13 +610,8 @@ impl App {
             Sense::click(),
         );
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, CornerRadius::same(8), c32(CARD_BG));
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(8),
-            Stroke::new(1.0, c32(CARD_STROKE)),
-            egui::StrokeKind::Inside,
-        );
+        fill_squircle(&painter, rect, 8.0 * fs, c32(CARD_BG));
+        stroke_squircle(&painter, rect, 8.0 * fs, Stroke::new(1.0, c32(CARD_STROKE)));
         let avatar_c = Pos2::new(
             if collapsed {
                 rect.center().x
@@ -597,20 +754,8 @@ impl App {
                 .color(c32([0.949, 0.949, 0.941, 1.0])),
         );
         // Right group pinned to the right edge (right-to-left so
-        // the buttons can never overflow the window): hide,
-        // click-through, quick-map, then the search field.
-        let quick_active = self.quick_map_active_now();
-        let quick_tip = if self.prefs.quick_map_toggle_mode {
-            format!(
-                "Quick map ({})",
-                crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
-            )
-        } else {
-            format!(
-                "Quick map (hold {})",
-                crate::platform::chord_name(0, self.prefs.quick_map_hold_vk)
-            )
-        };
+        // the button can never overflow the window): hide, then
+        // the search field expanded to fill the remaining width.
         child.with_layout(
             egui::Layout::right_to_left(egui::Align::Center),
             |child| {
@@ -624,25 +769,15 @@ impl App {
                 ) {
                     self.set_ui_hidden(true);
                 }
-                child.add_space(8.0 * fs);
-                if self.icon_button(
-                    child,
-                    "\u{f1cd}",
-                    36.0 * fs,
-                    self.prefs.click_through,
-                    "Click-through",
-                ) {
-                    self.toggle_click_through();
-                }
-                child.add_space(8.0 * fs);
-                if self.icon_button(child, "\u{ec1c}", 36.0 * fs, quick_active, &quick_tip) {
-                    self.toggle_quick_map_bind();
-                }
                 child.add_space(10.0 * fs);
+                // Expand to fill the rest of the top bar, leaving
+                // room for the search icon placed after it (in
+                // right-to-left order the field comes first).
+                let field_w = (child.available_width() - 44.0 * fs).max(120.0 * fs);
                 child.add(
                     egui::TextEdit::singleline(&mut self.search_state.query)
                         .hint_text("Search items, quests, NPCs...")
-                        .desired_width(380.0 * fs),
+                        .desired_width(field_w),
                 );
                 child.add_space(8.0 * fs);
                 child.label(
@@ -682,12 +817,7 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| ui.vertical(|ui| self.teach(ui, images)));
             }
-            ViewKind::Settings => self.settings_single(ui, images),
-            ViewKind::Debug => {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| ui.vertical(|ui| self.debug(ui, images)));
-            }
+            ViewKind::Settings | ViewKind::Debug => self.settings_single(ui, images),
             _ => self.search_single(ui, images),
         }
     }
@@ -768,16 +898,23 @@ impl App {
                                 );
                                 let painter = ui.painter().clone();
                                 if selected {
-                                    painter.rect_filled(rect, CornerRadius::same(6), c32(PILL_BG));
+                                    fill_squircle(&painter, rect, 6.0 * fs, c32(PILL_BG));
                                     painter.rect_filled(
-                                        Rect::from_min_size(rect.min, Vec2::new(3.0 * fs, rect.height())),
-                                        CornerRadius::same(2),
+                                        Rect::from_min_size(
+                                            Pos2::new(rect.min.x, rect.min.y + 6.0 * fs),
+                                            Vec2::new(
+                                                3.0 * fs,
+                                                (rect.height() - 12.0 * fs).max(0.0),
+                                            ),
+                                        ),
+                                        CornerRadius::same(1),
                                         c32(GOLD),
                                     );
                                 } else if resp.hovered() {
-                                    painter.rect_filled(
+                                    fill_squircle(
+                                        &painter,
                                         rect,
-                                        CornerRadius::same(6),
+                                        6.0 * fs,
                                         c32([0.122, 0.129, 0.149, 1.0]),
                                     );
                                 }
@@ -876,16 +1013,12 @@ impl App {
             Sense::click_and_drag(),
         );
         let painter = ui.painter().clone();
-        painter.rect_filled(
+        fill_squircle(&painter, panel_rect, 8.0 * fs, c32([0.063, 0.071, 0.086, 0.97]));
+        stroke_squircle(
+            &painter,
             panel_rect,
-            CornerRadius::same(8),
-            c32([0.063, 0.071, 0.086, 0.97]),
-        );
-        painter.rect_stroke(
-            panel_rect,
-            CornerRadius::same(8),
+            8.0 * fs,
             Stroke::new(1.0, c32(CARD_STROKE)),
-            egui::StrokeKind::Inside,
         );
         let margin = if collapsed { 8.0 } else { 12.0 } * fs;
         let inner_rect = panel_rect.shrink(margin);

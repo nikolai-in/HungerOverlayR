@@ -210,14 +210,6 @@ impl App {
         match texture {
             Some(texture) => {
                 let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-                // Chrome = last frame's outer window size minus
-                // this viewport (one frame of lag, damped by the
-                // fit threshold in view_window).
-                let parent_size = self.map.last_size;
-                if parent_size[0] > 0.0 && parent_size[1] > 0.0 {
-                    self.map.chrome_w = (parent_size[0] - avail.x).clamp(0.0, 500.0);
-                    self.map.chrome_h = (parent_size[1] - avail.y).clamp(0.0, 400.0);
-                }
                 if self.loose_map_now() {
                     response.clone().on_hover_cursor(egui::CursorIcon::Grabbing);
                 }
