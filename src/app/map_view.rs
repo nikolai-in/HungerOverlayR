@@ -470,12 +470,14 @@ impl App {
                 text_disabled(ui, "No presets yet.");
             }
             ui.add_space(6.0);
+            // Field on its own row (full width minus margins),
+            // buttons below: one row overflowed the panel.
+            ui.add(
+                egui::TextEdit::singleline(&mut self.map.preset_name)
+                    .hint_text("Preset name…")
+                    .desired_width((ui.available_width() - 16.0).max(60.0)),
+            );
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.map.preset_name)
-                        .hint_text("Preset name…")
-                        .desired_width((ui.available_width() * 0.55).max(60.0)),
-                );
                 let resp = small_btn(ui, "Save pins##preset-save");
                 if resp.clone().clicked() {
                     action = Some(PresetAction::Save);
@@ -692,7 +694,7 @@ impl App {
             ui.add(
                 egui::TextEdit::singleline(&mut self.map.pin_query)
                     .hint_text("Search items/containers to pin…")
-                    .desired_width(ui.available_width().max(60.0)),
+                    .desired_width((ui.available_width() - 16.0).max(60.0)),
             );
             let query = self.map.pin_query.trim().to_lowercase();
             if !query.is_empty() {
