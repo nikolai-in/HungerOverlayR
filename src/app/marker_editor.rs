@@ -407,10 +407,10 @@ impl App {
         _images: &mut UiImages,
     ) -> Option<(egui::TextureId, egui::Vec2)> {
         if let (Some(tex), Some(size)) = (
-            self.marker_editor.inventory_tex,
+            &self.marker_editor.inventory_tex,
             self.marker_editor.inventory_size,
         ) {
-            return Some((tex, size));
+            return Some((tex.id(), size));
         }
         const PNG: &[u8] = include_bytes!("../../assets/inventory-preview.png");
         let img = image::load_from_memory(PNG).ok()?.to_rgba8();
@@ -427,9 +427,10 @@ impl App {
             egui::ColorImage::new([w, h], pixels),
             egui::TextureOptions::LINEAR,
         );
-        self.marker_editor.inventory_tex = Some(tex.id());
+        let id = tex.id();
+        self.marker_editor.inventory_tex = Some(tex);
         self.marker_editor.inventory_size = Some(Vec2::new(w as f32, h as f32));
-        Some((tex.id(), Vec2::new(w as f32, h as f32)))
+        Some((id, Vec2::new(w as f32, h as f32)))
     }
 
     /// One big sample item cell with draggable badge/price and a

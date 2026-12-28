@@ -961,7 +961,9 @@ struct TeachState {
 /// (loaded once; `tried` stops re-statting candidate paths).
 #[derive(Default)]
 struct MarkerEditorState {
-    inventory_tex: Option<egui::TextureId>,
+    // Handle must stay alive: dropping it frees the egui
+    // texture, and painting with the bare id renders nothing.
+    inventory_tex: Option<egui::TextureHandle>,
     inventory_size: Option<egui::Vec2>,
 }
 
