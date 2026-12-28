@@ -1401,7 +1401,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("\u{e429}").size(17.0 * fs).color(c32(GOLD)));
                             ui.add_space(6.0 * fs);
-                            text_colored(ui, GOLD, "Map panel");
+                            self.map_selector(ui, fs);
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {

@@ -35,7 +35,6 @@ impl App {
         // Age out stale inbox crops (also frees their fingerprints).
         self.learn
             .prune_inbox(crate::vision::icon_index::INBOX_MAX_AGE);
-        text_colored(ui, self.theme().heading, "Teach icons");
         ui.label(
             "Unrecognised icons land here automatically — pick a crop and name it to teach it (unnamed crops expire after 5 minutes).",
         );

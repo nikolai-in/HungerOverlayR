@@ -277,13 +277,10 @@ impl App {
     /// selector/zoom, marker layers + size, legend of current
     /// pins, and the Minimap settings/keybind (duplicated from
     /// Settings).
-    pub(super) fn map_sidebar(
-        &mut self,
-        ui: &mut Ui,
-        _images: &mut UiImages,
-        egui_state: &mut egui_winit::State,
-        compact: bool,
-    ) {
+    /// Map selector for the panel header: the current map name in
+    /// the title bar replaces the redundant "Map panel" label.
+    /// `fs` reserves room for the collapse button drawn after it.
+    pub(super) fn map_selector(&mut self, ui: &mut Ui, fs: f32) {
         self.ensure_map_markers();
         let map_list: Vec<(String, String)> = self
             .map
@@ -304,21 +301,19 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        if map_list.is_empty() {
+            text_disabled(ui, "No captured quest map data found yet.");
+            return;
+        }
         let map_name = map_list
             .iter()
             .find(|(slug, _)| slug == &self.map.selected)
             .map(|(_, name)| name.clone())
             .unwrap_or_else(|| "No map selected".to_string());
-        if map_list.is_empty() {
-            text_disabled(ui, "No captured quest map data found yet.");
-            return;
-        }
-
-        text_colored(ui, self.theme().heading, "Map");
         let mut picked_slug: Option<String> = None;
         egui::ComboBox::from_id_salt("map-select")
             .selected_text(map_name)
-            .width((ui.available_width() - 20.0).max(60.0))
+            .width((ui.available_width() - 34.0 * fs).max(60.0))
             .show_ui(ui, |ui| {
                 for (slug, name) in &map_list {
                     if ui
@@ -334,6 +329,16 @@ impl App {
             self.map.zoom = 1.0;
             self.map.pan = [0.0, 0.0];
         }
+    }
+
+    pub(super) fn map_sidebar(
+        &mut self,
+        ui: &mut Ui,
+        _images: &mut UiImages,
+        egui_state: &mut egui_winit::State,
+        compact: bool,
+    ) {
+        self.ensure_map_markers();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if small_btn(ui, "-##map-zoom-out").clicked() {
