@@ -193,9 +193,9 @@ impl App {
             }
         }
         if let Some(index) = selected {
+            // Detail renders beside the quest tree (see
+            // quests_single in shell_view).
             self.search_state.selected = Some(index);
-            // Detail lives in Search's right column now.
-            self.set_single_view(ViewKind::Search);
         }
     }
 

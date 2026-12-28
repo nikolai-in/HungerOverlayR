@@ -970,11 +970,7 @@ impl App {
             // get an outer scroll here so tall content scrolls
             // instead of growing the shell window (multi-mode
             // windows had vscroll for the same reason).
-            ViewKind::Quests => {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| ui.vertical(|ui| self.quests(ui, images)));
-            }
+            ViewKind::Quests => self.quests_single(ui, images),
             ViewKind::Keep => {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1149,36 +1145,82 @@ impl App {
                     Stroke::new(1.0, col),
                 );
             }
-            // Detail column (fills the rest). ScrollArea content
-            // inherits the parent layout, so force vertical here
-            // (parent is horizontal_top).
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.vertical(|ui| match self.search_state.selected {
-                        Some(index) => {
-                            // Floating detail card (inset from the
-                            // column edges, raised surface).
-                            ui.add_space(12.0 * fs);
-                            Frame::new()
-                                .fill(c32([0.086, 0.094, 0.114, 1.0]))
-                                .stroke(Stroke::new(1.0, c32(CARD_STROKE)))
-                                .corner_radius(CornerRadius::same(radius(fs, 12.0)))
-                                .inner_margin(Margin::symmetric(
-                                    (16.0 * fs) as i8,
-                                    (14.0 * fs) as i8,
-                                ))
-                                .outer_margin(Margin::symmetric((12.0 * fs) as i8, 0))
-                                .show(ui, |ui| {
-                                    self.detail(ui, index, images);
-                                });
-                        }
-                        None => {
-                            ui.add_space(24.0 * fs);
-                            text_disabled(ui, "Select a result to see its details here.");
-                        }
-                    })
-                });
+            self.detail_column(ui, images, "Select a result to see its details here.");
+        });
+    }
+
+    /// Right-hand detail column (floating card) shared by the
+    /// Search and Quests split layouts. ScrollArea content
+    /// inherits the parent layout, so force vertical here
+    /// (parent is horizontal_top).
+    fn detail_column(&mut self, ui: &mut Ui, images: &mut UiImages, placeholder: &str) {
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical(|ui| match self.search_state.selected {
+                    Some(index) => {
+                        // Floating detail card (inset from the
+                        // column edges, raised surface).
+                        ui.add_space(12.0 * fs);
+                        Frame::new()
+                            .fill(c32([0.086, 0.094, 0.114, 1.0]))
+                            .stroke(Stroke::new(1.0, c32(CARD_STROKE)))
+                            .corner_radius(CornerRadius::same(radius(fs, 12.0)))
+                            .inner_margin(Margin::symmetric(
+                                (16.0 * fs) as i8,
+                                (14.0 * fs) as i8,
+                            ))
+                            .outer_margin(Margin::symmetric((12.0 * fs) as i8, 0))
+                            .show(ui, |ui| {
+                                self.detail(ui, index, images);
+                            });
+                    }
+                    None => {
+                        ui.add_space(24.0 * fs);
+                        text_disabled(ui, placeholder);
+                    }
+                })
+            });
+    }
+
+    /// Quests view in single-pane: quest tree on the left,
+    /// detail card beside it on the right (tree stays open).
+    fn quests_single(&mut self, ui: &mut Ui, images: &mut UiImages) {
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+        let res_w = 540.0 * fs;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let scope_rect = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(
+                            ui.cursor().min,
+                            Vec2::new(res_w, ui.available_height()),
+                        ))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| {
+                        ui.set_width(res_w);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| self.quests(ui, images));
+                            });
+                    },
+                )
+                .response
+                .rect;
+            if let Some(tb) = self.shell_topbar_rect {
+                let col = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(scope_rect.max.x, tb.max.y + 6.0 * fs),
+                        Pos2::new(scope_rect.max.x, scope_rect.max.y),
+                    ],
+                    Stroke::new(1.0, col),
+                );
+            }
+            self.detail_column(ui, images, "Select a quest to see its details here.");
         });
     }
 
