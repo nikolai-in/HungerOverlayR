@@ -125,25 +125,21 @@ impl App {
                 selected: &mut selected,
             };
             let mut header = egui_table::HeaderRow::new(24.0 * fs);
-            header.groups = vec![0..1, 1..2, 2..3, 3..4, 4..5];
+            header.groups = vec![0..1, 1..2, 2..3];
             egui_table::Table::new()
                 .id_salt("keep-items")
                 .num_rows(rows.len() as u64)
                 .columns(vec![
                     // Range mins = initial widths: the first-frame
                     // content fit must not shrink columns below
-                    // their designed widths; OnParentResize then
+                    // their designed widths; auto-sizing then
                     // grows Item/Quests to fill the panel.
                     egui_table::Column::new(250.0 * fs)
                         .range(egui::Rangef::new(250.0 * fs, f32::INFINITY)),
                     egui_table::Column::new(210.0 * fs)
                         .range(egui::Rangef::new(210.0 * fs, f32::INFINITY)),
-                    egui_table::Column::new(92.0 * fs)
-                        .range(egui::Rangef::new(92.0 * fs, 150.0 * fs)),
-                    egui_table::Column::new(110.0 * fs)
-                        .range(egui::Rangef::new(110.0 * fs, 240.0 * fs)),
                     egui_table::Column::new(132.0 * fs)
-                        .range(egui::Rangef::new(132.0 * fs, 170.0 * fs)),
+                        .range(egui::Rangef::new(132.0 * fs, 200.0 * fs)),
                 ])
                 .headers(vec![header])
                 .num_sticky_cols(1)
@@ -177,8 +173,8 @@ impl App {
 }
 
 /// Keep list as an `egui_table`: aligned columns (Item /
-/// Quests / Status / Progress / Stock), sticky header,
-/// resizable widths. Clicking the item cell opens Detail.
+/// Quests / Stock), sticky header, resizable widths.
+/// Clicking the item cell opens Detail.
 struct KeepTable<'a> {
     db: &'a Database,
     rows: &'a [(KeepTabEntry, String, String)],
@@ -214,14 +210,12 @@ impl egui_table::TableDelegate for KeepTable<'_> {
         let label = match cell.col_range.start {
             0 => "Item",
             1 => "Quests",
-            2 => "Status",
-            3 => "Progress",
             _ => "Stock",
         };
         let text = RichText::new(label)
             .size(11.0 * fs)
             .color(c32([0.62, 0.65, 0.70, 1.0]));
-        if cell.col_range.start == 4 {
+        if cell.col_range.start == 2 {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(text);
             });
@@ -319,61 +313,6 @@ impl egui_table::TableDelegate for KeepTable<'_> {
                     RichText::new(text).color(c32([0.62, 0.65, 0.70, 1.0])),
                 );
                 resp.on_hover_text(full);
-            }
-            2 => {
-                ui.add_space((row_h - 22.0 * fs) / 2.0);
-                let label = self.style.label(kind, left);
-                let font = FontId::new(12.0 * fs, FontFamily::Proportional);
-                let painter = ui.painter().clone();
-                let tw = painter
-                    .layout_no_wrap(label.clone(), font.clone(), Color32::WHITE)
-                    .size()
-                    .x;
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(tw + 16.0 * fs, 22.0 * fs),
-                    Sense::hover(),
-                );
-                painter.rect_filled(
-                    rect,
-                    CornerRadius::same(radius(fs, 6.0)),
-                    c32(self.style.color_for(kind)),
-                );
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    font,
-                    Color32::WHITE,
-                );
-            }
-            3 => {
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), row_h),
-                    Sense::hover(),
-                );
-                let painter = ui.painter().clone();
-                let bar_w = (rect.width() - 12.0 * fs).max(10.0);
-                let bar_h = 8.0 * fs;
-                let bar = Rect::from_center_size(rect.center(), Vec2::new(bar_w, bar_h));
-                let rad = CornerRadius::same((bar_h / 2.0).round() as u8);
-                painter.rect_filled(bar, rad, c32([0.16, 0.17, 0.20, 1.0]));
-                let frac = if row.need > 0 {
-                    (have.max(0) as f32 / row.need as f32).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                if frac > 0.0 {
-                    let fill = Rect::from_min_size(
-                        bar.min,
-                        Vec2::new(bar_w * frac, bar_h),
-                    );
-                    let color = if left == 0 {
-                        [0.30, 0.80, 0.45, 1.0]
-                    } else {
-                        [0.89, 0.714, 0.333, 1.0]
-                    };
-                    painter.rect_filled(fill, rad, c32(color));
-                }
             }
             _ => {
                 ui.add_space((row_h - 26.0 * fs) / 2.0);

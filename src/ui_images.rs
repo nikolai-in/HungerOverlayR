@@ -211,10 +211,11 @@ impl UiImages {
                         };
                         let result = image::open(&file).ok().map(|img| {
                             let mut thumb = img.thumbnail(max_size, max_size).to_rgba8();
-                            let (width, height) = thumb.dimensions();
                             if cutout {
                                 dungeon_cutout(&mut thumb);
                             }
+                            let thumb = trim_to_content(thumb);
+                            let (width, height) = thumb.dimensions();
                             (thumb.into_raw(), width, height)
                         });
                         if result_tx.send((key, result)).is_err() {
@@ -308,6 +309,43 @@ impl UiImages {
     pub fn size_of(&self, id: TextureId) -> Option<egui::Vec2> {
         self.sizes.get(&id).copied()
     }
+}
+
+/// Crop a thumbnail to the bounding box of its visible art
+/// (alpha > 10 and luminance > 16, plus a small pad). Game
+/// icons are 128×128 canvases with the item often sitting
+/// off-centre (e.g. a diagonal trophy), so centring the raw
+/// texture in a slot leaves the art visibly off-centre;
+/// trimming first makes fit-and-centre painting align the art.
+fn trim_to_content(img: image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            let p = img.get_pixel(x, y);
+            let lum = (p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8;
+            if p[3] > 10 && lum > 16 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if x1 < x0 || y1 < y0 {
+        return img;
+    }
+    let pad = 3;
+    let x0 = x0.saturating_sub(pad);
+    let y0 = y0.saturating_sub(pad);
+    let x1 = (x1 + pad).min(w - 1);
+    let y1 = (y1 + pad).min(h - 1);
+    if x0 == 0 && y0 == 0 && x1 == w - 1 && y1 == h - 1 {
+        return img;
+    }
+    image::DynamicImage::ImageRgba8(img)
+        .crop_imm(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+        .to_rgba8()
 }
 
 /// Make the overworld background of a dungeon chart transparent,
