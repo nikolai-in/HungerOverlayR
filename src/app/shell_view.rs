@@ -108,7 +108,7 @@ impl App {
             Align2::LEFT_CENTER
         };
         painter.text(
-            Pos2::new(icon_x, rect.center().y),
+            Pos2::new(icon_x, rect.center().y + 21.0 * fs * 0.16),
             align,
             glyph,
             FontId::new(21.0 * fs, FontFamily::Proportional),
@@ -195,8 +195,10 @@ impl App {
             CARD_BG
         };
         painter.rect_filled(rect, CornerRadius::same((size * 0.22).round() as u8), c32(bg));
+        // Material glyphs sit ~0.16em above the layout center
+        // (measured); nudge down so the ink is centered.
         painter.text(
-            rect.center(),
+            Pos2::new(rect.center().x, rect.center().y + size * 0.088),
             Align2::CENTER_CENTER,
             glyph,
             FontId::new(size * 0.55, FontFamily::Proportional),
@@ -800,7 +802,10 @@ impl App {
             let gear_resp =
                 ui.interact(gear_rect, ui.auto_id_with("rail-settings"), Sense::click());
             painter.text(
-                gear_rect.center(),
+                Pos2::new(
+                    gear_rect.center().x,
+                    gear_rect.center().y + 20.0 * fs * 0.16,
+                ),
                 Align2::CENTER_CENTER,
                 "\u{e8b8}",
                 FontId::new(20.0 * fs, FontFamily::Proportional),
