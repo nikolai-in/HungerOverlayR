@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
     thread,
+    time::SystemTime,
 };
 
 use egui::{
@@ -99,6 +100,45 @@ pub struct UiImages {
     /// Finished decode results not yet uploaded (drained from
     /// `loaded_rx` by `poll_results`, uploaded by `drain_loaded`).
     ready: VecDeque<ThumbnailResult>,
+    /// HungerMine item slug -> icon relative path, parsed lazily
+    /// from `<data>/items.json` (+ `icons.json`), keyed by data dir
+    /// with the items.json (len, mtime) it was built from.
+    mine_icons: HashMap<PathBuf, (Option<(u64, SystemTime)>, Arc<HashMap<String, String>>)>,
+}
+
+/// Parse HungerMine `items.json` (+ `icons.json` texture->path map)
+/// into slug -> icon relative path. Keys are inserted under both the
+/// HungerMine slug and the legacy-style slug (apostrophe names
+/// differ: `muriels-box` vs `muriel-s-box`), so lookups by either
+/// DB format's record id hit.
+fn parse_mine_item_icons(items_json: &str, icons_json: &str) -> HashMap<String, String> {
+    let icons: HashMap<String, String> = serde_json::from_str(icons_json).unwrap_or_default();
+    let items: Vec<serde_json::Value> = serde_json::from_str(items_json).unwrap_or_default();
+    let mut out = HashMap::new();
+    for it in &items {
+        let Some(slug) = it.get("slug").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(tex) = it
+            .get("icon")
+            .and_then(|i| i.get("texture"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let rel = icons
+            .get(tex)
+            .cloned()
+            .unwrap_or_else(|| format!("icons/{tex}.png"));
+        out.insert(slug.to_string(), rel.clone());
+        if let Some(name) = it.get("name").and_then(|v| v.as_str()) {
+            let legacy = crate::mine_db::legacy_slug(name);
+            if !legacy.is_empty() {
+                out.entry(legacy).or_insert(rel);
+            }
+        }
+    }
+    out
 }
 
 impl UiImages {
@@ -123,6 +163,56 @@ impl UiImages {
             &format!("{}|{site_path}#{max_size}", data_dir.display()),
             false,
         )
+    }
+
+    fn mine_icon_path(&mut self, data_dir: &Path, slug: &str) -> Option<String> {
+        let items_path = data_dir.join("items.json");
+        let stamp = std::fs::metadata(&items_path).ok().and_then(|m| {
+            m.modified()
+                .ok()
+                .map(|t| (m.len(), t))
+        });
+        let fresh = self
+            .mine_icons
+            .get(data_dir)
+            .is_some_and(|(stamp_cached, _)| *stamp_cached == stamp);
+        if !fresh {
+            let map = match (&stamp, std::fs::read_to_string(&items_path)) {
+                (Some(_), Ok(items_json)) => {
+                    let icons_json =
+                        std::fs::read_to_string(data_dir.join("icons.json")).unwrap_or_default();
+                    Arc::new(parse_mine_item_icons(&items_json, &icons_json))
+                }
+                _ => Arc::new(HashMap::new()),
+            };
+            self.mine_icons.insert(data_dir.to_path_buf(), (stamp, map));
+        }
+        self.mine_icons
+            .get(data_dir)
+            .and_then(|(_, m)| m.get(slug).cloned())
+    }
+
+    /// Texture for an item by slug, preferring the HungerMine icon
+    /// (`icons/<Texture>.png` via the data dir's `items.json`) over
+    /// the record's own image path (which, under the legacy DB, is
+    /// the old site picture — a 3D render for weapons/armour). Falls
+    /// back to `fallback` (usually `record.image`) while the new
+    /// icon is missing on disk.
+    pub fn get_item(
+        &mut self,
+        ctx: &egui::Context,
+        data_dir: &Path,
+        slug: &str,
+        fallback: Option<&str>,
+        max_size: u32,
+    ) -> Option<TextureId> {
+        if let Some(rel) = self.mine_icon_path(data_dir, slug) {
+            let file = resolve_image_file(data_dir, &rel);
+            if file.exists() {
+                return self.get(ctx, data_dir, &rel, max_size);
+            }
+        }
+        fallback.and_then(|f| self.get(ctx, data_dir, f, max_size))
     }
 
     /// Dungeon-chart cutout variant: same image with the overworld
@@ -477,6 +567,32 @@ fn dungeon_cutout(rgba: &mut image::RgbaImage) {
 mod tests {
     use super::*;
     use egui::{Pos2, Vec2};
+
+    #[test]
+    fn parse_mine_item_icons_maps_both_slug_styles() {
+        let items = r#"[
+            {"slug":"muriels-box","name":"Muriel's Box","icon":{"texture":"T_UI_Item_MurielsBox"}},
+            {"slug":"flour","name":"Flour","icon":{"texture":"T_UI_Item_CoarseFlour"}},
+            {"slug":"no-icon","name":"No Icon","icon":null}
+        ]"#;
+        let icons = r#"{"T_UI_Item_MurielsBox":"icons/T_UI_Item_MurielsBox.png"}"#;
+        let map = parse_mine_item_icons(items, icons);
+        // HungerMine slug and legacy slug both resolve.
+        assert_eq!(
+            map.get("muriels-box").map(String::as_str),
+            Some("icons/T_UI_Item_MurielsBox.png")
+        );
+        assert_eq!(
+            map.get("muriel-s-box").map(String::as_str),
+            Some("icons/T_UI_Item_MurielsBox.png")
+        );
+        // Texture absent from icons.json falls back to icons/<tex>.png.
+        assert_eq!(
+            map.get("flour").map(String::as_str),
+            Some("icons/T_UI_Item_CoarseFlour.png")
+        );
+        assert!(!map.contains_key("no-icon"));
+    }
 
     #[test]
     fn fitted_rect_centroid_shifts_off_centre_art_toward_centre() {

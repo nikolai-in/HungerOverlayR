@@ -293,9 +293,18 @@ impl App {
                                         );
                                         let tex = db
                                             .record_by_path(&row.path)
-                                            .and_then(|(_, item)| item.image.as_deref())
-                                            .and_then(|p| {
-                                                images.get(&ctx, &data_dir, p, 64)
+                                            .and_then(|(_, item)| {
+                                                // Prefer the HungerMine icon for this
+                                                // slug over the record's image path
+                                                // (legacy DB records carry old site
+                                                // pictures / 3D renders).
+                                                images.get_item(
+                                                    &ctx,
+                                                    &data_dir,
+                                                    &item.id,
+                                                    item.image.as_deref(),
+                                                    64,
+                                                )
                                             });
                                         if let Some(tex) = tex {
                                             // Fit-preserve aspect
