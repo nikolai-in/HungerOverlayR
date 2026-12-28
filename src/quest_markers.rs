@@ -1388,11 +1388,13 @@ pub fn build_item_spots(
     if let Some(db) = db {
         // Gathering records share the item slug in both layouts;
         // seeding both keeps labels/images when only one exists.
-        for r in db
-            .records
-            .iter()
-            .filter(|r| r.section == "gathering" || r.section == "items")
-        {
+        // Recipes seed too: recipe scrolls are physical items (in
+        // the legacy layout they lived in the items section; in
+        // HungerMine they are their own section) and should be
+        // pin-able like any other item.
+        for r in db.records.iter().filter(|r| {
+            r.section == "gathering" || r.section == "items" || r.section == "recipes"
+        }) {
             let e = out.entry(r.id.clone()).or_insert_with(|| ItemSpotEntry {
                 label: r.id.clone(),
                 img: None,
@@ -1477,7 +1479,12 @@ pub fn build_item_spots(
         }
     }
 
-    out.retain(|_, e| !e.drops.is_empty() || !e.spots.is_empty());
+    // Keep every seeded catalog item even without spots/drops:
+    // HungerMine records carry no container-drop odds (their Obtain
+    // tabs list loot tables, and the export has no spawner->source
+    // join), so filtering here made most items (175 of 617+)
+    // un-pinnable — including Arsenic and Flour, which only exist
+    // inside containers. Spotless pins simply show no markers yet.
     out
 }
 
@@ -2542,7 +2549,9 @@ mod tests {
 
         let containers = build_container_spots(&points, &maps);
         let items = build_item_spots(&points, &maps, Some(&db));
-        assert!(!items.contains_key("nowhere"));
+        // Seeded catalog items stay pin-able even with no spots or
+        // drops (HungerMine records carry no container odds).
+        assert!(items.contains_key("nowhere"));
         let data = QuestMarkersData {
             build: None,
             maps,
