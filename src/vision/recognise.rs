@@ -11,11 +11,14 @@ use super::{
 
 pub fn accepted(score: f64, margin: f64) -> bool {
     // Tuned on HungerStash.mp4 + HungerStash2.mp4 replay probes:
-    // the 0.85/margin>=0.10 arm recovers whole rows of correctly
+    // the 0.84/margin>=0.10 arm recovers whole rows of correctly
     // matched items whose runner-up is a near-identical sibling
     // (e.g. Muriel's Box bags at score 0.90-0.92, margin 0.14;
-    // Silver Keys at 0.87/0.12-0.14), verified against crops.
-    (score >= 0.93 && margin >= 0.02) || (score >= 0.85 && margin >= 0.10)
+    // Silver Keys at 0.87/0.12-0.14; the Black Dragoon Cuirass slot
+    // at 0.849/0.109 — the last unrecognised of Stash2's 231), all
+    // verified against crops. Margin below 0.10 stays rejected:
+    // the 0.85-0.90/margin<0.10 band is mostly empty UI slots.
+    (score >= 0.93 && margin >= 0.02) || (score >= 0.84 && margin >= 0.10)
 }
 
 fn cell_samples(frame: &Frame<'_>, c: Cell) -> Vec<f32> {
