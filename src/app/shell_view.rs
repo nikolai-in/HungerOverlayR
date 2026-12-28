@@ -1186,17 +1186,14 @@ impl App {
             .unwrap_or(content_rect.min.y - 10.0 * fs);
         // Bottom flush with the frame stroke's inner edge
         // (approx_outer minus the 2.5px stroke): the map runs
-        // right up to the bronze border without painting over
-        // it or poking past the rounded corners. (Anchored to
+        // right up to the bronze border. (Anchored to
         // approx_outer: the content scope's own max_rect bottom
         // lands a few px short of the inner edge, which left a
-        // frame-fill band under the map.) The right edge is
-        // inset by the stroke width too, so the bleed rect's
-        // square bottom-right corner stays inside the frame's
-        // corner arc instead of poking through the border.
+        // frame-fill band under the map.) The border arc is
+        // repainted over the bleed's square corner below.
         let bleed = Rect::from_min_max(
             Pos2::new(content_rect.min.x - 10.0 * fs, bleed_top),
-            Pos2::new(content_rect.max.x - 2.5, approx_outer.max.y - 2.5),
+            Pos2::new(content_rect.max.x, approx_outer.max.y - 2.5),
         );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -1205,10 +1202,44 @@ impl App {
         );
         child.set_clip_rect(bleed);
         self.map(&mut child, images, panel_w + 12.0 * fs);
-        // Float the panel below the top bar.
+        // Repaint the bronze border arc over the bleed's square
+        // bottom-right corner (the map paints over the stroke
+        // band there; the tip beyond the arc is sub-2px).
+        {
+            let theme = self.theme();
+            let alpha = self.opacity();
+            let border_col = c32([
+                theme.border[0],
+                theme.border[1],
+                theme.border[2],
+                theme.border[3] * alpha,
+            ]);
+            let c = Pos2::new(
+                approx_outer.max.x - 12.0,
+                approx_outer.max.y - 12.0,
+            );
+            let mut pts = Vec::with_capacity(9);
+            for i in 0..=8 {
+                let a = i as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+                pts.push(Pos2::new(
+                    c.x + a.cos() * 10.75,
+                    c.y + a.sin() * 10.75,
+                ));
+            }
+            ui.painter().add(egui::epaint::Shape::Path(
+                egui::epaint::PathShape::line(
+                    pts,
+                    egui::epaint::PathStroke::new(2.5, border_col),
+                ),
+            ));
+        }
+        // Float the panel below the top bar; its right/bottom
+        // edges run flush to the bleed edges so the panel masks
+        // the bleed rect's square bottom-right corner at the
+        // frame arc.
         let py = bleed.min.y + 12.0 * fs;
-        let panel_h = (bleed.max.y - py - 12.0 * fs).max(200.0 * fs);
-        let px = bleed.max.x - panel_w - 12.0 * fs;
+        let panel_h = (bleed.max.y - py - 2.5).max(200.0 * fs);
+        let px = bleed.max.x - panel_w - 2.5;
         // Inline child UI over the map (not a nested Window: a
         // nested Area loses the layering fight against the shell
         // whenever the shell is clicked to front).
