@@ -68,6 +68,11 @@ impl App {
             .copied()
             .filter(|&i| db.records[i].record_type.as_deref() == Some("Standalone"))
             .collect();
+        let done_list: Vec<usize> = quests
+            .iter()
+            .filter(|q| done.contains(q.id.as_str()))
+            .filter_map(|q| db.quests_by_id.get(&q.id).copied())
+            .collect();
 
         ui.separator();
 
@@ -94,6 +99,7 @@ impl App {
                             "pinned",
                             &pinned,
                             &pinned_ids,
+                            &done,
                             &mut selected,
                             &mut actions,
                         );
@@ -114,6 +120,7 @@ impl App {
                         "available",
                         &story_available,
                         &pinned_ids,
+                        &done,
                         &mut selected,
                         &mut actions,
                     );
@@ -137,11 +144,33 @@ impl App {
                             "standalone",
                             &standalone_available,
                             &pinned_ids,
+                            &done,
                             &mut selected,
                             &mut actions,
                         );
                     });
                 }
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Done ({})", done_list.len()))
+                        .color(c32([0.55, 0.75, 0.6, 1.0])),
+                )
+                .id_salt("section-done")
+                .default_open(false)
+                .show(ui, |ui| {
+                    self.quest_rows(
+                        ui,
+                        db,
+                        &ctx,
+                        images,
+                        "done",
+                        &done_list,
+                        &pinned_ids,
+                        &done,
+                        &mut selected,
+                        &mut actions,
+                    );
+                });
                 ui.add_space(4.0);
                 egui::CollapsingHeader::new(
                     RichText::new("Quest giver progress").color(c32([0.6, 0.8, 1.0, 1.0])),
@@ -211,6 +240,7 @@ impl App {
         section: &str,
         rows: &[usize],
         pinned_ids: &[String],
+        done: &HashSet<&str>,
         selected: &mut Option<usize>,
         actions: &mut Vec<QuestAction>,
     ) {
@@ -246,7 +276,12 @@ impl App {
                     if !meta.is_empty() {
                         text_disabled(ui, meta.as_str());
                     }
-                    if small_btn(ui, format!("Done##done-{}", q.id)).clicked() {
+                    let done_label = if done.contains(q.id.as_str()) {
+                        "Undone"
+                    } else {
+                        "Done"
+                    };
+                    if small_btn(ui, format!("{done_label}##done-{}", q.id)).clicked() {
                         actions.push(QuestAction::MarkDone(idx));
                         row_clicked = false;
                     }
