@@ -281,9 +281,16 @@ impl egui_table::TableDelegate for KeepTable<'_> {
                         .and_then(|(_, item)| item.image.as_deref())
                         .and_then(|p| self.images.get(&self.ctx, self.data_dir, p, 64));
                     if let Some(tex) = tex {
+                        // Fit-preserve aspect, centred in the slot
+                        // (source icons are not all square).
+                        let dest = self
+                            .images
+                            .size_of(tex)
+                            .map(|s| crate::ui_images::fitted_rect(s, slot.shrink(3.0 * fs)))
+                            .unwrap_or_else(|| slot.shrink(3.0 * fs));
                         painter.image(
                             tex,
-                            slot.shrink(3.0 * fs),
+                            dest,
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );

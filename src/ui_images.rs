@@ -9,7 +9,9 @@ use std::{
     thread,
 };
 
-use egui::{Color32, TextureFilter, TextureHandle, TextureId, TextureOptions, TextureWrapMode};
+use egui::{
+    Color32, Rect, TextureFilter, TextureHandle, TextureId, TextureOptions, TextureWrapMode,
+};
 
 use crate::image_path::image_file;
 
@@ -39,9 +41,21 @@ fn color_image(rgba: &[u8], width: u32, height: u32) -> egui::ColorImage {
     egui::ColorImage::new([width as usize, height as usize], pixels)
 }
 
+/// Largest rect with `tex_size`'s aspect that fits `within`,
+/// centred inside it. For painting aspect-preserved thumbnails
+/// into square slots without stretching/offsetting the art.
+pub fn fitted_rect(tex_size: egui::Vec2, within: Rect) -> Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+        return within;
+    }
+    let s = (within.width() / tex_size.x).min(within.height() / tex_size.y);
+    Rect::from_center_size(within.center(), tex_size * s)
+}
+
 #[derive(Default)]
 pub struct UiImages {
     ids: HashMap<String, TextureHandle>,
+    sizes: HashMap<TextureId, egui::Vec2>,
     // Re-uploadable textures (e.g. the live video replay preview), keyed by
     // name, with the generation of the last upload for change detection.
     dynamic: HashMap<String, (TextureHandle, u64)>,
@@ -225,6 +239,8 @@ impl UiImages {
                         color_image(&rgba, width, height),
                         texture_options(),
                     );
+                    self.sizes
+                        .insert(handle.id(), egui::Vec2::new(width as f32, height as f32));
                     self.ids.insert(key, handle);
                 }
                 None => {
@@ -267,11 +283,16 @@ impl UiImages {
             Some((handle, uploaded_generation)) => {
                 handle.set(image, texture_options());
                 *uploaded_generation = generation;
-                Some(handle.id())
+                let id = handle.id();
+                self.sizes
+                    .insert(id, egui::Vec2::new(width as f32, height as f32));
+                Some(id)
             }
             None => {
                 let handle = ctx.load_texture(key, image, texture_options());
                 let id = handle.id();
+                self.sizes
+                    .insert(id, egui::Vec2::new(width as f32, height as f32));
                 self.dynamic.insert(key.to_string(), (handle, generation));
                 Some(id)
             }
@@ -280,6 +301,12 @@ impl UiImages {
 
     pub fn cached_count(&self) -> usize {
         self.ids.len()
+    }
+
+    /// Pixel size of an uploaded texture (for aspect-preserving
+    /// fit-and-centre painting into fixed slots).
+    pub fn size_of(&self, id: TextureId) -> Option<egui::Vec2> {
+        self.sizes.get(&id).copied()
     }
 }
 
