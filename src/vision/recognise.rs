@@ -263,19 +263,35 @@ impl Recogniser {
         region: Option<PartialRegion>,
     ) -> RecogniseResult {
         let screen = menu_open(frame);
+        // Exclusive-fullscreen fallback: a mode switch can letterbox
+        // or rescale the captured frame, shifting the BACK button
+        // outside menu_open's slack while the inventory grid itself
+        // is perfectly findable (map tracking, with its own scale
+        // search, is unaffected — which is how this presented as
+        // "map markers work, item badges don't"). A dense grid is
+        // strong evidence of an inventory-like screen on its own.
+        let mut forced_open = false;
         if !screen.open && !force {
-            self.layout = None;
-            return RecogniseResult {
-                open: false,
-                screen,
-                cells: Vec::new(),
-            };
+            let gray = to_gray(frame);
+            let cells = find_cells(frame, Some(&gray));
+            if cells.len() < 24 {
+                self.layout = None;
+                return RecogniseResult {
+                    open: false,
+                    screen,
+                    cells: Vec::new(),
+                };
+            }
+            forced_open = true;
+            self.layout = Some((frame.width, frame.height, cells));
         }
         let same_size = self
             .layout
             .as_ref()
             .is_some_and(|(w, h, _)| *w == frame.width && *h == frame.height);
-        if let (Some(reg), true) = (region, same_size) {
+        if forced_open {
+            // Layout came from the fallback probe above.
+        } else if let (Some(reg), true) = (region, same_size) {
             if let Some((_, _, cells)) = &mut self.layout {
                 let found = find_cells_in_region(frame, reg.crop);
                 *cells = merge_cells(cells, &found, reg.changed);
@@ -297,7 +313,7 @@ impl Recogniser {
             .map(|c| self.classify(frame, index, c, eager))
             .collect();
         RecogniseResult {
-            open: screen.open,
+            open: screen.open || forced_open,
             screen,
             cells,
         }
