@@ -1184,14 +1184,16 @@ impl App {
             .shell_topbar_rect
             .map(|tb| tb.max.y)
             .unwrap_or(content_rect.min.y - 10.0 * fs);
-        // Bottom extends over the frame stroke to the window's
-        // outer edge, so no border line shows under the map.
-        // (Anchored to approx_outer: the content scope's own
-        // max_rect bottom lands a few px short of the inner
-        // edge, which left a frame-fill band under the map.)
+        // Bottom flush with the frame stroke's inner edge
+        // (approx_outer minus the 2.5px stroke): the map runs
+        // right up to the bronze border without painting over
+        // it or poking past the rounded corners. (Anchored to
+        // approx_outer: the content scope's own max_rect bottom
+        // lands a few px short of the inner edge, which left a
+        // frame-fill band under the map.)
         let bleed = Rect::from_min_max(
             Pos2::new(content_rect.min.x - 10.0 * fs, bleed_top),
-            Pos2::new(content_rect.max.x, approx_outer.max.y),
+            Pos2::new(content_rect.max.x, approx_outer.max.y - 2.5),
         );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
