@@ -955,7 +955,10 @@ impl App {
             let fs = self.prefs.font_scale.clamp(0.75, 1.75);
             let corner_r = 12.0 * fs;
             let stroke_w = 2.5;
-            let r_in = corner_r - stroke_w;
+            // +0.5px bias: err toward covering the stroke's
+            // inner edge (invisible) rather than leaving a
+            // frame-fill sliver inside the arc.
+            let r_in = corner_r - stroke_w + 0.5;
             // Arc center: base_clip's bottom-right is the frame
             // stroke's inner edge (outer corner inset by stroke).
             let c = Pos2::new(
@@ -966,17 +969,18 @@ impl App {
                 base_clip.min,
                 Pos2::new(base_clip.max.x, c.y),
             ))];
-            // Fine bands sampled at mid-height: coverage error
-            // vs the true arc stays under ~0.5px (coarse bands
-            // sampled at the band bottom left a visible 1px
-            // frame-fill sliver along the lower arc).
-            let band_h = 0.75;
-            let bands = (r_in / band_h).ceil() as usize;
+            // Equal-angle bands sampled at mid-angle: coverage
+            // error vs the true arc stays sub-pixel everywhere
+            // (equal-height bands error most near the arc's
+            // bottom, where the slope is steepest, leaving a
+            // visible frame-fill sliver there).
+            let bands = 24usize;
             for i in 0..bands {
-                let y0 = c.y + i as f32 * band_h;
-                let y1 = (y0 + band_h).min(base_clip.max.y);
-                let dy = (y0 + y1) * 0.5 - c.y;
-                let dx = (r_in * r_in - dy * dy).max(0.0).sqrt();
+                let a0 = i as f32 / bands as f32 * std::f32::consts::FRAC_PI_2;
+                let a1 = (i as f32 + 1.0) / bands as f32 * std::f32::consts::FRAC_PI_2;
+                let y0 = c.y + r_in * a0.sin();
+                let y1 = (c.y + r_in * a1.sin()).min(base_clip.max.y);
+                let dx = r_in * ((a0 + a1) * 0.5).cos();
                 v.push(base_clip.intersect(Rect::from_min_max(
                     Pos2::new(base_clip.min.x, y0),
                     Pos2::new(c.x + dx, y1),
