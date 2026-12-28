@@ -261,8 +261,9 @@ impl App {
                 text_colored(ui, self.theme().heading, "Inventory preview");
                 text_disabled(
                     ui,
-                    "The Items section of an inventory screenshot at native \
-                     pixel size (1:1), your style overlaid on its cells.",
+                    "The Items section of an inventory screenshot at in-game \
+                     scale (1:1 at 1080p, fitted to the panel), your style \
+                     overlaid on its cells.",
                 );
                 ui.add_space(8.0);
                 self.inventory_preview_box(ui, images);
@@ -306,14 +307,18 @@ impl App {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let style = self.badge_style();
         let tex = self.inventory_texture(ui, images);
-        // Displayed at in-game scale: native pixels at ≤1080p,
-        // scaled up above 1080 (matching the marker renderer's
-        // display-height boost), badges scaled along with the box.
-        let scale = (ui.ctx().content_rect().height() / 1080.0).clamp(1.0, 2.0);
+        // Displayed at in-game scale, fitted to the panel: 1:1
+        // at ≤1080p, scaled up above 1080 (matching the marker
+        // renderer's display-height boost) only when the panel
+        // has room; scaled down to fit narrower panels. Badges
+        // scale along with the box.
+        let game_scale = (ui.ctx().content_rect().height() / 1080.0).clamp(1.0, 2.0);
+        let native = tex
+            .map(|(_, size)| size)
+            .unwrap_or(Vec2::new(INV_CROP_W as f32, INV_CROP_H as f32));
+        let scale = game_scale.min((ui.available_width() / native.x).max(0.1));
         let fs = fs * scale;
-        let (box_w, box_h) = tex
-            .map(|(_, size)| (size.x * scale, size.y * scale))
-            .unwrap_or((INV_CROP_W as f32 * scale, INV_CROP_H as f32 * scale));
+        let (box_w, box_h) = (native.x * scale, native.y * scale);
         let mut rect = None;
         ui.horizontal(|ui| {
             ui.add_space(((ui.available_width() - box_w) / 2.0).max(0.0));
