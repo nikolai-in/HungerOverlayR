@@ -126,25 +126,35 @@ impl App {
             };
             let mut header = egui_table::HeaderRow::new(24.0 * fs);
             header.groups = vec![0..1, 1..2, 2..3];
-            egui_table::Table::new()
+            let table = egui_table::Table::new()
                 .id_salt("keep-items")
                 .num_rows(rows.len() as u64)
                 .columns(vec![
-                    // Columns fit their content on the first frame
-                    // (AutoSizeMode::Never below keeps those widths;
-                    // ranges only bound manual drags).
-                    egui_table::Column::new(220.0 * fs)
-                        .range(egui::Rangef::new(150.0 * fs, 420.0 * fs)),
-                    egui_table::Column::new(240.0 * fs)
-                        .range(egui::Rangef::new(140.0 * fs, 520.0 * fs)),
-                    egui_table::Column::new(132.0 * fs)
-                        .range(egui::Rangef::new(120.0 * fs, 170.0 * fs)),
+                    // Wide columns (≥1.5× the content-fit widths);
+                    // Always auto-sizing fills the panel.
+                    egui_table::Column::new(340.0 * fs)
+                        .range(egui::Rangef::new(230.0 * fs, f32::INFINITY)),
+                    egui_table::Column::new(360.0 * fs)
+                        .range(egui::Rangef::new(220.0 * fs, f32::INFINITY)),
+                    egui_table::Column::new(165.0 * fs)
+                        .range(egui::Rangef::new(150.0 * fs, 220.0 * fs)),
                 ])
                 .headers(vec![header])
                 .num_sticky_cols(1)
-                .auto_size_mode(egui_table::AutoSizeMode::Never)
-                .highlight_hovered_row(true)
-                .show(ui, &mut delegate);
+                .auto_size_mode(egui_table::AutoSizeMode::Always)
+                .highlight_hovered_row(true);
+            // Show the table inside a panel-width slot clipped
+            // to itself: the table's internal scroll paints rows
+            // past the viewport bottom, which must not escape
+            // the window (it previously bled below the border).
+            let (slot, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(slot)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            child.shrink_clip_rect(slot);
+            table.show(&mut child, &mut delegate);
         }
         let stock_changed = !stock_updates.is_empty();
         for (path, value) in stock_updates {
@@ -211,16 +221,14 @@ impl egui_table::TableDelegate for KeepTable<'_> {
             1 => "Quests",
             _ => "Stock",
         };
-        let text = RichText::new(label)
-            .size(11.0 * fs)
-            .color(c32([0.62, 0.65, 0.70, 1.0]));
-        if cell.col_range.start == 2 {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(text);
-            });
-        } else {
-            ui.label(text);
-        }
+        let rect = ui.max_rect();
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::new(11.0 * fs, FontFamily::Proportional),
+            c32([0.62, 0.65, 0.70, 1.0]),
+        );
     }
 
     fn default_row_height(&self) -> f32 {
@@ -278,7 +286,7 @@ impl egui_table::TableDelegate for KeepTable<'_> {
                         // centroid in the slot (source icons draw
                         // the item off-centre in their canvas),
                         // clipped to the slot interior.
-                        let within = slot.shrink(3.0 * fs);
+                        let within = slot.shrink(4.0 * fs);
                         let dest = match (self.images.size_of(tex), self.images.centroid_of(tex)) {
                             (Some(size), Some(centroid)) => {
                                 crate::ui_images::fitted_rect_centroid(size, centroid, within)

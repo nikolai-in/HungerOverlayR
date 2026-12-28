@@ -399,7 +399,11 @@ fn trim_to_content(img: image::RgbaImage) -> (image::RgbaImage, f32, f32) {
                 continue;
             }
             let lum = (p[0] as i32 * 77 + p[1] as i32 * 150 + p[2] as i32 * 29) >> 8;
-            let wt = (lum - 16).max(0) as f64;
+            // Square the excess so the bright art core (not the
+            // faint background glow included in the bbox)
+            // drives the centroid.
+            let e = (lum - 16).max(0) as f64;
+            let wt = e * e;
             sx += x as f64 * wt;
             sy += y as f64 * wt;
             sw += wt;
