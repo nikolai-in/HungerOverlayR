@@ -1230,7 +1230,8 @@ impl App {
         // fit just the expand button's height.
         let py = bleed.min.y + 12.0 * fs;
         let panel_h = if collapsed {
-            52.0 * fs
+            // expand btn + zoom + / slider / − + readout + margins
+            340.0 * fs
         } else {
             (bleed.max.y - py - 2.5).max(200.0 * fs)
         };
@@ -1270,12 +1271,66 @@ impl App {
                 .style(std::sync::Arc::new(panel_style)),
         );
         if collapsed {
-            // Single expand button (right_panel_open).
+            // Expand button + zoom controls in the slim strip:
+            // + button, vertical slider, − button, % readout.
             child.vertical_centered(|ui| {
                 if self.icon_button(ui, "\u{f704}", 36.0 * fs, false, "Expand panel") {
                     self.prefs.map_panel_collapsed = false;
                     self.save_prefs();
                 }
+                ui.add_space(8.0 * fs);
+                if self.icon_button(ui, "\u{e145}", 36.0 * fs, false, "Zoom in") {
+                    self.map.zoom = (self.map.zoom * 1.25).clamp(1.0, 8.0);
+                }
+                ui.add_space(8.0 * fs);
+                let track_h = 110.0 * fs;
+                let (track_area, slider_resp) = ui.allocate_exact_size(
+                    Vec2::new(36.0 * fs, track_h),
+                    Sense::click_and_drag(),
+                );
+                let cx = track_area.center().x;
+                let track = Rect::from_min_size(
+                    Pos2::new(cx - 2.0 * fs, track_area.min.y + 6.0 * fs),
+                    Vec2::new(4.0 * fs, track_h - 12.0 * fs),
+                );
+                let painter = ui.painter().clone();
+                painter.rect_filled(
+                    track,
+                    CornerRadius::same(2),
+                    c32([0.22, 0.23, 0.27, 1.0]),
+                );
+                let t = (self.map.zoom.ln() / 8.0f32.ln()).clamp(0.0, 1.0);
+                let handle_y = track.max.y - t * track.height();
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(track.min.x, handle_y),
+                        track.max,
+                    ),
+                    CornerRadius::same(2),
+                    c32(GOLD),
+                );
+                painter.circle_filled(
+                    Pos2::new(cx, handle_y),
+                    7.0 * fs,
+                    c32([0.949, 0.949, 0.941, 1.0]),
+                );
+                if slider_resp.dragged() || slider_resp.clicked() {
+                    if let Some(p) = slider_resp.interact_pointer_pos() {
+                        let tt = ((track.max.y - p.y) / track.height()).clamp(0.0, 1.0);
+                        self.map.zoom = 8.0f32.powf(tt).clamp(1.0, 8.0);
+                    }
+                }
+                slider_resp.on_hover_cursor(egui::CursorIcon::Grab);
+                ui.add_space(8.0 * fs);
+                if self.icon_button(ui, "\u{e15b}", 36.0 * fs, false, "Zoom out") {
+                    self.map.zoom = (self.map.zoom / 1.25).clamp(1.0, 8.0);
+                }
+                ui.add_space(4.0 * fs);
+                ui.label(
+                    RichText::new(format!("{:.0}%", self.map.zoom * 100.0))
+                        .size(11.0 * fs)
+                        .color(c32([0.655, 0.671, 0.702, 1.0])),
+                );
             });
         } else {
             egui::ScrollArea::vertical()
