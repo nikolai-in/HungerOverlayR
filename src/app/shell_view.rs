@@ -379,10 +379,9 @@ impl App {
                 // Flush separator lines painted exactly on the
                 // rail/content and topbar/content boundaries
                 // (flush with the sidebar/topbar surfaces, so no
-                // board-color sliver shows beside them). No line
-                // between sidebar and top bar; the under-topbar
-                // line connects straight into the sidebar edge,
-                // and the vertical line runs from there down.
+                // board-color sliver shows beside them). The
+                // vertical line runs beside the top bar too, and
+                // the under-topbar line connects into it.
                 if let Some(rail_rect) = rail_rect_cap {
                     let painter = ui.painter().clone();
                     let line_col = ui.visuals().widgets.noninteractive.bg_stroke.color;
@@ -392,8 +391,14 @@ impl App {
                     match self.shell_topbar_rect {
                         Some(tb) => {
                             let hy = tb.max.y;
+                            // Vertical line runs the full height
+                            // (through the top-bar band too), flush
+                            // on the rail edge with no bg gap.
                             painter.line_segment(
-                                [Pos2::new(cx, hy), Pos2::new(cx, bottom)],
+                                [
+                                    Pos2::new(cx, approx_outer.min.y + 2.5),
+                                    Pos2::new(cx, bottom),
+                                ],
                                 line,
                             );
                             painter.line_segment(
