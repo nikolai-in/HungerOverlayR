@@ -61,13 +61,6 @@ impl App {
     }
 
     fn marker_editor_controls(&mut self, ui: &mut Ui) {
-        text_disabled(
-            ui,
-            "How item badges and prices are drawn over the game window. \
-             Changes apply immediately; the preview shows the current style.",
-        );
-        ui.add_space(10.0);
-
         egui::CollapsingHeader::new("Badges")
             .default_open(true)
             .show(ui, |ui| {
@@ -96,7 +89,6 @@ impl App {
                 // Chip anchor within the item cell.
                 let current = BadgeAnchor::from_pref(&self.prefs.badge_anchor);
                 let mut picked = None;
-                ui.label("Badge position");
                 egui::ComboBox::from_id_salt("marker-badge-anchor")
                     .selected_text(current.label())
                     .show_ui(ui, |ui| {
@@ -166,7 +158,6 @@ impl App {
                 }
                 let current = PriceAnchor::from_pref(&self.prefs.price_anchor);
                 let mut picked = None;
-                ui.label("Price position");
                 egui::ComboBox::from_id_salt("marker-price-anchor")
                     .selected_text(current.label())
                     .show_ui(ui, |ui| {
@@ -207,11 +198,6 @@ impl App {
                 ] {
                     self.marker_color_row(ui, kind, label);
                 }
-                text_disabled(
-                    ui,
-                    "A customised Price colour tints all price digits one colour \
-                     (default: gold/silver/copper per coin).",
-                );
             });
 
         ui.add_space(10.0);
@@ -262,33 +248,8 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                text_colored(ui, self.theme().heading, "Item mockup");
-                text_disabled(
-                    ui,
-                    "Drag the badge chip or the price to fine-place it \
-                     (offset from its anchor, clamped inside the cell). \
-                     Drag the chip's or the price's corner handle to scale \
-                     badges/prices individually. \
-                     Double-click the chip or price to reset its offset.",
-                );
-                if !self.prefs.in_game_markers {
-                    text_disabled(
-                        ui,
-                        "Note: in-game markers are off (Settings → Markers), so nothing \
-                         is drawn over the game right now.",
-                    );
-                }
-                ui.add_space(8.0);
                 self.marker_editor_mockup(ui, images);
                 ui.add_space(16.0);
-                text_colored(ui, self.theme().heading, "Inventory preview");
-                text_disabled(
-                    ui,
-                    "The Items section of an inventory screenshot at in-game \
-                     scale for your display resolution (1:1 at 1080p), your \
-                     style overlaid on its cells.",
-                );
-                ui.add_space(8.0);
                 self.inventory_preview_box(ui, images);
             });
     }
@@ -639,18 +600,6 @@ impl App {
         }
 
         ui.add_space(6.0);
-        text_disabled(
-            ui,
-            format!(
-                "Badge offset {:.2}, {:.2} · Price offset {:.2}, {:.2} · Badge scale {:.2} · Price scale {:.2}",
-                self.prefs.badge_offset[0],
-                self.prefs.badge_offset[1],
-                self.prefs.price_offset[0],
-                self.prefs.price_offset[1],
-                self.prefs.badge_text_scale,
-                self.prefs.price_text_scale,
-            ),
-        );
         if small_btn(ui, "Reset offsets").clicked() {
             self.prefs.badge_offset = [0.0, 0.0];
             self.prefs.price_offset = [0.0, 0.0];
