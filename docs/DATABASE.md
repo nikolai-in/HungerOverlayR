@@ -21,7 +21,10 @@ one whenever both are present:
 - `Database::load_from_dir(dir)` (`src/db.rs`) is the single entry
   point: if `dir/items.json` exists it loads the HungerMine layout via
   `src/mine_db.rs`, otherwise it falls back to `dir/db.json`.
-  `has_game_data(dir)` is the corresponding presence check.
+  `has_game_data(dir)` is the corresponding presence check. A user
+  setting (**Settings → Game data → "Prefer legacy data"**, persisted
+  as `prefer_legacy_data`, default off) flips the preference via
+  `load_from_dir_pref`; the catalog reloads immediately on toggle.
 - `mine_db` synthesizes the legacy `Record` shape (sections, facts,
   objectives, rewards, tabs) from the split files, so search, detail
   views, quest progress, Items-to-Keep, and the icon recogniser work
