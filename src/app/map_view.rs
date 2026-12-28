@@ -311,13 +311,6 @@ impl App {
             return;
         }
 
-        let selected_is_dungeon = self.map.markers.as_ref().is_some_and(|markers| {
-            markers
-                .maps
-                .iter()
-                .any(|m| m.slug == self.map.selected && m.parent.is_some())
-        });
-        if !compact {
         text_colored(ui, self.theme().heading, "Map");
         let mut picked_slug: Option<String> = None;
         egui::ComboBox::from_id_salt("map-select")
@@ -367,10 +360,8 @@ impl App {
             }
             resp.on_hover_text("Off: show only the dungeon fills (overworld background hidden).");
         }
-        }
         // Presets: built-in dungeon groups (dungeon maps only) plus
         // user pin presets, shareable as JSON via the clipboard.
-        if !compact {
         self.ensure_map_presets();
         {
             let builtin: Vec<(String, Vec<String>)> = if selected_is_dungeon {
@@ -578,7 +569,6 @@ impl App {
                 }
                 None => {}
             }
-        }
         }
         ui.separator();
         text_colored(ui, self.theme().heading, "Markers");
