@@ -1107,10 +1107,6 @@ pub struct App {
     /// Last frame's search field rect (excluded from the
     /// top-bar move-drag zone so text selection still works).
     shell_field_rect: Option<egui::Rect>,
-    /// Last frame's top-bar rect (its bottom edge is where the
-    /// flush horizontal separator sits and inner vertical
-    /// separators start).
-    shell_topbar_rect: Option<egui::Rect>,
 }
 
 impl App {
@@ -1232,7 +1228,6 @@ impl App {
             shell_move_start: None,
             shell_move_base: None,
             shell_field_rect: None,
-            shell_topbar_rect: None,
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);

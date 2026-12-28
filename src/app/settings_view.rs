@@ -104,18 +104,20 @@ impl App {
         } else {
             sections[0].0.to_string()
         };
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0 * fs;
-            let nav_rect = ui
-                .scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(Rect::from_min_size(
-                        ui.cursor().min,
-                        Vec2::new(220.0 * fs, ui.available_height()),
-                    ))
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                |ui| {
-                    ui.set_width(220.0 * fs);
+        egui::Panel::left("settings-nav")
+            .exact_size(220.0 * fs)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .inner_margin(Margin::ZERO)
+                    .outer_margin(Margin {
+                        left: 0,
+                        right: (10.0 * fs) as i8,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
+            .show(ui, |ui| {
                     for (key, glyph, label, _desc) in sections {
                         let clicked = self.nav_row(
                             ui,
@@ -132,23 +134,12 @@ impl App {
                             self.save_prefs();
                         }
                     }
-                },
-            )
-            .response
-            .rect;
-            // Flush separator on the nav/content boundary.
-            if let Some(tb) = self.shell_topbar_rect {
-                let col = ui.visuals().widgets.noninteractive.bg_stroke.color;
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(nav_rect.max.x, tb.max.y + 6.0 * fs),
-                        Pos2::new(nav_rect.max.x, ui.max_rect().max.y),
-                    ],
-                    Stroke::new(1.0, col),
-                );
-            }
+            });
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
             // ScrollArea content inherits the parent layout, so
-            // force vertical stacking here (parent is horizontal).
+            // force vertical stacking here.
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {

@@ -343,85 +343,65 @@ impl App {
             if loose {
                 self.map(ui, images, 0.0, false);
             } else {
-                let mut rail_rect_cap: Option<Rect> = None;
-                ui.horizontal(|ui| {
-                    // Breathing room after the flush rail
-                    // separator line: the painted line sits on
-                    // the rail's right edge, content starts one
-                    // spacing unit past it.
-                    ui.spacing_mut().item_spacing.x = 10.0 * fs;
-                    // The rail must allocate its space in the
-                    // parent layout (a bare new_child would leave
-                    // the cursor at x=0 and the content column
-                    // would paint over the rail).
-                    let collapsed = self.prefs.rail_collapsed;
-                    let rail_w = (if collapsed { 72.0 } else { 216.0 }) * fs;
-                    // Fixed rail height from the shell size (not
-                    // available_height(), whose placer feedback
-                    // ratcheted the window +3px/frame).
-                    let rail_h = def_size.y;
-                    rail_rect_cap = Some(
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(rail_w, rail_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_min_width(rail_w);
-                                self.rail_contents(ui, fs);
-                            },
-                        )
-                        .response
-                        .rect,
-                    );
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 10.0 * fs;
+                // Proper egui panels: rail (left), top bar (top),
+                // content (central). Panels paint their own
+                // separator lines in reserved space, flush with
+                // the panel surfaces; outer margins give the
+                // breathing room after each line.
+                let collapsed = self.prefs.rail_collapsed;
+                let rail_w = (if collapsed { 72.0 } else { 216.0 }) * fs;
+                let win_r = radius(fs, 12.0);
+                egui::Panel::left("rail")
+                    .exact_size(rail_w)
+                    .resizable(false)
+                    .frame(
+                        Frame::new()
+                            .fill(c32([RAIL_BG[0], RAIL_BG[1], RAIL_BG[2], window_alpha]))
+                            .corner_radius(CornerRadius {
+                                nw: win_r,
+                                ne: 0,
+                                sw: win_r,
+                                se: 0,
+                            })
+                            .inner_margin(Margin::ZERO)
+                            .outer_margin(Margin {
+                                left: 0,
+                                right: (10.0 * fs) as i8,
+                                top: 0,
+                                bottom: 0,
+                            }),
+                    )
+                    .show(ui, |ui| {
+                        self.rail_contents(ui, fs);
+                    });
+                egui::Panel::top("topbar")
+                    .exact_size(52.0 * fs)
+                    .resizable(false)
+                    .frame(
+                        Frame::new()
+                            .fill(c32([0.086, 0.094, 0.114, window_alpha]))
+                            .corner_radius(CornerRadius {
+                                nw: 0,
+                                ne: win_r,
+                                sw: 0,
+                                se: 0,
+                            })
+                            .inner_margin(Margin::ZERO)
+                            .outer_margin(Margin {
+                                left: 0,
+                                right: 0,
+                                top: 0,
+                                bottom: (10.0 * fs) as i8,
+                            }),
+                    )
+                    .show(ui, |ui| {
                         self.topbar(ui, clamped_pos);
+                    });
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ui, |ui| {
                         self.shell_content(ui, images, egui_state, approx_outer);
                     });
-                });
-                // Flush separator lines painted exactly on the
-                // rail/content and topbar/content boundaries
-                // (flush with the sidebar/topbar surfaces, so no
-                // board-color sliver shows beside them). The
-                // vertical line runs beside the top bar too, and
-                // the under-topbar line connects into it.
-                if let Some(rail_rect) = rail_rect_cap {
-                    let painter = ui.painter().clone();
-                    let line_col = ui.visuals().widgets.noninteractive.bg_stroke.color;
-                    let line = Stroke::new(1.0, line_col);
-                    let cx = rail_rect.max.x;
-                    let bottom = approx_outer.max.y - 2.5;
-                    match self.shell_topbar_rect {
-                        Some(tb) => {
-                            let hy = tb.max.y;
-                            // Vertical line runs the full height
-                            // (through the top-bar band too), flush
-                            // on the rail edge with no bg gap.
-                            painter.line_segment(
-                                [
-                                    Pos2::new(cx, approx_outer.min.y + 2.5),
-                                    Pos2::new(cx, bottom),
-                                ],
-                                line,
-                            );
-                            painter.line_segment(
-                                [
-                                    Pos2::new(cx, hy),
-                                    Pos2::new(approx_outer.max.x - 2.5, hy),
-                                ],
-                                line,
-                            );
-                        }
-                        None => {
-                            painter.line_segment(
-                                [
-                                    Pos2::new(cx, approx_outer.min.y + 2.5),
-                                    Pos2::new(cx, bottom),
-                                ],
-                                line,
-                            );
-                        }
-                    }
-                }
                 // Custom resize edges/corner, tracked manually
                 // from pointer events (egui's own resize is off,
                 // and widget drag capture loses to the ScrollAreas
@@ -603,20 +583,7 @@ impl App {
     fn rail_contents(&mut self, ui: &mut Ui, fs: f32) {
         let collapsed = self.prefs.rail_collapsed;
         let rail_w = if collapsed { 72.0 } else { 216.0 } * fs;
-        // rail background (covers the allocated rail rect; left
-        // corners rounded to match the window frame)
-        let bg_rect = ui.max_rect();
-        let win_r = radius(fs, 12.0);
-        ui.painter().rect_filled(
-            bg_rect,
-            CornerRadius {
-                nw: win_r,
-                ne: 0,
-                sw: win_r,
-                se: 0,
-            },
-            c32(RAIL_BG),
-        );
+        // (Rail background is the left panel's frame fill.)
         // Sidebar move-dragging is handled centrally in
         // draw_shell (manual pointer tracking); see there.
         let child = ui;
@@ -831,13 +798,11 @@ impl App {
 
     fn topbar(&mut self, ui: &mut Ui, _shell_pos: Pos2) {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
-        let h = 52.0 * fs;
         // The drag rect only reserves the top-bar height now;
         // move-dragging is tracked manually in draw_shell (the
         // expanded search field would otherwise win every press).
         let (rect, _drag_resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
-        self.shell_topbar_rect = Some(rect);
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), ui.available_height()), Sense::hover());
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -851,33 +816,7 @@ impl App {
         // maximize / close) sit at the right edge. Thin
         // strips above/below the field remain move-drag surface
         // (see draw_shell).
-        // Strip fill; the NE corner follows the window radius
-        // so it doesn't paint over the frame border there. The
-        // fill extends left across the content spacing gap to
-        // the rail edge, so no board color shows between the
-        // sidebar and the search bar (the spacing remains below
-        // the separator line, after it).
-        let strip_rect = Rect::from_min_max(
-            Pos2::new(rect.min.x - 10.0 * fs, rect.min.y),
-            rect.max,
-        );
-        let strip_painter = child
-            .painter()
-            .with_clip_rect(ui.ctx().input(|i| {
-                i.raw
-                    .screen_rect
-                    .unwrap_or_else(|| Rect::from_min_size(Pos2::ZERO, Vec2::new(4096.0, 4096.0)))
-            }));
-        strip_painter.rect_filled(
-            strip_rect,
-            CornerRadius {
-                nw: 0,
-                ne: radius(fs, 10.0),
-                sw: 0,
-                se: 0,
-            },
-            c32([0.086, 0.094, 0.114, 1.0]),
-        );
+        // (Strip fill is the top panel's frame.)
         child.add_space(16.0 * fs);
         let seg_w = 92.0 * fs;
         // Icon as a real layout widget before the (frameless)
@@ -997,18 +936,11 @@ impl App {
             return;
         };
         let res_w = 470.0 * fs;
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0 * fs;
-            let scope_rect = ui
-                .scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(Rect::from_min_size(
-                        ui.cursor().min,
-                        Vec2::new(res_w, ui.available_height()),
-                    ))
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                |ui| {
-                    ui.set_width(res_w);
+        egui::Panel::left("search-results")
+            .exact_size(res_w)
+            .resizable(false)
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
                     ui.add_space(12.0 * fs);
                     ui.horizontal_wrapped(|ui| {
                         let mut picked: Option<Option<String>> = None;
@@ -1129,24 +1061,12 @@ impl App {
                     if let Some(index) = chosen {
                         self.search_state.selected = Some(index);
                     }
-                },
-            )
-            .response
-            .rect;
-            // Flush separator on the results/detail boundary
-            // (spacing is zeroed, so no board-color sliver).
-            if let Some(tb) = self.shell_topbar_rect {
-                let col = ui.visuals().widgets.noninteractive.bg_stroke.color;
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(scope_rect.max.x, tb.max.y + 6.0 * fs),
-                        Pos2::new(scope_rect.max.x, scope_rect.max.y),
-                    ],
-                    Stroke::new(1.0, col),
-                );
-            }
-            self.detail_column(ui, images, "Select a result to see its details here.");
-        });
+            });
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
+                self.detail_column(ui, images, "Select a result to see its details here.");
+            });
     }
 
     /// Right-hand detail column (floating card) shared by the
@@ -1189,39 +1109,22 @@ impl App {
     fn quests_single(&mut self, ui: &mut Ui, images: &mut UiImages) {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let res_w = 540.0 * fs;
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let scope_rect = ui
-                .scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(Rect::from_min_size(
-                            ui.cursor().min,
-                            Vec2::new(res_w, ui.available_height()),
-                        ))
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                    |ui| {
-                        ui.set_width(res_w);
+        egui::Panel::left("quests-list")
+            .exact_size(res_w)
+            .resizable(false)
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.vertical(|ui| self.quests(ui, images));
                             });
-                    },
-                )
-                .response
-                .rect;
-            if let Some(tb) = self.shell_topbar_rect {
-                let col = ui.visuals().widgets.noninteractive.bg_stroke.color;
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(scope_rect.max.x, tb.max.y + 6.0 * fs),
-                        Pos2::new(scope_rect.max.x, scope_rect.max.y),
-                    ],
-                    Stroke::new(1.0, col),
-                );
-            }
-            self.detail_column(ui, images, "Select a quest to see its details here.");
-        });
+            });
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
+                self.detail_column(ui, images, "Select a quest to see its details here.");
+            });
     }
 
     /// Map view in single-pane: full-bleed map with the layers
@@ -1244,10 +1147,10 @@ impl App {
         // under the floating panel. The top edge is the top
         // bar's bottom (the scope rect itself starts at the
         // window top, above the bar).
-        let bleed_top = self
-            .shell_topbar_rect
-            .map(|tb| tb.max.y)
-            .unwrap_or(content_rect.min.y - 10.0 * fs);
+        // Top panel outer bottom is at content top + 52*fs; its
+        // separator line sits 10*fs (outer margin) + ~1px above
+        // that. Bleed starts just below the line.
+        let bleed_top = approx_outer.min.y + 2.5 + 42.0 * fs + 1.0;
         // Bottom flush with the frame stroke's inner edge
         // (approx_outer minus the 2.5px stroke): the map runs
         // right up to the bronze border. (Anchored to
