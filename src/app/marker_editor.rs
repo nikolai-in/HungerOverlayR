@@ -262,8 +262,8 @@ impl App {
                 text_disabled(
                     ui,
                     "The Items section of an inventory screenshot at in-game \
-                     scale (1:1 at 1080p, fitted to the panel), your style \
-                     overlaid on its cells.",
+                     scale for your display resolution (1:1 at 1080p), your \
+                     style overlaid on its cells.",
                 );
                 ui.add_space(8.0);
                 self.inventory_preview_box(ui, images);
@@ -307,17 +307,17 @@ impl App {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let style = self.badge_style();
         let tex = self.inventory_texture(ui, images);
-        // Displayed at in-game scale, fitted to the panel: 1:1
-        // at ≤1080p, scaled up above 1080 (matching the marker
-        // renderer's display-height boost) only when the panel
-        // has room; scaled down to fit narrower panels. Badges
-        // scale along with the box.
-        let game_scale = (ui.ctx().content_rect().height() / 1080.0).clamp(1.0, 2.0);
+        // Displayed at in-game scale for the display resolution
+        // only: native pixels at ≤1080p, scaled up above 1080
+        // (matching the marker renderer's display-height boost,
+        // clamped 1..2). Deliberately independent of panel
+        // width — resizing the window must not resize the
+        // preview (it clips instead). Badges scale with the box.
+        let scale = (ui.ctx().content_rect().height() / 1080.0).clamp(1.0, 2.0);
+        let fs = fs * scale;
         let native = tex
             .map(|(_, size)| size)
             .unwrap_or(Vec2::new(INV_CROP_W as f32, INV_CROP_H as f32));
-        let scale = game_scale.min((ui.available_width() / native.x).max(0.1));
-        let fs = fs * scale;
         let (box_w, box_h) = (native.x * scale, native.y * scale);
         let mut rect = None;
         ui.horizontal(|ui| {
