@@ -62,7 +62,16 @@ pub fn fitted_rect_centroid(tex_size: egui::Vec2, centroid: egui::Vec2, within: 
         return within;
     }
     let s = (within.width() / tex_size.x).min(within.height() / tex_size.y);
-    Rect::from_min_size(within.center() - centroid * s, tex_size * s)
+    let size = tex_size * s;
+    // Align centroid to the centre, but clamp so the texture
+    // never spills outside `within` (centroid alignment must
+    // not crop art that spans the full texture).
+    let origin = within.center() - centroid * s;
+    let origin = egui::Pos2::new(
+        origin.x.clamp(within.min.x, (within.max.x - size.x).max(within.min.x)),
+        origin.y.clamp(within.min.y, (within.max.y - size.y).max(within.min.y)),
+    );
+    Rect::from_min_size(origin, size)
 }
 
 #[derive(Default)]
