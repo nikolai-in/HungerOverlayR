@@ -6,7 +6,7 @@ use super::*;
 
 /// Corner radius (integer points for egui's `CornerRadius`)
 /// scaled by the font scale.
-fn radius(fs: f32, r: f32) -> u8 {
+pub(super) fn radius(fs: f32, r: f32) -> u8 {
     (r * fs).round().clamp(0.0, 255.0) as u8
 }
 
@@ -54,8 +54,8 @@ fn win_glyph(painter: &egui::Painter, rect: Rect, kind: u8, fs: f32, color: Colo
 
 /// Design tokens (Penpot v1): rail/card surfaces and gold.
 const RAIL_BG: [f32; 4] = [0.059, 0.063, 0.075, 1.0]; // #0F1013
-const CARD_BG: [f32; 4] = [0.086, 0.094, 0.114, 1.0]; // #16181D
-const CARD_STROKE: [f32; 4] = [0.149, 0.157, 0.180, 1.0]; // #26282E
+pub(super) const CARD_BG: [f32; 4] = [0.086, 0.094, 0.114, 1.0]; // #16181D
+pub(super) const CARD_STROKE: [f32; 4] = [0.149, 0.157, 0.180, 1.0]; // #26282E
 const PILL_BG: [f32; 4] = [0.20, 0.153, 0.059, 1.0]; // #33270F
 const GOLD: [f32; 4] = [0.89, 0.714, 0.333, 1.0]; // #E3B655
 
@@ -668,6 +668,7 @@ impl App {
             ViewKind::Keep,
             ViewKind::Map,
             ViewKind::Teach,
+            ViewKind::MarkerEditor,
         ] {
             child.horizontal(|ui| {
                 ui.add_space(12.0 * fs);
@@ -999,6 +1000,7 @@ impl App {
                             .show(ui, |ui| ui.vertical(|ui| self.teach(ui, images)));
                     });
             }
+            ViewKind::MarkerEditor => self.marker_editor_single(ui, images),
             ViewKind::Settings | ViewKind::Debug => self.settings_single(ui, images),
             _ => self.search_single(ui, images),
         }

@@ -27,6 +27,7 @@ mod debug_view;
 mod detail_view;
 mod keep_view;
 mod map_view;
+mod marker_editor;
 mod quests_view;
 mod settings_view;
 mod shell_view;
@@ -46,6 +47,7 @@ pub enum ViewKind {
     Keep,
     Map,
     Teach,
+    MarkerEditor,
     Settings,
     Detail,
     Debug,
@@ -53,12 +55,13 @@ pub enum ViewKind {
 }
 
 impl ViewKind {
-    pub const SECONDARY: [ViewKind; 9] = [
+    pub const SECONDARY: [ViewKind; 10] = [
         ViewKind::Search,
         ViewKind::Quests,
         ViewKind::Keep,
         ViewKind::Map,
         ViewKind::Teach,
+        ViewKind::MarkerEditor,
         ViewKind::Settings,
         ViewKind::Detail,
         ViewKind::Debug,
@@ -73,6 +76,7 @@ impl ViewKind {
             Self::Keep => "keep",
             Self::Map => "map",
             Self::Teach => "teach",
+            Self::MarkerEditor => "marker-editor",
             Self::Settings => "settings",
             Self::Detail => "detail",
             Self::Debug => "debug",
@@ -88,6 +92,7 @@ impl ViewKind {
             Self::Keep => "Keep",
             Self::Map => "Map",
             Self::Teach => "Teach",
+            Self::MarkerEditor => "Marker Editor",
             Self::Settings => "Settings",
             Self::Detail => "Detail",
             Self::Debug => "Debug",
@@ -106,6 +111,7 @@ impl ViewKind {
             Self::Keep => "\u{f0c6}",       // flag
             Self::Map => "\u{e55b}",        // map
             Self::Teach => "\u{ea19}",      // menu_book
+            Self::MarkerEditor => "\u{e55c}", // place (marker pin)
             Self::Settings => "\u{e8b8}",   // settings
             Self::Detail => "\u{e873}",     // description
             Self::Debug => "\u{e868}",      // bug_report
@@ -126,6 +132,7 @@ impl ViewKind {
             Self::Keep => (480.0, 640.0),
             Self::Map => (720.0, 640.0),
             Self::Teach => (520.0, 640.0),
+            Self::MarkerEditor => (560.0, 640.0),
             Self::Settings => (460.0, 720.0),
             Self::Detail => (520.0, 680.0),
             Self::Debug => (560.0, 640.0),
@@ -515,6 +522,35 @@ struct NativePrefs {
     /// Global in-game marker opacity (0.2..1.0).
     #[serde(default = "default_one_f32")]
     marker_opacity: f32,
+    /// Marker Editor style (in-game badges/prices). Anchors are
+    /// pref strings ("" = default); colours are #rrggbb ("" =
+    /// the built-in palette).
+    #[serde(default = "default_one_f32")]
+    badge_text_scale: f32,
+    #[serde(default)]
+    badge_anchor: String,
+    #[serde(default)]
+    price_anchor: String,
+    #[serde(default = "default_true")]
+    badge_prefixes: bool,
+    #[serde(default = "default_true")]
+    badge_backdrop: bool,
+    #[serde(default = "default_true")]
+    badge_shadow: bool,
+    #[serde(default = "default_true")]
+    price_backdrop: bool,
+    #[serde(default = "default_true")]
+    price_only_chips: bool,
+    #[serde(default)]
+    badge_color_done: String,
+    #[serde(default)]
+    badge_color_pinned: String,
+    #[serde(default)]
+    badge_color_story: String,
+    #[serde(default)]
+    badge_color_repeat: String,
+    #[serde(default)]
+    badge_color_price: String,
     // Editable global hotkey binds (MOD_* bits + VK code; vk 0 = unbound).
     // The first two default to the historical Ctrl+Shift+H / Ctrl+Shift+L;
     // the optional two start unbound.
@@ -653,6 +689,19 @@ impl Default for NativePrefs {
             dungeon_background: true,
             marker_size: 1.0,
             marker_opacity: 1.0,
+            badge_text_scale: 1.0,
+            badge_anchor: String::new(),
+            price_anchor: String::new(),
+            badge_prefixes: true,
+            badge_backdrop: true,
+            badge_shadow: true,
+            price_backdrop: true,
+            price_only_chips: true,
+            badge_color_done: String::new(),
+            badge_color_pinned: String::new(),
+            badge_color_story: String::new(),
+            badge_color_repeat: String::new(),
+            badge_color_price: String::new(),
             toggle_overlay_mods: default_bind_mods(),
             toggle_overlay_vk: default_overlay_vk(),
             toggle_click_through_mods: default_bind_mods(),
@@ -878,6 +927,8 @@ enum ConfirmAction {
     DeletePreset(usize),
     /// Remove the pin at this index in `prefs.map_pins`.
     RemovePin(usize),
+    /// Reset every Marker Editor style pref to its default.
+    ResetMarkerStyle,
 }
 
 /// Pending confirmation modal (see `App::draw_confirm`).
@@ -1787,6 +1838,35 @@ impl App {
         map
     }
 
+    /// Resolved in-game badge style from prefs (Marker Editor):
+    /// anchors/colours parsed, empty colours keep the defaults.
+    fn badge_style(&self) -> crate::markers::BadgeStyle {
+        use crate::markers::{BadgeAnchor, BadgeStyle, PriceAnchor};
+        let mut style = BadgeStyle {
+            text_scale: self.prefs.badge_text_scale.clamp(0.6, 2.0),
+            anchor: BadgeAnchor::from_pref(&self.prefs.badge_anchor),
+            price_anchor: PriceAnchor::from_pref(&self.prefs.price_anchor),
+            prefixes: self.prefs.badge_prefixes,
+            backdrop: self.prefs.badge_backdrop,
+            shadow: self.prefs.badge_shadow,
+            price_backdrop: self.prefs.price_backdrop,
+            price_only: self.prefs.price_only_chips,
+            ..BadgeStyle::default()
+        };
+        for (slot, pref) in style.colors.iter_mut().zip([
+            &self.prefs.badge_color_done,
+            &self.prefs.badge_color_pinned,
+            &self.prefs.badge_color_story,
+            &self.prefs.badge_color_repeat,
+            &self.prefs.badge_color_price,
+        ]) {
+            if let Some(c) = crate::markers::parse_hex_color(pref) {
+                *slot = c;
+            }
+        }
+        style
+    }
+
     fn refresh_live_badges(&mut self) {
         if self.db.is_none() {
             return;
@@ -1825,6 +1905,7 @@ impl App {
             hidden_items: self.prefs.map_hidden.clone(),
             marker_opacity: self.prefs.marker_opacity,
             obj_done: character.obj_done.clone(),
+            badge_style: self.badge_style(),
         });
         self.live_badges_dirty = false;
     }
@@ -2160,6 +2241,23 @@ impl App {
                     self.live_badges_dirty = true;
                     self.save_prefs();
                 }
+            }
+            ConfirmAction::ResetMarkerStyle => {
+                self.prefs.badge_text_scale = 1.0;
+                self.prefs.badge_anchor = String::new();
+                self.prefs.price_anchor = String::new();
+                self.prefs.badge_prefixes = true;
+                self.prefs.badge_backdrop = true;
+                self.prefs.badge_shadow = true;
+                self.prefs.price_backdrop = true;
+                self.prefs.price_only_chips = true;
+                self.prefs.badge_color_done = String::new();
+                self.prefs.badge_color_pinned = String::new();
+                self.prefs.badge_color_story = String::new();
+                self.prefs.badge_color_repeat = String::new();
+                self.prefs.badge_color_price = String::new();
+                self.live_badges_dirty = true;
+                self.save_prefs();
             }
         }
     }

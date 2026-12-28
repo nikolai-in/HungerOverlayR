@@ -35,6 +35,212 @@ impl BadgeKind {
             BadgeKind::Price => [0.62, 0.58, 0.30, 1.0],
         }
     }
+
+    /// Index into `BadgeStyle::colors` (declaration order).
+    pub fn idx(self) -> usize {
+        match self {
+            BadgeKind::Done => 0,
+            BadgeKind::Pinned => 1,
+            BadgeKind::Story => 2,
+            BadgeKind::Repeat => 3,
+            BadgeKind::Price => 4,
+        }
+    }
+}
+
+/// Parse a `#rrggbb` (or bare `rrggbb`) hex colour into RGB
+/// components in 0..1. Used for persisted badge colours.
+pub fn parse_hex_color(s: &str) -> Option<[f32; 3]> {
+    let s = s.trim().strip_prefix('#').unwrap_or_else(|| s.trim());
+    if s.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(s, 16).ok()?;
+    Some([
+        ((v >> 16) & 0xff) as f32 / 255.0,
+        ((v >> 8) & 0xff) as f32 / 255.0,
+        (v & 0xff) as f32 / 255.0,
+    ])
+}
+
+/// Where a quest badge chip sits within its item cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BadgeAnchor {
+    #[default]
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+    TopCenter,
+}
+
+impl BadgeAnchor {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::BottomLeft => "Bottom-left",
+            Self::BottomRight => "Bottom-right",
+            Self::TopLeft => "Top-left",
+            Self::TopRight => "Top-right",
+            Self::TopCenter => "Top-centre",
+        }
+    }
+
+    pub fn as_pref(&self) -> &'static str {
+        match self {
+            Self::BottomLeft => "bottom-left",
+            Self::BottomRight => "bottom-right",
+            Self::TopLeft => "top-left",
+            Self::TopRight => "top-right",
+            Self::TopCenter => "top-center",
+        }
+    }
+
+    pub fn from_pref(value: &str) -> Self {
+        match value {
+            "bottom-right" => Self::BottomRight,
+            "top-left" => Self::TopLeft,
+            "top-right" => Self::TopRight,
+            "top-center" | "top-centre" => Self::TopCenter,
+            _ => Self::BottomLeft,
+        }
+    }
+}
+
+/// Where the sell-price text sits within its item cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PriceAnchor {
+    #[default]
+    TopCenter,
+    TopLeft,
+    TopRight,
+    BottomCenter,
+    BottomLeft,
+    BottomRight,
+}
+
+impl PriceAnchor {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::TopCenter => "Top-centre",
+            Self::TopLeft => "Top-left",
+            Self::TopRight => "Top-right",
+            Self::BottomCenter => "Bottom-centre",
+            Self::BottomLeft => "Bottom-left",
+            Self::BottomRight => "Bottom-right",
+        }
+    }
+
+    pub fn as_pref(&self) -> &'static str {
+        match self {
+            Self::TopCenter => "top-center",
+            Self::TopLeft => "top-left",
+            Self::TopRight => "top-right",
+            Self::BottomCenter => "bottom-center",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+
+    pub fn from_pref(value: &str) -> Self {
+        match value {
+            "top-left" => Self::TopLeft,
+            "top-right" => Self::TopRight,
+            "bottom-center" | "bottom-centre" => Self::BottomCenter,
+            "bottom-left" => Self::BottomLeft,
+            "bottom-right" => Self::BottomRight,
+            _ => Self::TopCenter,
+        }
+    }
+}
+
+fn default_badge_colors() -> [[f32; 3]; 5] {
+    [
+        [0.30, 0.80, 0.45],
+        [0.96, 0.72, 0.28],
+        [0.36, 0.70, 0.94],
+        [0.78, 0.48, 0.90],
+        [0.62, 0.58, 0.30],
+    ]
+}
+
+/// User-customisable in-game badge appearance (Marker Editor),
+/// transported to the marker renderer inside every `MarkerFrame`.
+/// The `Default` is the original fixed look.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BadgeStyle {
+    /// Badge/price text size multiplier (0.6..2.0).
+    #[serde(default = "default_one")]
+    pub text_scale: f32,
+    #[serde(default)]
+    pub anchor: BadgeAnchor,
+    #[serde(default)]
+    pub price_anchor: PriceAnchor,
+    /// `★`/`R` glyph prefixes on pinned/repeat badges.
+    #[serde(default = "default_true")]
+    pub prefixes: bool,
+    /// Dark backdrop rect behind quest badge chips.
+    #[serde(default = "default_true")]
+    pub backdrop: bool,
+    /// Offset dark shadow pass under badge text.
+    #[serde(default = "default_true")]
+    pub shadow: bool,
+    /// Translucent pill behind price text.
+    #[serde(default = "default_true")]
+    pub price_backdrop: bool,
+    /// Show price-only chips on recognised items with no quest
+    /// badge (supervisor-side; needs prices on).
+    #[serde(default = "default_true")]
+    pub price_only: bool,
+    /// Per-kind chip colours (RGB 0..1), indexed by `BadgeKind::idx`.
+    #[serde(default = "default_badge_colors")]
+    pub colors: [[f32; 3]; 5],
+}
+
+impl Default for BadgeStyle {
+    fn default() -> Self {
+        Self {
+            text_scale: 1.0,
+            anchor: BadgeAnchor::default(),
+            price_anchor: PriceAnchor::default(),
+            prefixes: true,
+            backdrop: true,
+            shadow: true,
+            price_backdrop: true,
+            price_only: true,
+            colors: default_badge_colors(),
+        }
+    }
+}
+
+impl BadgeStyle {
+    pub fn color_for(&self, kind: BadgeKind) -> [f32; 4] {
+        let c = self.colors[kind.idx()];
+        [c[0], c[1], c[2], 1.0]
+    }
+
+    /// Quest-badge label honouring the prefix toggle (Price-kind
+    /// badges carry their text in `ItemBadge::price` instead).
+    pub fn label(&self, kind: BadgeKind, left: i32) -> String {
+        match kind {
+            BadgeKind::Done => "✓".to_string(),
+            BadgeKind::Pinned => {
+                if self.prefixes {
+                    format!("★ {left}")
+                } else {
+                    left.to_string()
+                }
+            }
+            BadgeKind::Story => left.to_string(),
+            BadgeKind::Repeat => {
+                if self.prefixes {
+                    format!("R {left}")
+                } else {
+                    left.to_string()
+                }
+            }
+            BadgeKind::Price => String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -159,6 +365,9 @@ pub struct MarkerFrame {
     /// Legend anchor corner(s), from Settings.
     #[serde(default)]
     pub legend_position: LegendPosition,
+    /// Badge appearance (Marker Editor), from Settings.
+    #[serde(default)]
+    pub badge_style: BadgeStyle,
 }
 
 fn default_true() -> bool {
@@ -180,6 +389,7 @@ impl Default for MarkerFrame {
             show_marker_images: false,
             marker_opacity: 1.0,
             legend_position: LegendPosition::Default,
+            badge_style: BadgeStyle::default(),
         }
     }
 }
@@ -334,6 +544,7 @@ mod tests {
             show_marker_images: false,
             marker_opacity: 1.0,
             legend_position: LegendPosition::TopRight,
+            badge_style: BadgeStyle::default(),
         });
         assert_eq!(controller.kind(), MarkerLayerKind::BadgesAndQuests);
         controller.suppress(true);

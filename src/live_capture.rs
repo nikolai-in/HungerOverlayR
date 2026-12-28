@@ -74,6 +74,8 @@ pub struct LiveBadgeConfig {
     pub marker_opacity: f32,
     /// Completed objective keys: their spots stop drawing on the map.
     pub obj_done: Vec<String>,
+    /// In-game badge appearance (Marker Editor).
+    pub badge_style: crate::markers::BadgeStyle,
 }
 
 /// The `LiveBadgeConfig` slices `process_map_frame` needs. Named
@@ -92,6 +94,7 @@ struct MapFrameInputs {
     marker_opacity: f32,
     obj_done: Vec<String>,
     legend_position: crate::markers::LegendPosition,
+    badge_style: crate::markers::BadgeStyle,
 }
 
 impl MapFrameInputs {
@@ -108,6 +111,7 @@ impl MapFrameInputs {
             marker_opacity: config.marker_opacity,
             obj_done: config.obj_done.clone(),
             legend_position: config.legend_position,
+            badge_style: config.badge_style,
         }
     }
 }
@@ -1090,6 +1094,7 @@ mod tests {
             show_marker_images: false,
             marker_opacity: 1.0,
             legend_position: Default::default(),
+            badge_style: Default::default(),
         });
         drop(controller);
         assert!(live.visible_frame().is_some());

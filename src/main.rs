@@ -1204,6 +1204,22 @@ fn price_digits_width(painter: &egui::Painter, font: &FontId, price: &str) -> f3
 /// with a dark shadow (readable over any cell art), starting at `x`.
 /// Returns the x just past the last token.
 #[allow(clippy::too_many_arguments)]
+/// A customised Price-kind colour (Marker Editor) tints all
+/// price digits monochrome; the default colour keeps the
+/// per-coin colours (g/s/c).
+fn price_color_override(
+    style: &hunger_overlay_native::markers::BadgeStyle,
+) -> Option<[f32; 4]> {
+    use hunger_overlay_native::markers::BadgeKind;
+    let c = style.colors[BadgeKind::Price.idx()];
+    let d = BadgeKind::Price.color();
+    if c == [d[0], d[1], d[2]] {
+        None
+    } else {
+        Some([c[0], c[1], c[2], 1.0])
+    }
+}
+
 fn draw_price_digits(
     painter: &egui::Painter,
     font: &FontId,
@@ -1211,6 +1227,7 @@ fn draw_price_digits(
     y: f32,
     price: &str,
     opacity: f32,
+    color_override: Option<[f32; 4]>,
 ) -> f32 {
     for (amount, coin) in hunger_overlay_native::markers::parse_price_parts(price) {
         let token = format!("{amount}{coin}");
@@ -1226,7 +1243,7 @@ fn draw_price_digits(
             Align2::LEFT_TOP,
             &token,
             font.clone(),
-            c32a(with_alpha(coin_color(coin), opacity)),
+            c32a(with_alpha(color_override.unwrap_or_else(|| coin_color(coin)), opacity)),
         );
         x += marker_text_size(painter, &token, font).x + 3.0;
     }
@@ -1248,12 +1265,19 @@ fn draw_markers_on(
     let sx = display_size.x / frame.width as f32;
     let sy = display_size.y / frame.height as f32;
     let mo = effective_marker_opacity(frame);
-    let font = marker_font(painter, display_size.y, font_scale);
+    let style = &frame.badge_style;
+    let base_font = marker_font(painter, display_size.y, font_scale);
+    let font = FontId::new(
+        base_font.size * style.text_scale.clamp(0.6, 2.0),
+        base_font.family.clone(),
+    );
+    let price_override = price_color_override(style);
 
-    // Slim badge strip along the cell's bottom edge: a chip only as wide
-    // as the quest text (bottom-left). The price is drawn as coloured
-    // digits at the top-centre of the item on a translucent dark backdrop
-    // pill (bare digits were hard to read over bright item art).
+    // Slim badge chip only as wide as the quest text, anchored
+    // within the cell per the style (default bottom-left). The
+    // price is drawn as coloured digits anchored per the style
+    // (default top-centre) on a translucent dark backdrop pill
+    // (bare digits were hard to read over bright item art).
     let text_h = marker_text_size(painter, "Ag", &font).y;
     for badge in &frame.badges {
         let x = badge.frame_x as f32 * sx;
@@ -1261,32 +1285,51 @@ fn draw_markers_on(
         let cell_w = badge.frame_w as f32 * sx;
         let cell_h = badge.frame_h as f32 * sy;
         let chip_h = (text_h + 4.0).min((cell_h * 0.4).max(10.0));
-        let top = y + cell_h - chip_h;
         if badge.kind != hunger_overlay_native::markers::BadgeKind::Price {
-            let label = badge.text();
-            let chip_w = marker_text_size(painter, &label, &font).x + 8.0;
+            let label = style.label(badge.kind, badge.left);
+            let chip_w = marker_text_size(painter, &label, &font).x + 8.0 * style.text_scale.clamp(0.6, 2.0);
+            let chip_x = match style.anchor {
+                hunger_overlay_native::markers::BadgeAnchor::BottomLeft
+                | hunger_overlay_native::markers::BadgeAnchor::TopLeft => x,
+                hunger_overlay_native::markers::BadgeAnchor::BottomRight
+                | hunger_overlay_native::markers::BadgeAnchor::TopRight => x + cell_w - chip_w,
+                hunger_overlay_native::markers::BadgeAnchor::TopCenter => x + (cell_w - chip_w) / 2.0,
+            };
+            let chip_y = match style.anchor {
+                hunger_overlay_native::markers::BadgeAnchor::BottomLeft
+                | hunger_overlay_native::markers::BadgeAnchor::BottomRight => {
+                    y + cell_h - chip_h
+                }
+                hunger_overlay_native::markers::BadgeAnchor::TopLeft
+                | hunger_overlay_native::markers::BadgeAnchor::TopRight
+                | hunger_overlay_native::markers::BadgeAnchor::TopCenter => y,
+            };
+            if style.backdrop {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(chip_x - 1.0, chip_y - 1.0),
+                        Vec2::new(chip_w + 2.0, chip_h + 2.0),
+                    ),
+                    CornerRadius::same(3),
+                    c32a([0.08, 0.08, 0.08, 0.9 * mo]),
+                );
+            }
             painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(x - 1.0, top - 1.0),
-                    Vec2::new(chip_w + 2.0, chip_h + 2.0),
-                ),
-                CornerRadius::same(3),
-                c32a([0.08, 0.08, 0.08, 0.9 * mo]),
-            );
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(x, top), Vec2::new(chip_w, chip_h)),
+                Rect::from_min_size(Pos2::new(chip_x, chip_y), Vec2::new(chip_w, chip_h)),
                 CornerRadius::same(2),
-                c32a(with_alpha(badge.kind.color(), mo)),
+                c32a(with_alpha(style.color_for(badge.kind), mo)),
             );
+            if style.shadow {
+                painter.text(
+                    Pos2::new(chip_x + 5.0, chip_y + 3.0),
+                    Align2::LEFT_TOP,
+                    &label,
+                    font.clone(),
+                    c32a([0.0, 0.0, 0.0, 0.55 * mo]),
+                );
+            }
             painter.text(
-                Pos2::new(x + 5.0, top + 3.0),
-                Align2::LEFT_TOP,
-                &label,
-                font.clone(),
-                c32a([0.0, 0.0, 0.0, 0.55 * mo]),
-            );
-            painter.text(
-                Pos2::new(x + 4.0, top + 2.0),
+                Pos2::new(chip_x + 4.0, chip_y + 2.0),
                 Align2::LEFT_TOP,
                 &label,
                 font.clone(),
@@ -1296,18 +1339,45 @@ fn draw_markers_on(
         if let Some(price) = &badge.price {
             let w = price_digits_width(painter, &font, price);
             if w > 0.0 {
-                // Top-centre of the item box, on a translucent backdrop.
-                let start_x = x + (cell_w - w) / 2.0;
-                let text_y = y + 3.0;
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(start_x - 5.0, text_y - 2.0),
-                        Pos2::new(start_x + w + 5.0, text_y + text_h + 2.0),
-                    ),
-                    CornerRadius::same(5),
-                    c32a([0.02, 0.02, 0.03, 0.55 * mo]),
+                let pill_w = w + 10.0;
+                let pill_h = text_h + 4.0;
+                let (pill_x, pill_y) = match style.price_anchor {
+                    hunger_overlay_native::markers::PriceAnchor::TopCenter => {
+                        (x + (cell_w - pill_w) / 2.0, y + 1.0)
+                    }
+                    hunger_overlay_native::markers::PriceAnchor::TopLeft => (x + 1.0, y + 1.0),
+                    hunger_overlay_native::markers::PriceAnchor::TopRight => {
+                        (x + cell_w - pill_w - 1.0, y + 1.0)
+                    }
+                    hunger_overlay_native::markers::PriceAnchor::BottomCenter => {
+                        (x + (cell_w - pill_w) / 2.0, y + cell_h - pill_h - 1.0)
+                    }
+                    hunger_overlay_native::markers::PriceAnchor::BottomLeft => {
+                        (x + 1.0, y + cell_h - pill_h - 1.0)
+                    }
+                    hunger_overlay_native::markers::PriceAnchor::BottomRight => {
+                        (x + cell_w - pill_w - 1.0, y + cell_h - pill_h - 1.0)
+                    }
+                };
+                if style.price_backdrop {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(pill_x, pill_y),
+                            Vec2::new(pill_w, pill_h),
+                        ),
+                        CornerRadius::same(5),
+                        c32a([0.02, 0.02, 0.03, 0.55 * mo]),
+                    );
+                }
+                draw_price_digits(
+                    painter,
+                    &font,
+                    pill_x + 5.0,
+                    pill_y + 2.0,
+                    price,
+                    mo,
+                    price_override,
                 );
-                draw_price_digits(painter, &font, start_x, text_y, price, mo);
             }
         }
     }
@@ -1523,9 +1593,21 @@ fn draw_badge_legend(
     ] {
         if frame.badges.iter().any(|b| b.kind == kind) {
             let text = match kind {
-                BadgeKind::Pinned => "★ n — pinned quest, n left to carry".to_string(),
+                BadgeKind::Pinned => {
+                    if frame.badge_style.prefixes {
+                        "★ n — pinned quest, n left to carry".to_string()
+                    } else {
+                        "n — pinned quest, n left to carry".to_string()
+                    }
+                }
                 BadgeKind::Story => "n — story quest, n left to carry".to_string(),
-                BadgeKind::Repeat => "R n — repeatable quest, n left to carry".to_string(),
+                BadgeKind::Repeat => {
+                    if frame.badge_style.prefixes {
+                        "R n — repeatable quest, n left to carry".to_string()
+                    } else {
+                        "n — repeatable quest, n left to carry".to_string()
+                    }
+                }
                 BadgeKind::Done => "✓ — you carry enough".to_string(),
                 BadgeKind::Price => "3c — base sell price (c/s/g)".to_string(),
             };
@@ -1572,14 +1654,22 @@ fn draw_badge_legend(
                 CornerRadius::same(3),
                 c32a([0.05, 0.05, 0.06, 0.9 * mo]),
             );
-            draw_price_digits(painter, font, swatch.x + 3.0, swatch.y, "9c", mo);
+            draw_price_digits(
+                painter,
+                font,
+                swatch.x + 3.0,
+                swatch.y,
+                "9c",
+                mo,
+                price_color_override(&frame.badge_style),
+            );
         } else {
             painter.rect_filled(
                 Rect::from_min_max(swatch, Pos2::new(swatch.x + 25.0, swatch.y + line_h - 5.0)),
                 CornerRadius::same(3),
-                c32a(with_alpha(kind.color(), mo)),
+                c32a(with_alpha(frame.badge_style.color_for(*kind), mo)),
             );
-            let sample = kind.text(3);
+            let sample = frame.badge_style.label(*kind, 3);
             painter.text(
                 Pos2::new(swatch.x + 3.0, swatch.y + 1.0),
                 Align2::LEFT_TOP,

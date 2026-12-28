@@ -134,7 +134,7 @@ impl App {
             ),
             (
                 "markers",
-                "\u{e55c}",
+                "\u{e429}",
                 "Markers",
                 "In-game item badges and map markers.",
             ),
@@ -336,6 +336,10 @@ impl App {
     }
 
     fn settings_markers(&mut self, ui: &mut Ui, images: &mut UiImages) {
+        if small_btn(ui, "Open Marker Editor…").clicked() {
+            self.set_single_view(ViewKind::MarkerEditor);
+        }
+        ui.add_space(6.0);
         let mut chance_pct = self.prefs.min_chance * 100.0;
         let mut slider_resp = None;
         let mut changed = false;

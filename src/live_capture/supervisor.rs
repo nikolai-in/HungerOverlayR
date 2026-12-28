@@ -695,6 +695,7 @@ impl Supervisor {
                 show_marker_images: inputs.show_images,
                 marker_opacity,
                 legend_position,
+                badge_style: inputs.badge_style,
             });
         let message = if self.video_path.is_some() {
             format!("Video replay · map open · {count} quest markers")
@@ -1186,17 +1187,20 @@ impl Supervisor {
             };
             let Some(resolved) = badge_for(&paths, &config.badges, &config.kinds) else {
                 // No quest badge: still chip the cell with its price when
-                // prices are on (any recognised, priced item).
-                if let Some(price) = price {
-                    badges.push(ItemBadge {
-                        kind: BadgeKind::Price,
-                        left: 0,
-                        price: Some(price),
-                        frame_x: cell.cell.x as i32,
-                        frame_y: cell.cell.y as i32,
-                        frame_w: cell.cell.w as i32,
-                        frame_h: cell.cell.h as i32,
-                    });
+                // prices are on and price-only chips are enabled (any
+                // recognised, priced item).
+                if config.badge_style.price_only {
+                    if let Some(price) = price {
+                        badges.push(ItemBadge {
+                            kind: BadgeKind::Price,
+                            left: 0,
+                            price: Some(price),
+                            frame_x: cell.cell.x as i32,
+                            frame_y: cell.cell.y as i32,
+                            frame_w: cell.cell.w as i32,
+                            frame_h: cell.cell.h as i32,
+                        });
+                    }
                 }
                 continue;
             };
@@ -1236,6 +1240,7 @@ impl Supervisor {
             show_marker_images: config.show_marker_images,
             marker_opacity: config.marker_opacity,
             legend_position: config.legend_position,
+            badge_style: config.badge_style,
         };
         self.dbg.badges_published = badges.len();
         self.controller
