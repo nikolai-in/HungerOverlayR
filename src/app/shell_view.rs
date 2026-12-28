@@ -213,35 +213,6 @@ impl App {
         clicked
     }
 
-    /// Bare icon button (no background fill; the glyph lightens
-    /// on hover). Used for the sidebar collapse toggle.
-    fn bare_icon_button(
-        &self,
-        ui: &mut Ui,
-        glyph: &str,
-        size: f32,
-        tooltip: &str,
-    ) -> bool {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-        let color = if resp.hovered() {
-            c32([0.949, 0.949, 0.941, 1.0])
-        } else {
-            c32([0.655, 0.671, 0.702, 1.0])
-        };
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            glyph,
-            FontId::new(size * 0.55, FontFamily::Proportional),
-            color,
-        );
-        let clicked = resp.clicked();
-        if !tooltip.is_empty() {
-            resp.on_hover_text(tooltip.to_string());
-        }
-        clicked
-    }
-
     /// Draw the single-pane shell (or the loose quick-map picture
     /// when the quick map is active while hidden/holding).
     pub(super) fn draw_shell(
@@ -725,14 +696,14 @@ impl App {
     }
 
     fn rail_footer_inner(&mut self, ui: &mut Ui, fs: f32, collapsed: bool) {
-        // Collapse toggle above the character card: bare panel
-        // icon (no button background). Hide/exit live in the
-        // top bar's window buttons (minimize/close).
+        // Collapse toggle above the character card (normal
+        // boxed button with the panel icon). Hide/exit live in
+        // the top bar's window buttons (minimize/close).
         let collapse_glyph = if collapsed { "\u{f716}" } else { "\u{f717}" };
         let collapse_tip = if collapsed { "Expand rail" } else { "Collapse rail" };
         if collapsed {
             ui.horizontal(|ui| {
-                if self.bare_icon_button(ui, collapse_glyph, 40.0 * fs, collapse_tip) {
+                if self.icon_button(ui, collapse_glyph, 40.0 * fs, false, collapse_tip) {
                     self.prefs.rail_collapsed = !collapsed;
                     self.save_prefs();
                 }
@@ -740,7 +711,8 @@ impl App {
             ui.add_space(8.0 * fs);
         } else {
             ui.horizontal(|ui| {
-                if self.bare_icon_button(ui, collapse_glyph, 40.0 * fs, collapse_tip) {
+                ui.add_space(4.0 * fs);
+                if self.icon_button(ui, collapse_glyph, 40.0 * fs, false, collapse_tip) {
                     self.prefs.rail_collapsed = !collapsed;
                     self.save_prefs();
                 }
@@ -1247,9 +1219,14 @@ impl App {
         child.set_clip_rect(bleed);
         self.map(&mut child, images, panel_w + 12.0 * fs, true);
         // Float the panel below the top bar, flush to the
-        // right/bottom bleed edges.
+        // right/bottom bleed edges. Collapsed, it shrinks to
+        // fit just the expand button's height.
         let py = bleed.min.y + 12.0 * fs;
-        let panel_h = (bleed.max.y - py - 2.5).max(200.0 * fs);
+        let panel_h = if collapsed {
+            52.0 * fs
+        } else {
+            (bleed.max.y - py - 2.5).max(200.0 * fs)
+        };
         let px = bleed.max.x - panel_w - 2.5;
         // Inline child UI over the map (not a nested Window: a
         // nested Area loses the layering fight against the shell
