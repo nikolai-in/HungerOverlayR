@@ -444,12 +444,7 @@ impl App {
                     let in_field = self
                         .shell_field_rect
                         .is_some_and(|r| r.expand(4.0).contains(p));
-                    let in_hide = Rect::from_min_max(
-                        Pos2::new(o.max.x - 52.0 * fs, o.min.y),
-                        Pos2::new(o.max.x, o.min.y + 52.0 * fs),
-                    )
-                    .contains(p);
-                    rail_rect.contains(p) || (topbar_rect.contains(p) && !in_field && !in_hide)
+                    rail_rect.contains(p) || (topbar_rect.contains(p) && !in_field)
                 };
                 if pressed && self.shell_resize_drag.is_none() {
                     if let Some(p) = pos {
@@ -596,7 +591,7 @@ impl App {
             self.nav_item(ui, rail_w - 24.0 * fs, fs, ViewKind::Settings, collapsed, None);
         });
         // footer: character card + collapse toggle, pinned to bottom
-        let footer_h = (if collapsed { 148.0 } else { 104.0 }) * fs;
+        let footer_h = (if collapsed { 236.0 } else { 104.0 }) * fs;
         let spare = (child.available_height() - footer_h).max(0.0);
         child.add_space(spare);
         self.rail_footer(child, fs, collapsed);
@@ -714,25 +709,46 @@ impl App {
             });
             ui.add_space(8.0 * fs);
         }
-        // collapse toggle (+ label when expanded)
-        let glyph = if collapsed { "\u{e5cc}" } else { "\u{e5cb}" };
-        ui.horizontal(|ui| {
-            ui.add_space(4.0 * fs);
-            if self.icon_button(
-                ui,
-                glyph,
-                36.0 * fs,
-                false,
-                if collapsed { "Expand rail" } else { "Collapse rail" },
-            ) {
-                self.prefs.rail_collapsed = !collapsed;
-                self.save_prefs();
-            }
-            if !collapsed {
-                ui.add_space(6.0 * fs);
-                text_disabled(ui, "Collapse");
-            }
-        });
+        // Collapse / hide / exit buttons (a row when expanded,
+        // stacked when collapsed).
+        let collapse_glyph = if collapsed { "\u{e5cc}" } else { "\u{e5cb}" };
+        let collapse_tip = if collapsed { "Expand rail" } else { "Collapse rail" };
+        if collapsed {
+            ui.horizontal(|ui| {
+                if self.icon_button(ui, collapse_glyph, 36.0 * fs, false, collapse_tip) {
+                    self.prefs.rail_collapsed = !collapsed;
+                    self.save_prefs();
+                }
+            });
+            ui.add_space(8.0 * fs);
+            ui.horizontal(|ui| {
+                if self.icon_button(ui, "\u{e8f5}", 36.0 * fs, false, "Hide overlay (Ctrl+Shift+H)") {
+                    self.set_ui_hidden(true);
+                }
+            });
+            ui.add_space(8.0 * fs);
+            ui.horizontal(|ui| {
+                if self.icon_button(ui, "\u{e5cd}", 36.0 * fs, false, "Exit overlay") {
+                    self.quit_requested = true;
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0 * fs);
+                if self.icon_button(ui, collapse_glyph, 36.0 * fs, false, collapse_tip) {
+                    self.prefs.rail_collapsed = !collapsed;
+                    self.save_prefs();
+                }
+                ui.add_space(8.0 * fs);
+                if self.icon_button(ui, "\u{e8f5}", 36.0 * fs, false, "Hide overlay (Ctrl+Shift+H)") {
+                    self.set_ui_hidden(true);
+                }
+                ui.add_space(8.0 * fs);
+                if self.icon_button(ui, "\u{e5cd}", 36.0 * fs, false, "Exit overlay") {
+                    self.quit_requested = true;
+                }
+            });
+        }
     }
 
     fn topbar(&mut self, ui: &mut Ui, _shell_pos: Pos2) {
@@ -748,53 +764,31 @@ impl App {
                 .max_rect(rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        let view = self.single_view();
-        child.add_space(16.0 * fs);
-        child.label(
-            RichText::new(view.glyph())
-                .size(20.0 * fs)
-                .color(c32(GOLD)),
+        // The whole top bar is the global search field: full
+        // width between the side margins, search icon inside at
+        // the left (the field's left margin reserves its space;
+        // the glyph is painted over). Thin strips above/below
+        // the field remain move-drag surface (see draw_shell).
+        child.add_space(12.0 * fs);
+        let field_w = (child.available_width() - 12.0 * fs).max(120.0 * fs);
+        let resp = child.add(
+            egui::TextEdit::singleline(&mut self.search_state.query)
+                .hint_text("Search items, quests, NPCs...")
+                .desired_width(field_w)
+                .margin(Margin {
+                    left: (30.0 * fs) as i8,
+                    right: 6,
+                    top: (7.0 * fs) as i8,
+                    bottom: (7.0 * fs) as i8,
+                }),
         );
-        // Right group pinned to the right edge (right-to-left so
-        // the button can never overflow the window): hide, then
-        // the search field expanded to fill the remaining width,
-        // with the search icon inside the field (left margin
-        // reserves its space; the glyph is painted over).
-        child.with_layout(
-            egui::Layout::right_to_left(egui::Align::Center),
-            |child| {
-                child.add_space(12.0 * fs);
-                if self.icon_button(
-                    child,
-                    "\u{e8f5}",
-                    36.0 * fs,
-                    false,
-                    "Hide overlay (Ctrl+Shift+H)",
-                ) {
-                    self.set_ui_hidden(true);
-                }
-                child.add_space(10.0 * fs);
-                let field_w = child.available_width().max(120.0 * fs);
-                let resp = child.add(
-                    egui::TextEdit::singleline(&mut self.search_state.query)
-                        .hint_text("Search items, quests, NPCs...")
-                        .desired_width(field_w)
-                        .margin(Margin {
-                            left: (30.0 * fs) as i8,
-                            right: 6,
-                            top: 2,
-                            bottom: 2,
-                        }),
-                );
-                self.shell_field_rect = Some(resp.rect);
-                child.painter().text(
-                    Pos2::new(resp.rect.min.x + 11.0 * fs, resp.rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "\u{ef7a}",
-                    FontId::new(18.0 * fs, FontFamily::Proportional),
-                    c32([0.655, 0.671, 0.702, 1.0]),
-                );
-            },
+        self.shell_field_rect = Some(resp.rect);
+        child.painter().text(
+            Pos2::new(resp.rect.min.x + 11.0 * fs, resp.rect.center().y),
+            Align2::LEFT_CENTER,
+            "\u{ef7a}",
+            FontId::new(18.0 * fs, FontFamily::Proportional),
+            c32([0.655, 0.671, 0.702, 1.0]),
         );
     }
 
