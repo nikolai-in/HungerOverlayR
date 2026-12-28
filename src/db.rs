@@ -260,6 +260,10 @@ pub struct RawDatabase {
 
 #[derive(Clone, Debug, Default)]
 pub struct Database {
+    /// True when loaded from the HungerMine split files (vs legacy
+    /// `db.json`). Gates HungerMine-only enrichments like container
+    /// drop synthesis in `quest_markers`.
+    pub source_is_mine: bool,
     pub generated_at: Option<String>,
     pub section_names: Vec<String>,
     pub records: Vec<Record>,
@@ -385,6 +389,7 @@ impl Database {
             }
         }
         Self {
+            source_is_mine: false,
             generated_at,
             section_names,
             records,

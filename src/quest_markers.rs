@@ -370,6 +370,13 @@ pub fn load_quest_markers(
             data.gathering_nodes = nodes;
         }
     }
+    // HungerMine spawner-class container drops (mine DB only):
+    // synthesize container spots + per-item drops that legacy tabs
+    // carried, from containers.json loot joins + map points +
+    // map-texture affines. Absent files are fine (legacy installs).
+    if db.is_some_and(|d| d.source_is_mine) {
+        load_hungermine_container_drops(data_dir, &mut data);
+    }
     Some(data)
 }
 
@@ -1488,6 +1495,247 @@ pub fn build_item_spots(
     out
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MineContainerClass {
+    #[serde(default)]
+    loot: Vec<MineClassLoot>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MineClassLoot {
+    #[serde(default)]
+    drops: Vec<MineClassDrop>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MineClassDrop {
+    #[serde(rename = "itemId", default)]
+    item_id: String,
+    #[serde(rename = "pctPerOpening", default)]
+    pct_per_opening: f64,
+    #[serde(default)]
+    guaranteed: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MineContainersFile {
+    #[serde(default)]
+    classes: BTreeMap<String, MineContainerClass>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MineItemIdRef {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MineMapTextures {
+    #[serde(default)]
+    affine: MineAffine,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MineAffine {
+    #[serde(default)]
+    px: [f64; 3],
+    #[serde(default)]
+    py: [f64; 3],
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MineMapFile {
+    #[serde(rename = "pointsList", default)]
+    points_list: Vec<MineMapPoint>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MineMapPoint {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    location: MinePointLoc,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MinePointLoc {
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+}
+
+fn spawner_class_slug(class: &str) -> String {
+    class
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn spawner_class_label(class: &str) -> String {
+    let mut s = class;
+    for p in ["Loot_", "C_", "BP_"] {
+        if let Some(rest) = s.strip_prefix(p) {
+            s = rest;
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_suffix("_Spawner") {
+        s = rest;
+    }
+    s.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Merge HungerMine spawner-class loot into the marker indexes:
+/// container entries keyed by spawner-class slug with spots
+/// projected from world cm through the map-texture affines onto the
+/// companion map slugs, plus per-item drops (chance per opening,
+/// precomputed upstream). Tolerant: missing files leave `data`
+/// untouched. Class-derived container labels are functional, not
+/// pretty — the companion container index keeps its friendly names.
+fn load_hungermine_container_drops(data_dir: &Path, data: &mut QuestMarkersData) {
+    let read = |rel: &str| -> Option<String> {
+        fs::read_to_string(data_dir.join(rel)).ok()
+    };
+    let Some(containers_json) = read("containers.json") else {
+        return;
+    };
+    let Ok(containers): Result<MineContainersFile, _> = serde_json::from_str(&containers_json)
+    else {
+        return;
+    };
+    let Some(items_json) = read("items.json") else {
+        return;
+    };
+    let Ok(items): Result<Vec<MineItemIdRef>, _> = serde_json::from_str(&items_json) else {
+        return;
+    };
+    let Some(textures_json) = read("map-textures.json") else {
+        return;
+    };
+    let Ok(textures): Result<BTreeMap<String, MineMapTextures>, _> =
+        serde_json::from_str(&textures_json)
+    else {
+        return;
+    };
+    // Asset id -> record slug (legacy style, matching mine_db ids).
+    let mut slug_of_asset: HashMap<String, String> = HashMap::new();
+    for it in &items {
+        if it.id.is_empty() {
+            continue;
+        }
+        let slug = {
+            let legacy = crate::mine_db::legacy_slug(&it.name);
+            if legacy.is_empty() {
+                it.slug.clone()
+            } else {
+                legacy
+            }
+        };
+        slug_of_asset.insert(it.id.clone(), slug);
+    }
+    // Spawner-class spots per class, projected per map.
+    let mut classes_with_spots: HashSet<String> = HashSet::new();
+    for (map_name, tex) in &textures {
+        let Some(map_slug) = data
+            .maps
+            .iter()
+            .find(|m| m.key == *map_name)
+            .map(|m| m.slug.clone())
+        else {
+            continue;
+        };
+        let Some(map_json) = read(&format!("maps/{map_name}.json")) else {
+            continue;
+        };
+        let Ok(map_file): Result<MineMapFile, _> = serde_json::from_str(&map_json) else {
+            continue;
+        };
+        let [a, b, c] = tex.affine.px;
+        let [d, e, f] = tex.affine.py;
+        for p in &map_file.points_list {
+            if p.kind != "loot-spawner" || p.class.is_empty() {
+                continue;
+            }
+            let ns = spawner_class_slug(&p.class);
+            let px = (a * p.location.x + b * p.location.y + c).round() as i32;
+            let py = (d * p.location.x + e * p.location.y + f).round() as i32;
+            classes_with_spots.insert(ns.clone());
+            let entry = data.containers.entry(ns).or_insert_with(|| ContainerEntry {
+                label: spawner_class_label(&p.class),
+                img: None,
+                spots: BTreeMap::new(),
+            });
+            entry
+                .spots
+                .entry(map_slug.clone())
+                .or_default()
+                .push(PointXY {
+                    x: px,
+                    y: py,
+                    elev_cm: None,
+                    poi_type: None,
+                });
+        }
+    }
+    if classes_with_spots.is_empty() {
+        return;
+    }
+    // Per-item drops, merged per (item, class) keeping the best
+    // chance when a class has several compartments/sources.
+    let mut best: BTreeMap<(String, String), f64> = BTreeMap::new();
+    for (class, def) in &containers.classes {
+        let ns = spawner_class_slug(class);
+        if !classes_with_spots.contains(&ns) {
+            continue;
+        }
+        for loot in &def.loot {
+            for drop in &loot.drops {
+                let Some(slug) = slug_of_asset.get(&drop.item_id) else {
+                    continue;
+                };
+                let chance = if drop.guaranteed {
+                    1.0
+                } else {
+                    (drop.pct_per_opening / 100.0).clamp(0.0, 1.0)
+                };
+                let key = (slug.clone(), ns.clone());
+                let cur = best.entry(key).or_insert(0.0);
+                if chance > *cur {
+                    *cur = chance;
+                }
+            }
+        }
+    }
+    for ((slug, ns), chance) in best {
+        let entry = data.items.entry(slug.clone()).or_insert_with(|| ItemSpotEntry {
+            label: slug.clone(),
+            img: None,
+            spots: BTreeMap::new(),
+            drops: Vec::new(),
+        });
+        entry.drops.push(ItemDrop { ns, chance });
+    }
+}
+
 fn extract_container_slug(href: &str) -> Option<String> {
     let rest = href.strip_prefix("/containers/")?;
     let slug = rest.split(['/', '?', '#']).next()?;
@@ -2504,6 +2752,80 @@ mod tests {
     }
 
     #[test]
+    fn hungermine_container_drops_project_spots_and_merge_chances() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ho-mine-drops-{unique}"));
+        fs::create_dir_all(dir.join("maps")).unwrap();
+        fs::write(
+            dir.join("containers.json"),
+            r#"{"classes":{
+                "Loot_Box_01a_Spawner":{"loot":[{"source":"SrcA","drops":[
+                    {"itemId":"ID_Epic_Poison","pctPerDraw":5.0,"guaranteed":false,"pctPerOpening":12.5},
+                    {"itemId":"ID_Common_Flour","pctPerDraw":50.0,"guaranteed":true,"pctPerOpening":50.0}
+                ]}]},
+                "Loot_Nowhere_Spawner":{"loot":[{"source":"SrcB","drops":[
+                    {"itemId":"ID_Epic_Poison","pctPerDraw":99.0,"guaranteed":false,"pctPerOpening":99.0}
+                ]}]}
+            }}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("items.json"),
+            r#"[
+                {"id":"ID_Epic_Poison","slug":"arsenic","name":"Arsenic"},
+                {"id":"ID_Common_Flour","slug":"flour","name":"Flour"}
+            ]"#,
+        )
+        .unwrap();
+        // Affine swaps axes: px = y, py = x.
+        fs::write(
+            dir.join("map-textures.json"),
+            r#"{"Map01":{"affine":{"px":[0,1,0],"py":[1,0,0]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("maps").join("Map01.json"),
+            r#"{"pointsList":[
+                {"type":"loot-spawner","class":"Loot_Box_01a_Spawner","location":{"x":10,"y":20,"z":0}},
+                {"type":"harvest","class":"Node_X","location":{"x":1,"y":2,"z":0}}
+            ]}"#,
+        )
+        .unwrap();
+
+        let mut data = QuestMarkersData {
+            maps: vec![MapInfo {
+                key: "Map01".to_string(),
+                slug: "sarlat-farm".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        load_hungermine_container_drops(&dir, &mut data);
+
+        let ns = "loot-box-01a-spawner";
+        let container = data.containers.get(ns).expect("container entry");
+        assert_eq!(container.label, "Box 01a");
+        let spots = &container.spots["sarlat-farm"];
+        assert_eq!(spots.len(), 1);
+        assert_eq!((spots[0].x, spots[0].y), (20, 10));
+        // Class with no points on any map contributes no drops.
+        assert!(!data.containers.contains_key("loot-nowhere-spawner"));
+
+        let arsenic = data.items.get("arsenic").expect("arsenic entry");
+        assert_eq!(arsenic.drops.len(), 1);
+        assert_eq!(arsenic.drops[0].ns, ns);
+        assert!((arsenic.drops[0].chance - 0.125).abs() < 1e-9);
+        let flour = data.items.get("flour").expect("flour entry");
+        assert_eq!(flour.drops[0].chance, 1.0);
+        let sources = drop_sources(&data, "sarlat-farm", "arsenic", 0.0);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].spots, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn item_spots_drop_sources_and_worth_looting() {
         let maps = vec![MapInfo {
             key: "Map02".to_string(),

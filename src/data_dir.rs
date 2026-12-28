@@ -349,6 +349,23 @@ pub fn seed_mine_data(src: &Path, target: &Path) -> io::Result<bool> {
     if icons.is_dir() {
         copy_dir_recursive(&icons, &target.join("icons"))?;
     }
+    // Map point files (loot-spawner spots for container-drop
+    // synthesis in quest_markers): only the JSONs, not maps-img/.
+    // They sit alongside the legacy maps/raw + pois sidecars.
+    let mine_maps = src.join("maps");
+    if mine_maps.is_dir() {
+        let dst_maps = target.join("maps");
+        fs::create_dir_all(&dst_maps)?;
+        for entry in fs::read_dir(&mine_maps)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_file()
+                && name.to_string_lossy().ends_with(".json")
+            {
+                fs::copy(entry.path(), dst_maps.join(&name))?;
+            }
+        }
+    }
     if !stamp.is_empty() {
         fs::write(&stamp_file, &stamp)?;
     }
@@ -723,9 +740,13 @@ mod tests {
         .unwrap();
         fs::write(src.join("items.json"), "v1").unwrap();
         fs::write(src.join("icons").join("T_X.png"), "png").unwrap();
+        fs::create_dir_all(src.join("maps")).unwrap();
+        fs::write(src.join("maps").join("Map01.json"), "{}").unwrap();
         // Pre-existing overlay/user files must survive seeding.
         fs::write(target.join("progress.json"), "mine").unwrap();
         fs::write(target.join("db.json"), "legacy").unwrap();
+        fs::create_dir_all(target.join("maps").join("raw")).unwrap();
+        fs::write(target.join("maps").join("raw").join("keep.txt"), "keep").unwrap();
 
         assert!(seed_mine_data(&src, &target).unwrap());
         assert_eq!(fs::read_to_string(target.join("items.json")).unwrap(), "v1");
@@ -738,6 +759,15 @@ mod tests {
             "mine"
         );
         assert_eq!(fs::read_to_string(target.join("db.json")).unwrap(), "legacy");
+        // HungerMine map point files land next to the legacy sidecars.
+        assert_eq!(
+            fs::read_to_string(target.join("maps").join("Map01.json")).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("maps").join("raw").join("keep.txt")).unwrap(),
+            "keep"
+        );
 
         // Same generation: no re-copy.
         fs::write(src.join("items.json"), "v2").unwrap();

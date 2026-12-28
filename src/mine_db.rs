@@ -1007,7 +1007,9 @@ pub fn load_from_dir(dir: &Path) -> Option<Database> {
             sections.push((name.to_string(), records));
         }
     }
-    Some(Database::assemble(manifest.generated_at, sections))
+    let mut db = Database::assemble(manifest.generated_at, sections);
+    db.source_is_mine = true;
+    Some(db)
 }
 
 fn build_indexes(ctx: &mut Ctx, loot: &MineLoot) {
