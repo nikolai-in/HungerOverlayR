@@ -637,7 +637,7 @@ impl App {
                 ui.add_space(8.0 * fs);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("HUNGER").size(15.0 * fs).color(c32([0.949, 0.949, 0.941, 1.0])));
-                    text_disabled(ui, "Overlay - v1 concept");
+                    text_disabled(ui, format!("v{}", env!("CARGO_PKG_VERSION")));
                 });
             }
         });

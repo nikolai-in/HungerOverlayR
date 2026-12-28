@@ -1143,8 +1143,11 @@ fn coin_color(coin: char) -> [f32; 4] {
 fn marker_font(painter: &egui::Painter, display_h: f32, font_scale: f32) -> FontId {
     let boost = (display_h / 1080.0).clamp(1.0, 2.0);
     let _ = painter;
+    // Base 13 (not the panel's old 15): egui's line height at a
+    // given nominal size runs taller than ImGui's text height,
+    // which made badge chips visibly larger than the original.
     FontId::new(
-        15.0 * boost * font_scale.clamp(0.75, 1.75),
+        13.0 * boost * font_scale.clamp(0.75, 1.75),
         FontFamily::Proportional,
     )
 }
