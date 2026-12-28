@@ -72,7 +72,8 @@ downloads the newest published release's `hunger-overlay-data.zip` asset in the 
 (falling back to the upstream HungerOverlay repo until a release carries one) — or use
 **Settings → Game data → Download game data** anytime to refresh it (your progress/teach
 files are kept). `HUNGER_OVERLAY_DATA` still overrides the location for development. See
-[Releasing](#releasing) for how the data zip is published.
+[Releasing](#releasing) for how the data zip is published, and
+[docs/DATABASE.md](docs/DATABASE.md) for the current dual-format database layout, seeding, and known gaps.
 
 ### Virtual machines and software rendering
 
