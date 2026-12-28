@@ -701,7 +701,7 @@ impl App {
             }
         });
         // footer: character card + collapse toggle, pinned to bottom
-        let footer_h = (if collapsed { 156.0 } else { 104.0 }) * fs;
+        let footer_h = (if collapsed { 156.0 } else { 148.0 }) * fs;
         let spare = (child.available_height() - footer_h).max(0.0);
         child.add_space(spare);
         self.rail_footer(child, images, fs, collapsed);
@@ -864,34 +864,27 @@ impl App {
                 c32([0.655, 0.671, 0.702, 1.0]),
             );
         }
-        // Settings affordance inside the card (expanded only;
-        // when collapsed it gets its own button below the card).
-        // (Swapped with Sync Journal, which is now a nav row.)
-        let mut gear_clicked = false;
-        if !collapsed {
-            let gear_rect = Rect::from_min_size(
-                Pos2::new(rect.max.x - 44.0 * fs, rect.center().y - 20.0 * fs),
-                Vec2::splat(40.0 * fs),
-            );
-            let gear_resp =
-                ui.interact(gear_rect, ui.auto_id_with("rail-settings"), Sense::click());
-            painter.text(
-                Pos2::new(
-                    gear_rect.center().x,
-                    gear_rect.center().y + 20.0 * fs * 0.16,
-                ),
-                Align2::CENTER_CENTER,
-                "\u{e8b8}",
-                FontId::new(20.0 * fs, FontFamily::Proportional),
-                c32([0.655, 0.671, 0.702, 1.0]),
-            );
-            gear_clicked = gear_resp.clicked();
-            gear_resp.on_hover_text("Settings");
-        }
-        if gear_clicked {
-            self.set_single_view(ViewKind::Settings);
-        } else if card_clicked {
+        // The whole card means "switch character" now; Settings gets
+        // its own row below the card (expanded), instead of a gear
+        // hit-area carved out of the card's right edge. (Collapsed
+        // rail already had its separate button below.)
+        if card_clicked {
             self.cycle_character();
+        }
+        if !collapsed {
+            ui.add_space(8.0 * fs);
+            if self.nav_row(
+                ui,
+                card_w,
+                fs,
+                "\u{e8b8}",
+                "Settings",
+                self.single_view() == ViewKind::Settings,
+                false,
+                None,
+            ) {
+                self.set_single_view(ViewKind::Settings);
+            }
         }
         if collapsed {
             ui.add_space(8.0 * fs);
