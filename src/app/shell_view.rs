@@ -281,10 +281,18 @@ impl App {
                 _ => Vec2::new(1280.0 * fs, 800.0 * fs),
             },
         };
+        // Keep the whole shell on screen: clamp the size to the
+        // screen (a saved oversized bound otherwise parks the
+        // right/bottom edges off-screen, unreachable) and clamp
+        // the position so the window is fully visible.
+        let def_size = Vec2::new(
+            def_size.x.min((screen.width() - 16.0).max(min_size.x)),
+            def_size.y.min((screen.height() - 16.0).max(min_size.y)),
+        );
         let pos = self.shell_pos.unwrap_or(def_pos);
         let clamped_pos = Pos2::new(
-            pos.x.clamp(-(def_size.x - 80.0), (screen.width() - 80.0).max(0.0)),
-            pos.y.clamp(0.0, (screen.height() - 40.0).max(0.0)),
+            pos.x.clamp(0.0, (screen.width() - def_size.x - 5.0).max(0.0)),
+            pos.y.clamp(0.0, (screen.height() - def_size.y - 5.0).max(0.0)),
         );
         // The egui frame paints the fill/border itself at the
         // window's actual rect, so the background always tracks
