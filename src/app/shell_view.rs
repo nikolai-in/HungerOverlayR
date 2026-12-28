@@ -150,7 +150,7 @@ impl App {
                         .x
                         + 20.0 * fs
                 }
-                None => 4.0 * fs,
+                None => 10.0 * fs,
             };
             let avail = (rect.width() - 46.0 * fs - badge_reserve).max(0.0);
             let mut text = label.to_string();
@@ -166,7 +166,12 @@ impl App {
             if text.len() < label.len() && !text.is_empty() {
                 text.push('…');
             }
-            painter.text(
+            // Clip as a hard guarantee: measured widths can differ
+            // from painted widths by a pixel or two (hinting), which
+            // previously let the ellipsis bleed past the pill edge.
+            let mut clipped = painter.clone();
+            clipped.set_clip_rect(rect.shrink(2.0 * fs));
+            clipped.text(
                 Pos2::new(rect.min.x + 46.0 * fs, rect.center().y),
                 Align2::LEFT_CENTER,
                 text.as_str(),

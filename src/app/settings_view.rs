@@ -175,7 +175,7 @@ impl App {
         };
         egui::Panel::left("settings-nav")
             .default_size(220.0 * fs)
-            .min_size(160.0 * fs)
+            .min_size(190.0 * fs)
             .max_size(420.0 * fs)
             .resizable(true)
             .frame(Frame::new().inner_margin(Margin {
