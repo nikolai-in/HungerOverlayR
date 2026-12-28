@@ -905,31 +905,33 @@ impl App {
             ViewKind::Quests => self.quests_single(ui, images),
             ViewKind::Keep => {
                 let fs = self.prefs.font_scale.clamp(0.75, 1.75);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                egui::CentralPanel::default()
+                    .frame(Frame::new().inner_margin(Margin {
+                        left: (10.0 * fs) as i8,
+                        right: 0,
+                        top: (10.0 * fs) as i8,
+                        bottom: 0,
+                    }))
                     .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.add_space(10.0 * fs);
-                            ui.horizontal(|ui| {
-                                ui.add_space(10.0 * fs);
-                                self.keep_items(ui, images);
-                            });
-                        })
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| ui.vertical(|ui| self.keep_items(ui, images)));
                     });
             }
             ViewKind::Map => self.map_single(ui, images, egui_state, approx_outer),
             ViewKind::Teach => {
                 let fs = self.prefs.font_scale.clamp(0.75, 1.75);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                egui::CentralPanel::default()
+                    .frame(Frame::new().inner_margin(Margin {
+                        left: (10.0 * fs) as i8,
+                        right: 0,
+                        top: (10.0 * fs) as i8,
+                        bottom: 0,
+                    }))
                     .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.add_space(10.0 * fs);
-                            ui.horizontal(|ui| {
-                                ui.add_space(10.0 * fs);
-                                self.teach(ui, images);
-                            });
-                        })
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| ui.vertical(|ui| self.teach(ui, images)));
                     });
             }
             ViewKind::Settings | ViewKind::Debug => self.settings_single(ui, images),

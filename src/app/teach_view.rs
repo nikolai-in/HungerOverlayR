@@ -42,7 +42,7 @@ impl App {
         ui.add(
             egui::TextEdit::singleline(&mut self.teach_state.query)
                 .hint_text("Search items to learn an icon as...")
-                .desired_width(ui.available_width().max(60.0)),
+                .desired_width((ui.available_width() - 16.0).max(60.0)),
         );
         if !self.teach_state.query.is_empty() {
             let q = self.teach_state.query.to_lowercase();
