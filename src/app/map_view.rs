@@ -946,18 +946,18 @@ impl App {
         let font = FontId::new(body, FontFamily::Proportional);
         let base_clip = viewport.intersect(ui.clip_rect());
         // With notch_corner, paint in two clipped passes whose
-        // union is the viewport minus the bottom-right 12px
+        // union is the viewport minus the bottom-right 20px
         // square, so the map never pokes past the frame's
         // rounded corner arc there.
         let clips: Vec<Rect> = if notch_corner {
             vec![
                 base_clip.intersect(Rect::from_min_max(
                     base_clip.min,
-                    Pos2::new(base_clip.max.x - 12.0, base_clip.max.y),
+                    Pos2::new(base_clip.max.x - 20.0, base_clip.max.y),
                 )),
                 base_clip.intersect(Rect::from_min_max(
                     base_clip.min,
-                    Pos2::new(base_clip.max.x, base_clip.max.y - 12.0),
+                    Pos2::new(base_clip.max.x, base_clip.max.y - 20.0),
                 )),
             ]
         } else {
