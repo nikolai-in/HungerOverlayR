@@ -363,8 +363,7 @@ impl App {
                                 sw: win_r,
                                 se: 0,
                             })
-                            .inner_margin(Margin::ZERO)
-                            .outer_margin(Margin {
+                            .inner_margin(Margin {
                                 left: 0,
                                 right: (10.0 * fs) as i8,
                                 top: 0,
@@ -386,8 +385,7 @@ impl App {
                                 sw: 0,
                                 se: 0,
                             })
-                            .inner_margin(Margin::ZERO)
-                            .outer_margin(Margin {
+                            .inner_margin(Margin {
                                 left: 0,
                                 right: 0,
                                 top: 0,
@@ -937,9 +935,16 @@ impl App {
         };
         let res_w = 470.0 * fs;
         egui::Panel::left("search-results")
-            .exact_size(res_w)
-            .resizable(false)
-            .frame(Frame::NONE)
+            .default_size(res_w)
+            .min_size(220.0 * fs)
+            .max_size(800.0 * fs)
+            .resizable(true)
+            .frame(Frame::new().inner_margin(Margin {
+                left: (10.0 * fs) as i8,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            }))
             .show(ui, |ui| {
                     ui.add_space(12.0 * fs);
                     ui.horizontal_wrapped(|ui| {
@@ -1110,9 +1115,16 @@ impl App {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let res_w = 540.0 * fs;
         egui::Panel::left("quests-list")
-            .exact_size(res_w)
-            .resizable(false)
-            .frame(Frame::NONE)
+            .default_size(res_w)
+            .min_size(240.0 * fs)
+            .max_size(900.0 * fs)
+            .resizable(true)
+            .frame(Frame::new().inner_margin(Margin {
+                left: (10.0 * fs) as i8,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            }))
             .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])

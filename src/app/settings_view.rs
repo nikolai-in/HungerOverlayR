@@ -105,23 +105,23 @@ impl App {
             sections[0].0.to_string()
         };
         egui::Panel::left("settings-nav")
-            .exact_size(220.0 * fs)
-            .resizable(false)
+            .default_size(220.0 * fs)
+            .min_size(160.0 * fs)
+            .max_size(420.0 * fs)
+            .resizable(true)
             .frame(
-                Frame::new()
-                    .inner_margin(Margin::ZERO)
-                    .outer_margin(Margin {
-                        left: 0,
-                        right: (10.0 * fs) as i8,
-                        top: 0,
-                        bottom: 0,
-                    }),
+                Frame::new().inner_margin(Margin {
+                    left: (10.0 * fs) as i8,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                }),
             )
             .show(ui, |ui| {
                     for (key, glyph, label, _desc) in sections {
                         let clicked = self.nav_row(
                             ui,
-                            220.0 * fs - 12.0 * fs,
+                            (ui.available_width() - 12.0 * fs).max(60.0),
                             fs,
                             glyph,
                             label,
@@ -136,7 +136,12 @@ impl App {
                     }
             });
         egui::CentralPanel::default()
-            .frame(Frame::NONE)
+            .frame(Frame::new().inner_margin(Margin {
+                left: 0,
+                right: 0,
+                top: (10.0 * fs) as i8,
+                bottom: 0,
+            }))
             .show(ui, |ui| {
             // ScrollArea content inherits the parent layout, so
             // force vertical stacking here.
