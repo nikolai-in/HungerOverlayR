@@ -1,7 +1,7 @@
 # Game database situation
 
-_Last verified against commit `6eae752329f2eb33e10696c32688eb02bf77c500`
-("Prefer HungerMine icons by slug for Keep list thumbnails", 2026-12-28).
+_Last verified against commit `9e24f9f220c252fdaa067620f071e48d3fcbb8a0`
+("Synthesize container drops from HungerMine spawner loot joins", 2026-12-29).
 If the loader or data layout changes, update this file and the commit
 reference together._
 
@@ -93,10 +93,16 @@ the only coverage path for those.
   `crossings.json`, and `map-textures.json` affines (world cm →
   `maps-img` pixels) are in the data dir but unused — porting
   `quest_markers` to them is the main remaining migration.
-- **Containers**: HungerMine `containers.json` is raw spawner
-  classes with no loot-source join, so synthesized container records
-  carry titles/facts only; item "Obtain" tabs use loot tables
-  instead of per-container drop chances.
+- **Containers**: catalog records are still title/facts only, but
+  map drops are synthesized (`load_hungermine_container_drops` in
+  `quest_markers.rs`, mine DB only): per-class `loot[]` joins in
+  `containers.json` (precomputed per-opening chances), spawner
+  spots from `maps/Map0*.json` projected through `map-textures.json`
+  affines onto the companion map slugs. Class-derived container
+  labels are functional (e.g. "MedicalChest 01a"), and the same
+  physical containers also exist as companion entries — pin search
+  may list both. Verified: Arsenic best drop 10.49%/opening (legacy
+  tabs: 10.51%), Flour top drop 48.49% in both layouts.
 - **Quest reputation rewards** are not serialized in the game data
   HungerMine exports (granted by native quest code), so they are
   absent vs. the companion scrape.
@@ -115,4 +121,7 @@ the only coverage path for those.
 - `83f3cf6` — revert of the grid-presence menu-detection fallback
   (`3eaa6fd`), which false-opened on world/map frames and broke map
   rendering; do not re-add without evidence from the Debug view.
-- `6eae752` — this document's reference HEAD.
+- `69ce390` — all catalog items pin-able (seed recipes, drop the
+  spotless-item filter).
+- `9e24f9f` — HungerMine container-drop synthesis (this document's
+  reference HEAD).
