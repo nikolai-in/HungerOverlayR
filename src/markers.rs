@@ -163,10 +163,24 @@ fn default_badge_colors() -> [[f32; 3]; 5] {
     ]
 }
 
+fn default_badge_formats() -> [String; 5] {
+    [
+        "✓".to_string(),
+        "★ {n}".to_string(),
+        "{n}".to_string(),
+        "R {n}".to_string(),
+        String::new(),
+    ]
+}
+
+fn default_legend_alpha() -> f32 {
+    0.82
+}
+
 /// User-customisable in-game badge appearance (Marker Editor),
 /// transported to the marker renderer inside every `MarkerFrame`.
 /// The `Default` is the original fixed look.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BadgeStyle {
     /// Badge text size multiplier (0.6..2.0).
     #[serde(default = "default_one")]
@@ -179,9 +193,17 @@ pub struct BadgeStyle {
     pub anchor: BadgeAnchor,
     #[serde(default)]
     pub price_anchor: PriceAnchor,
-    /// `★`/`R` glyph prefixes on pinned/repeat badges.
-    #[serde(default = "default_true")]
-    pub prefixes: bool,
+    /// Per-kind badge text format strings (`{n}` = remaining
+    /// count; other text is literal), indexed by
+    /// `BadgeKind::idx`. Empty = the built-in default format.
+    #[serde(default)]
+    pub formats: [String; 5],
+    /// Legend text/box size multiplier (0.7..1.8).
+    #[serde(default = "default_one")]
+    pub legend_scale: f32,
+    /// Legend background opacity (0.3..1.0).
+    #[serde(default = "default_legend_alpha")]
+    pub legend_alpha: f32,
     /// Dark backdrop rect behind quest badge chips.
     #[serde(default = "default_true")]
     pub backdrop: bool,
@@ -211,7 +233,9 @@ impl Default for BadgeStyle {
             price_scale: 1.0,
             anchor: BadgeAnchor::default(),
             price_anchor: PriceAnchor::default(),
-            prefixes: true,
+            formats: default_badge_formats(),
+            legend_scale: 1.0,
+            legend_alpha: default_legend_alpha(),
             backdrop: true,
             shadow: true,
             price_backdrop: true,
@@ -228,28 +252,25 @@ impl BadgeStyle {
         [c[0], c[1], c[2], 1.0]
     }
 
-    /// Quest-badge label honouring the prefix toggle (Price-kind
-    /// badges carry their text in `ItemBadge::price` instead).
+    /// Quest-badge label from the kind's format string (`{n}`
+    /// replaced by the remaining count; Price-kind badges carry
+    /// their text in `ItemBadge::price` instead). An empty
+    /// format falls back to the built-in default.
     pub fn label(&self, kind: BadgeKind, left: i32) -> String {
-        match kind {
-            BadgeKind::Done => "✓".to_string(),
-            BadgeKind::Pinned => {
-                if self.prefixes {
-                    format!("★ {left}")
-                } else {
-                    left.to_string()
-                }
-            }
-            BadgeKind::Story => left.to_string(),
-            BadgeKind::Repeat => {
-                if self.prefixes {
-                    format!("R {left}")
-                } else {
-                    left.to_string()
-                }
-            }
-            BadgeKind::Price => String::new(),
+        if kind == BadgeKind::Price {
+            return String::new();
         }
+        let fmt = &self.formats[kind.idx()];
+        if fmt.is_empty() {
+            return match kind {
+                BadgeKind::Done => "✓".to_string(),
+                BadgeKind::Pinned => format!("★ {left}"),
+                BadgeKind::Story => left.to_string(),
+                BadgeKind::Repeat => format!("R {left}"),
+                BadgeKind::Price => String::new(),
+            };
+        }
+        fmt.replace("{n}", &left.to_string())
     }
 }
 
@@ -500,6 +521,25 @@ pub fn badge_for_keep(kind: crate::keep::KeepEntry, have: i32) -> Option<(BadgeK
 mod tests {
     use super::*;
     use crate::keep::{KeepEntry, KeepQuestNeed};
+
+    #[test]
+    fn badge_style_formats_replace_count_and_fall_back() {
+        let style = BadgeStyle::default();
+        assert_eq!(style.label(BadgeKind::Pinned, 3), "★ 3");
+        assert_eq!(style.label(BadgeKind::Story, 2), "2");
+        assert_eq!(style.label(BadgeKind::Repeat, 4), "R 4");
+        assert_eq!(style.label(BadgeKind::Done, 0), "✓");
+
+        let mut custom = BadgeStyle::default();
+        custom.formats[BadgeKind::Pinned.idx()] = "»{n} left".to_string();
+        custom.formats[BadgeKind::Story.idx()] = "[{n}]".to_string();
+        custom.formats[BadgeKind::Repeat.idx()] = String::new();
+        assert_eq!(custom.label(BadgeKind::Pinned, 3), "»3 left");
+        assert_eq!(custom.label(BadgeKind::Story, 2), "[2]");
+        // Empty format falls back to the built-in default.
+        assert_eq!(custom.label(BadgeKind::Repeat, 4), "R 4");
+        assert_eq!(custom.label(BadgeKind::Price, 9), "");
+    }
 
     #[test]
     fn badge_text_and_kind_match_the_original() {

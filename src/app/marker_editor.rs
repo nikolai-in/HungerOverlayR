@@ -50,6 +50,43 @@ impl App {
         self.save_prefs();
     }
 
+    fn badge_format_pref(&mut self, kind: BadgeKind) -> &mut String {
+        match kind {
+            BadgeKind::Done => &mut self.prefs.badge_format_done,
+            BadgeKind::Pinned => &mut self.prefs.badge_format_pinned,
+            BadgeKind::Story => &mut self.prefs.badge_format_story,
+            BadgeKind::Repeat => &mut self.prefs.badge_format_repeat,
+            // Unreachable: format rows exist only for quest kinds.
+            BadgeKind::Price => &mut self.prefs.badge_format_done,
+        }
+    }
+
+    /// One badge-text format row: kind label + format field
+    /// (`{n}` = remaining count; empty = built-in default,
+    /// shown as the hint).
+    fn badge_format_row(&mut self, ui: &mut Ui, kind: BadgeKind, label: &str) {
+        let hint = crate::markers::BadgeStyle::default().formats[kind.idx()].clone();
+        let mut local = match kind {
+            BadgeKind::Done => self.prefs.badge_format_done.clone(),
+            BadgeKind::Pinned => self.prefs.badge_format_pinned.clone(),
+            BadgeKind::Story => self.prefs.badge_format_story.clone(),
+            BadgeKind::Repeat => self.prefs.badge_format_repeat.clone(),
+            BadgeKind::Price => String::new(),
+        };
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut local)
+                    .hint_text(hint)
+                    .desired_width(110.0),
+            );
+            if resp.changed() {
+                *self.badge_format_pref(kind) = local;
+                self.marker_style_changed();
+            }
+        });
+    }
+
     fn badge_color_pref(&mut self, kind: BadgeKind) -> &mut String {
         match kind {
             BadgeKind::Done => &mut self.prefs.badge_color_done,
@@ -109,10 +146,14 @@ impl App {
                     self.marker_style_changed();
                 }
 
-                let mut prefixes = self.prefs.badge_prefixes;
-                if ui.checkbox(&mut prefixes, "★/R prefixes").changed() {
-                    self.prefs.badge_prefixes = prefixes;
-                    self.marker_style_changed();
+                // Per-kind badge text formats ({n} = remaining).
+                for (kind, label) in [
+                    (BadgeKind::Pinned, "Pinned"),
+                    (BadgeKind::Story, "Story"),
+                    (BadgeKind::Repeat, "Repeatable"),
+                    (BadgeKind::Done, "Have enough"),
+                ] {
+                    self.badge_format_row(ui, kind, label);
                 }
                 let mut backdrop = self.prefs.badge_backdrop;
                 if ui.checkbox(&mut backdrop, "Dark chip backdrop").changed() {
@@ -182,6 +223,80 @@ impl App {
                 let mut price_backdrop = self.prefs.price_backdrop;
                 if ui.checkbox(&mut price_backdrop, "Price backdrop pill").changed() {
                     self.prefs.price_backdrop = price_backdrop;
+                    self.marker_style_changed();
+                }
+            });
+
+        egui::CollapsingHeader::new("Legends")
+            .default_open(true)
+            .show(ui, |ui| {
+                let mut show_legends = self.prefs.show_legends;
+                if ui.checkbox(&mut show_legends, "Show legends").changed() {
+                    self.prefs.show_legends = show_legends;
+                    self.marker_style_changed();
+                }
+                let current =
+                    crate::markers::LegendPosition::from_pref(&self.prefs.legend_position);
+                let mut picked = None;
+                egui::ComboBox::from_id_salt("marker-legend-position")
+                    .selected_text(current.label())
+                    .show_ui(ui, |ui| {
+                        for pos in [
+                            crate::markers::LegendPosition::Default,
+                            crate::markers::LegendPosition::TopLeft,
+                            crate::markers::LegendPosition::TopRight,
+                            crate::markers::LegendPosition::BottomLeft,
+                            crate::markers::LegendPosition::BottomRight,
+                        ] {
+                            if ui.selectable_label(pos == current, pos.label()).clicked() {
+                                picked = Some(pos);
+                            }
+                        }
+                    });
+                if let Some(pos) = picked {
+                    self.prefs.legend_position = pos.as_pref().to_string();
+                    self.marker_style_changed();
+                }
+                // Legend text size (+ reset).
+                let mut lscale = self.prefs.legend_scale.clamp(0.7, 1.8);
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    changed = ui
+                        .add(
+                            egui::Slider::new(&mut lscale, 0.7..=1.8)
+                                .text("Legend text size")
+                                .custom_formatter(|v, _| format!("{v:.2}")),
+                        )
+                        .changed();
+                    let before = lscale;
+                    egui::reset_button_with(ui, &mut lscale, "Reset", 1.0);
+                    if lscale != before {
+                        changed = true;
+                    }
+                });
+                if changed {
+                    self.prefs.legend_scale = snap_to(lscale, 0.05);
+                    self.marker_style_changed();
+                }
+                // Legend background opacity (+ reset).
+                let mut lalpha = self.prefs.legend_alpha.clamp(0.3, 1.0);
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    changed = ui
+                        .add(
+                            egui::Slider::new(&mut lalpha, 0.3..=1.0)
+                                .text("Legend background")
+                                .custom_formatter(|v, _| format!("{v:.2}")),
+                        )
+                        .changed();
+                    let before = lalpha;
+                    egui::reset_button_with(ui, &mut lalpha, "Reset", 0.82);
+                    if lalpha != before {
+                        changed = true;
+                    }
+                });
+                if changed {
+                    self.prefs.legend_alpha = snap_to(lalpha, 0.05);
                     self.marker_style_changed();
                 }
             });

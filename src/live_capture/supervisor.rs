@@ -695,7 +695,7 @@ impl Supervisor {
                 show_marker_images: inputs.show_images,
                 marker_opacity,
                 legend_position,
-                badge_style: inputs.badge_style,
+                badge_style: inputs.badge_style.clone(),
             });
         let message = if self.video_path.is_some() {
             format!("Video replay · map open · {count} quest markers")
@@ -1226,7 +1226,7 @@ impl Supervisor {
             show_marker_images: config.show_marker_images,
             marker_opacity: config.marker_opacity,
             legend_position: config.legend_position,
-            badge_style: config.badge_style,
+            badge_style: config.badge_style.clone(),
         };
         self.dbg.badges_published = badges.len();
         self.controller

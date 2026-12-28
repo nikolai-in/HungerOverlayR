@@ -111,7 +111,7 @@ impl MapFrameInputs {
             marker_opacity: config.marker_opacity,
             obj_done: config.obj_done.clone(),
             legend_position: config.legend_position,
-            badge_style: config.badge_style,
+            badge_style: config.badge_style.clone(),
         }
     }
 }

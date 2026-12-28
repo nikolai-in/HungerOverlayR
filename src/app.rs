@@ -268,6 +268,10 @@ fn default_one_f32() -> f32 {
     1.0
 }
 
+fn default_legend_alpha() -> f32 {
+    0.82
+}
+
 /// Ctrl+Shift: the historical modifier set both default binds use.
 fn default_bind_mods() -> u32 {
     crate::platform::KEY_MOD_CONTROL | crate::platform::KEY_MOD_SHIFT
@@ -533,8 +537,20 @@ struct NativePrefs {
     badge_anchor: String,
     #[serde(default)]
     price_anchor: String,
-    #[serde(default = "default_true")]
-    badge_prefixes: bool,
+    /// Per-kind badge text formats (`{n}` = remaining count;
+    /// empty = built-in default).
+    #[serde(default)]
+    badge_format_done: String,
+    #[serde(default)]
+    badge_format_pinned: String,
+    #[serde(default)]
+    badge_format_story: String,
+    #[serde(default)]
+    badge_format_repeat: String,
+    #[serde(default = "default_one_f32")]
+    legend_scale: f32,
+    #[serde(default = "default_legend_alpha")]
+    legend_alpha: f32,
     #[serde(default = "default_true")]
     badge_backdrop: bool,
     #[serde(default = "default_true")]
@@ -698,7 +714,12 @@ impl Default for NativePrefs {
             price_text_scale: 1.0,
             badge_anchor: String::new(),
             price_anchor: String::new(),
-            badge_prefixes: true,
+            badge_format_done: String::new(),
+            badge_format_pinned: String::new(),
+            badge_format_story: String::new(),
+            badge_format_repeat: String::new(),
+            legend_scale: 1.0,
+            legend_alpha: default_legend_alpha(),
             badge_backdrop: true,
             badge_shadow: true,
             price_backdrop: true,
@@ -1866,7 +1887,15 @@ impl App {
             price_scale: self.prefs.price_text_scale.clamp(0.6, 2.0),
             anchor: BadgeAnchor::from_pref(&self.prefs.badge_anchor),
             price_anchor: PriceAnchor::from_pref(&self.prefs.price_anchor),
-            prefixes: self.prefs.badge_prefixes,
+            formats: [
+                self.prefs.badge_format_done.clone(),
+                self.prefs.badge_format_pinned.clone(),
+                self.prefs.badge_format_story.clone(),
+                self.prefs.badge_format_repeat.clone(),
+                String::new(),
+            ],
+            legend_scale: self.prefs.legend_scale.clamp(0.7, 1.8),
+            legend_alpha: self.prefs.legend_alpha.clamp(0.3, 1.0),
             backdrop: self.prefs.badge_backdrop,
             shadow: self.prefs.badge_shadow,
             price_backdrop: self.prefs.price_backdrop,
@@ -2274,7 +2303,12 @@ impl App {
                 self.prefs.price_text_scale = 1.0;
                 self.prefs.badge_anchor = String::new();
                 self.prefs.price_anchor = String::new();
-                self.prefs.badge_prefixes = true;
+                self.prefs.badge_format_done = String::new();
+                self.prefs.badge_format_pinned = String::new();
+                self.prefs.badge_format_story = String::new();
+                self.prefs.badge_format_repeat = String::new();
+                self.prefs.legend_scale = 1.0;
+                self.prefs.legend_alpha = default_legend_alpha();
                 self.prefs.badge_backdrop = true;
                 self.prefs.badge_shadow = true;
                 self.prefs.price_backdrop = true;

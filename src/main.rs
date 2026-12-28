@@ -952,6 +952,10 @@ struct MarkerWorkerJob {
     font_scale: f32,
 }
 
+// The Draw variant carries a whole MarkerFrame (incl. badge
+// format strings); frames are cloned per draw regardless, so
+// boxing the enum variant would save nothing measurable.
+#[allow(clippy::large_enum_variant)]
 enum MarkerWorkerMsg {
     Draw(MarkerWorkerJob),
     Resize(u32, u32),
@@ -1609,47 +1613,44 @@ fn draw_badge_legend(
         BadgeKind::Price,
     ] {
         if frame.badges.iter().any(|b| b.kind == kind) {
+            let style = &frame.badge_style;
             let text = match kind {
                 BadgeKind::Pinned => {
-                    if frame.badge_style.prefixes {
-                        "★ n — pinned quest, n left to carry".to_string()
-                    } else {
-                        "n — pinned quest, n left to carry".to_string()
-                    }
+                    format!("{} — pinned quest, n left to carry", style.label(kind, 3))
                 }
-                BadgeKind::Story => "n — story quest, n left to carry".to_string(),
+                BadgeKind::Story => {
+                    format!("{} — story quest, n left to carry", style.label(kind, 3))
+                }
                 BadgeKind::Repeat => {
-                    if frame.badge_style.prefixes {
-                        "R n — repeatable quest, n left to carry".to_string()
-                    } else {
-                        "n — repeatable quest, n left to carry".to_string()
-                    }
+                    format!("{} — repeatable quest, n left to carry", style.label(kind, 3))
                 }
-                BadgeKind::Done => "✓ — you carry enough".to_string(),
+                BadgeKind::Done => format!("{} — you carry enough", style.label(kind, 0)),
                 BadgeKind::Price => "3c — base sell price (c/s/g)".to_string(),
             };
             lines.push((kind, text));
         }
     }
-    let (pad, line_h, title_h) = (12.0f32, 21.0f32, 22.0f32);
+    let ls = frame.badge_style.legend_scale.clamp(0.7, 1.8);
+    let lfont = FontId::new(font.size * ls, font.family.clone());
+    let (pad, line_h, title_h) = (12.0 * ls, 21.0 * ls, 22.0 * ls);
     let text_w = lines
         .iter()
-        .map(|(_, text)| marker_text_size(painter, text, font).x)
+        .map(|(_, text)| marker_text_size(painter, text, &lfont).x)
         .fold(0.0f32, f32::max);
-    let width = pad * 2.0 + 36.0 + text_w;
+    let width = pad * 2.0 + 36.0 * ls + text_w;
     let height = pad * 2.0 + title_h + lines.len() as f32 * line_h;
     let o = legend_origin(corner, display_size, width, height, stack_offset);
     let (x0, y0) = (o.x, o.y);
     painter.rect_filled(
         Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(width, height)),
         CornerRadius::same(6),
-        c32a([0.04, 0.04, 0.05, 0.82 * mo]),
+        c32a([0.04, 0.04, 0.05, frame.badge_style.legend_alpha.clamp(0.0, 1.0) * mo]),
     );
     painter.text(
         Pos2::new(x0 + pad, y0 + pad * 0.7),
         Align2::LEFT_TOP,
         "Item badges",
-        font.clone(),
+        lfont.clone(),
         c32a([0.96, 0.79, 0.4, mo]),
     );
     for (i, (kind, text)) in lines.iter().enumerate() {
@@ -1658,7 +1659,7 @@ fn draw_badge_legend(
         painter.rect_filled(
             Rect::from_min_max(
                 Pos2::new(swatch.x - 1.0, swatch.y - 1.0),
-                Pos2::new(swatch.x + 27.0, swatch.y + line_h - 4.0),
+                Pos2::new(swatch.x + 27.0 * ls, swatch.y + line_h - 4.0),
             ),
             CornerRadius::same(3),
             c32a([0.08, 0.08, 0.08, 0.9 * mo]),
@@ -1667,13 +1668,13 @@ fn draw_badge_legend(
             // Price swatch mirrors the in-cell rendering: dark chip with
             // coin-coloured digits (no coloured background).
             painter.rect_filled(
-                Rect::from_min_max(swatch, Pos2::new(swatch.x + 25.0, swatch.y + line_h - 5.0)),
+                Rect::from_min_max(swatch, Pos2::new(swatch.x + 25.0 * ls, swatch.y + line_h - 5.0)),
                 CornerRadius::same(3),
                 c32a([0.05, 0.05, 0.06, 0.9 * mo]),
             );
             draw_price_digits(
                 painter,
-                font,
+                &lfont,
                 swatch.x + 3.0,
                 swatch.y,
                 "9c",
@@ -1682,7 +1683,7 @@ fn draw_badge_legend(
             );
         } else {
             painter.rect_filled(
-                Rect::from_min_max(swatch, Pos2::new(swatch.x + 25.0, swatch.y + line_h - 5.0)),
+                Rect::from_min_max(swatch, Pos2::new(swatch.x + 25.0 * ls, swatch.y + line_h - 5.0)),
                 CornerRadius::same(3),
                 c32a(with_alpha(frame.badge_style.color_for(*kind), mo)),
             );
@@ -1691,22 +1692,22 @@ fn draw_badge_legend(
                 Pos2::new(swatch.x + 3.0, swatch.y + 1.0),
                 Align2::LEFT_TOP,
                 &sample,
-                font.clone(),
+                lfont.clone(),
                 c32a([0.0, 0.0, 0.0, 0.55 * mo]),
             );
             painter.text(
                 Pos2::new(swatch.x + 2.0, swatch.y),
                 Align2::LEFT_TOP,
                 &sample,
-                font.clone(),
+                lfont.clone(),
                 c32a([1.0, 1.0, 1.0, mo]),
             );
         }
         painter.text(
-            Pos2::new(x0 + pad + 40.0, y + 2.0),
+            Pos2::new(x0 + pad + 40.0 * ls, y + 2.0),
             Align2::LEFT_TOP,
             text,
-            font.clone(),
+            lfont.clone(),
             c32a([1.0, 1.0, 1.0, mo]),
         );
     }
@@ -1768,12 +1769,14 @@ fn draw_quest_legend(
         ));
     }
 
-    let (pad, line_h, title_h) = (10.0f32, 18.0f32, 20.0f32);
+    let ls = frame.badge_style.legend_scale.clamp(0.7, 1.8);
+    let lfont = FontId::new(font.size * ls, font.family.clone());
+    let (pad, line_h, title_h) = (10.0 * ls, 18.0 * ls, 20.0 * ls);
     let text_w = lines
         .iter()
-        .map(|(_, text)| marker_text_size(painter, text, font).x)
+        .map(|(_, text)| marker_text_size(painter, text, &lfont).x)
         .fold(0.0f32, f32::max);
-    let width = pad * 2.0 + 22.0 + text_w;
+    let width = pad * 2.0 + 22.0 * ls + text_w;
     let height = pad * 2.0 + title_h + lines.len() as f32 * line_h;
     let o = legend_origin(corner, display_size, width, height, stack_offset);
     let (x0, y0) = (o.x, o.y);
@@ -1781,25 +1784,25 @@ fn draw_quest_legend(
     painter.rect_filled(
         Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(width, height)),
         CornerRadius::same(6),
-        c32a([0.04, 0.04, 0.05, 0.78 * mo]),
+        c32a([0.04, 0.04, 0.05, frame.badge_style.legend_alpha.clamp(0.0, 1.0) * mo]),
     );
     painter.text(
         Pos2::new(x0 + pad, y0 + pad * 0.6),
         Align2::LEFT_TOP,
         "Markers",
-        font.clone(),
+        lfont.clone(),
         c32a([0.96, 0.79, 0.4, mo]),
     );
     for (i, (color, text)) in lines.iter().enumerate() {
         let y = y0 + pad + title_h + i as f32 * line_h;
-        let dot = Pos2::new(x0 + pad + 6.0, y + line_h / 2.0);
-        painter.circle_filled(dot, 6.5, c32a([0.08, 0.08, 0.08, 0.9 * mo]));
-        painter.circle_filled(dot, 5.0, c32a(with_alpha(*color, mo)));
+        let dot = Pos2::new(x0 + pad + 6.0 * ls, y + line_h / 2.0);
+        painter.circle_filled(dot, 6.5 * ls, c32a([0.08, 0.08, 0.08, 0.9 * mo]));
+        painter.circle_filled(dot, 5.0 * ls, c32a(with_alpha(*color, mo)));
         painter.text(
-            Pos2::new(x0 + pad + 18.0, y + 2.0),
+            Pos2::new(x0 + pad + 18.0 * ls, y + 2.0),
             Align2::LEFT_TOP,
             text,
-            font.clone(),
+            lfont.clone(),
             c32a([1.0, 1.0, 1.0, mo]),
         );
     }
