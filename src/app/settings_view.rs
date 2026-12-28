@@ -105,7 +105,7 @@ impl App {
             sections[0].0.to_string()
         };
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing.x = 10.0 * fs;
             let nav_rect = ui
                 .scope_builder(
                 egui::UiBuilder::new()
@@ -141,7 +141,7 @@ impl App {
                 let col = ui.visuals().widgets.noninteractive.bg_stroke.color;
                 ui.painter().line_segment(
                     [
-                        Pos2::new(nav_rect.max.x, tb.max.y),
+                        Pos2::new(nav_rect.max.x, tb.max.y + 6.0 * fs),
                         Pos2::new(nav_rect.max.x, ui.max_rect().max.y),
                     ],
                     Stroke::new(1.0, col),

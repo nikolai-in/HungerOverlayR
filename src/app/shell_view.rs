@@ -287,8 +287,8 @@ impl App {
         // The egui frame paints the fill/border itself at the
         // window's actual rect, so the background always tracks
         // moves/resizes exactly (a manually painted background
-        // rect lagged the real rect during drags). The 1.5px
-        // stroke keeps the outer rect at def_size + 3px, which
+        // rect lagged the real rect during drags). The 2.5px
+        // stroke keeps the outer rect at def_size + 5px, which
         // the bounds compensation below relies on.
         let frame = if loose {
             Frame::new().fill(Color32::TRANSPARENT)
@@ -296,7 +296,7 @@ impl App {
             Frame::new()
                 .fill(c32([0.043, 0.047, 0.055, window_alpha]))
                 .stroke(Stroke::new(
-                    1.5,
+                    2.5,
                     c32([
                         theme.border[0],
                         theme.border[1],
@@ -321,7 +321,7 @@ impl App {
             .min_size(min_size)
             .fixed_pos(clamped_pos)
             .default_size(def_size);
-        let approx_outer = Rect::from_min_size(clamped_pos, def_size + Vec2::splat(3.0));
+        let approx_outer = Rect::from_min_size(clamped_pos, def_size + Vec2::splat(5.0));
         let resp = window.show(ctx, |ui| {
             ui.set_opacity(window_alpha);
             if ui.is_sizing_pass() {
@@ -343,10 +343,11 @@ impl App {
             } else {
                 let mut rail_rect_cap: Option<Rect> = None;
                 ui.horizontal(|ui| {
-                    // Flush separators: no item spacing at the
-                    // rail/content boundary, so no board-color
-                    // sliver shows beside the painted line.
-                    ui.spacing_mut().item_spacing.x = 0.0;
+                    // Breathing room after the flush rail
+                    // separator line: the painted line sits on
+                    // the rail's right edge, content starts one
+                    // spacing unit past it.
+                    ui.spacing_mut().item_spacing.x = 10.0 * fs;
                     // The rail must allocate its space in the
                     // parent layout (a bare new_child would leave
                     // the cursor at x=0 and the content column
@@ -370,35 +371,49 @@ impl App {
                         .rect,
                     );
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.spacing_mut().item_spacing.y = 10.0 * fs;
                         self.topbar(ui, clamped_pos);
                         self.shell_content(ui, images, egui_state);
                     });
                 });
                 // Flush separator lines painted exactly on the
                 // rail/content and topbar/content boundaries
-                // (no item-spacing sliver of board color beside
-                // them, unlike separator widgets).
+                // (flush with the sidebar/topbar surfaces, so no
+                // board-color sliver shows beside them), with
+                // gaps at the T-junction like separator widgets.
                 if let Some(rail_rect) = rail_rect_cap {
                     let painter = ui.painter().clone();
                     let line_col = ui.visuals().widgets.noninteractive.bg_stroke.color;
                     let line = Stroke::new(1.0, line_col);
                     let cx = rail_rect.max.x;
-                    painter.line_segment(
-                        [
-                            Pos2::new(cx, approx_outer.min.y + 1.5),
-                            Pos2::new(cx, approx_outer.max.y - 1.5),
-                        ],
-                        line,
-                    );
-                    if let Some(tb) = self.shell_topbar_rect {
-                        painter.line_segment(
-                            [
-                                Pos2::new(cx, tb.max.y),
-                                Pos2::new(approx_outer.max.x - 1.5, tb.max.y),
-                            ],
-                            line,
-                        );
+                    let gap = 6.0 * fs;
+                    let top = approx_outer.min.y + 2.5;
+                    let bottom = approx_outer.max.y - 2.5;
+                    match self.shell_topbar_rect {
+                        Some(tb) => {
+                            let hy = tb.max.y;
+                            painter.line_segment(
+                                [Pos2::new(cx, top), Pos2::new(cx, hy - gap)],
+                                line,
+                            );
+                            painter.line_segment(
+                                [Pos2::new(cx, hy + gap), Pos2::new(cx, bottom)],
+                                line,
+                            );
+                            painter.line_segment(
+                                [
+                                    Pos2::new(cx + gap, hy),
+                                    Pos2::new(approx_outer.max.x - 2.5, hy),
+                                ],
+                                line,
+                            );
+                        }
+                        None => {
+                            painter.line_segment(
+                                [Pos2::new(cx, top), Pos2::new(cx, bottom)],
+                                line,
+                            );
+                        }
                     }
                 }
                 // Custom resize edges/corner, tracked manually
@@ -552,13 +567,13 @@ impl App {
         self.ui_rects.push((ViewKind::Launcher, rect));
         // Persist shell bounds (debounced, not mid-drag). The
         // outer rect is consistently the floored content size
-        // + 3px (frame stroke/margins); persist the content
+        // + 5px (frame stroke/margins); persist the content
         // size so the saved bounds are a fixed point instead
-        // of ratcheting +3px per save. When no resize drag is
+        // of ratcheting +5px per save. When no resize drag is
         // in flight the live size tracks the same fixed point.
         let content_rect = crate::window_bounds::Rect {
-            width: (rect.width - 3).max(1),
-            height: (rect.height - 3).max(1),
+            width: (rect.width - 5).max(1),
+            height: (rect.height - 5).max(1),
             ..rect
         };
         let pointer_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
@@ -810,9 +825,18 @@ impl App {
         // maximize / close) sit at the right edge. Thin
         // strips above/below the field remain move-drag surface
         // (see draw_shell).
-        child
-            .painter()
-            .rect_filled(rect, CornerRadius::ZERO, c32([0.086, 0.094, 0.114, 1.0]));
+        // Strip fill; the NE corner follows the window radius
+        // so it doesn't paint over the frame border there.
+        child.painter().rect_filled(
+            rect,
+            CornerRadius {
+                nw: 0,
+                ne: radius(fs, 10.0),
+                sw: 0,
+                se: 0,
+            },
+            c32([0.086, 0.094, 0.114, 1.0]),
+        );
         child.add_space(16.0 * fs);
         let seg_w = 92.0 * fs;
         // Icon as a real layout widget before the (frameless)
@@ -936,7 +960,7 @@ impl App {
         };
         let res_w = 470.0 * fs;
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing.x = 10.0 * fs;
             let scope_rect = ui
                 .scope_builder(
                 egui::UiBuilder::new()
@@ -1077,7 +1101,7 @@ impl App {
                 let col = ui.visuals().widgets.noninteractive.bg_stroke.color;
                 ui.painter().line_segment(
                     [
-                        Pos2::new(scope_rect.max.x, tb.max.y),
+                        Pos2::new(scope_rect.max.x, tb.max.y + 6.0 * fs),
                         Pos2::new(scope_rect.max.x, scope_rect.max.y),
                     ],
                     Stroke::new(1.0, col),
