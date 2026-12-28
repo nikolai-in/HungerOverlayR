@@ -142,16 +142,6 @@ impl App {
                     self.prefs.show_item_prices = show_prices;
                     self.marker_style_changed();
                 }
-                let mut price_only = self.prefs.price_only_chips;
-                let resp = ui.add_enabled(
-                    self.prefs.show_item_prices,
-                    egui::Checkbox::new(&mut price_only, "Price-only chips (items with no quest badge)"),
-                );
-                if resp.changed() {
-                    self.prefs.price_only_chips = price_only;
-                    self.marker_style_changed();
-                }
-
                 let current = PriceAnchor::from_pref(&self.prefs.price_anchor);
                 let mut picked = None;
                 ui.label("Price position");
@@ -216,10 +206,19 @@ impl App {
     }
 
     fn marker_color_row(&mut self, ui: &mut Ui, kind: BadgeKind, label: &str) {
-        let mut color = self.badge_style().colors[kind.idx()];
-        let before = color;
+        // Colours are stored sRGB; use the sRGB picker button
+        // (the `rgb` variant expects linear values and renders
+        // the swatch gamma-brightened/pastel). Exact u8 compare
+        // means untouched defaults are never persisted.
+        let resolved = self.badge_style().colors[kind.idx()];
+        let mut srgb: [u8; 3] = [
+            (resolved[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (resolved[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (resolved[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        let before = srgb;
         ui.horizontal(|ui| {
-            egui::color_picker::color_edit_button_rgb(ui, &mut color);
+            egui::color_picker::color_edit_button_srgb(ui, &mut srgb);
             ui.label(label);
             let pref = match kind {
                 BadgeKind::Done => &self.prefs.badge_color_done,
@@ -230,20 +229,8 @@ impl App {
             };
             text_disabled(ui, if pref.is_empty() { "default".to_string() } else { pref.clone() });
         });
-        // The picker quantizes through u8 (with truncation, we
-        // round), so compare with a 1-step tolerance: otherwise
-        // untouched defaults would persist as "custom" colours
-        // on the first frame for channels near a .5 boundary.
-        let q = |c: [f32; 3]| {
-            [
-                (c[0].clamp(0.0, 1.0) * 255.0).round() as i16,
-                (c[1].clamp(0.0, 1.0) * 255.0).round() as i16,
-                (c[2].clamp(0.0, 1.0) * 255.0).round() as i16,
-            ]
-        };
-        let (qc, qb) = (q(color), q(before));
-        if (0..3).any(|i| (qc[i] - qb[i]).abs() > 1) {
-            let [r, g, b] = qc;
+        if srgb != before {
+            let [r, g, b] = srgb;
             *self.badge_color_pref(kind) = format!("#{r:02x}{g:02x}{b:02x}");
             self.marker_style_changed();
         }
@@ -290,28 +277,24 @@ impl App {
             (BadgeKind::Story, 2, Some("45s")),
             (BadgeKind::Repeat, 1, None),
             (BadgeKind::Done, 0, Some("1g")),
-            (BadgeKind::Price, 0, Some("9c")),
+            (BadgeKind::Story, 4, Some("9c")),
             (BadgeKind::Pinned, 1, None),
             (BadgeKind::Story, 5, Some("7c")),
             (BadgeKind::Repeat, 4, Some("2g 10s")),
             (BadgeKind::Done, 0, None),
-            (BadgeKind::Price, 0, Some("12s")),
+            (BadgeKind::Done, 0, Some("12s")),
             (BadgeKind::Pinned, 2, Some("9s")),
             (BadgeKind::Story, 1, None),
         ]
     }
 
-    /// Price shown for a scenario cell under the current toggles.
-    fn scenario_price(
-        &self,
-        style: &BadgeStyle,
-        kind: BadgeKind,
-        price: Option<&'static str>,
-    ) -> Option<&'static str> {
-        if !self.prefs.show_item_prices || (kind == BadgeKind::Price && !style.price_only) {
-            None
-        } else {
+    /// Price shown for a scenario cell under the current toggles
+    /// (prices ride on quest badges only).
+    fn scenario_price(&self, price: Option<&'static str>) -> Option<&'static str> {
+        if self.prefs.show_item_prices {
             price
+        } else {
+            None
         }
     }
 
@@ -323,11 +306,14 @@ impl App {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let style = self.badge_style();
         let tex = self.inventory_texture(ui, images);
-        // Native pixel size (the canvas runs at 1pt/px): the crop
-        // is shown 1:1, centred when the panel is wider.
+        // Displayed at in-game scale: native pixels at ≤1080p,
+        // scaled up above 1080 (matching the marker renderer's
+        // display-height boost), badges scaled along with the box.
+        let scale = (ui.ctx().content_rect().height() / 1080.0).clamp(1.0, 2.0);
+        let fs = fs * scale;
         let (box_w, box_h) = tex
-            .map(|(_, size)| (size.x, size.y))
-            .unwrap_or((INV_CROP_W as f32, INV_CROP_H as f32));
+            .map(|(_, size)| (size.x * scale, size.y * scale))
+            .unwrap_or((INV_CROP_W as f32 * scale, INV_CROP_H as f32 * scale));
         let mut rect = None;
         ui.horizontal(|ui| {
             ui.add_space(((ui.available_width() - box_w) / 2.0).max(0.0));
@@ -401,7 +387,7 @@ impl App {
         for (i, frac) in cells.iter().enumerate() {
             let cr = frac_rect(rect, *frac);
             let (kind, left, price) = scenarios[i % scenarios.len()];
-            let shown = self.scenario_price(&style, kind, price);
+            let shown = self.scenario_price(price);
             draw_preview_badge(&painter, cr, kind, left, shown, &style, fs);
         }
     }
@@ -503,7 +489,7 @@ impl App {
         }
 
         let kind = BadgeKind::Pinned;
-        let shown_price = self.scenario_price(&style, kind, Some("3g 23s"));
+        let shown_price = self.scenario_price(Some("3g 23s"));
         let (chip_rect, pill_rect) =
             draw_preview_badge(&painter, cell, kind, 3, shown_price, &style, fs);
 

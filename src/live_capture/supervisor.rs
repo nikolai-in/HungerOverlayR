@@ -1186,22 +1186,8 @@ impl Supervisor {
                 None
             };
             let Some(resolved) = badge_for(&paths, &config.badges, &config.kinds) else {
-                // No quest badge: still chip the cell with its price when
-                // prices are on and price-only chips are enabled (any
-                // recognised, priced item).
-                if config.badge_style.price_only {
-                    if let Some(price) = price {
-                        badges.push(ItemBadge {
-                            kind: BadgeKind::Price,
-                            left: 0,
-                            price: Some(price),
-                            frame_x: cell.cell.x as i32,
-                            frame_y: cell.cell.y as i32,
-                            frame_w: cell.cell.w as i32,
-                            frame_h: cell.cell.h as i32,
-                        });
-                    }
-                }
+                // No quest badge for this cell: no chip at all
+                // (prices only ever ride along on quest badges).
                 continue;
             };
             let kind = match resolved.kind.as_str() {

@@ -539,8 +539,6 @@ struct NativePrefs {
     badge_shadow: bool,
     #[serde(default = "default_true")]
     price_backdrop: bool,
-    #[serde(default = "default_true")]
-    price_only_chips: bool,
     #[serde(default)]
     badge_color_done: String,
     #[serde(default)]
@@ -701,7 +699,6 @@ impl Default for NativePrefs {
             badge_backdrop: true,
             badge_shadow: true,
             price_backdrop: true,
-            price_only_chips: true,
             badge_color_done: String::new(),
             badge_color_pinned: String::new(),
             badge_color_story: String::new(),
@@ -1869,7 +1866,6 @@ impl App {
             backdrop: self.prefs.badge_backdrop,
             shadow: self.prefs.badge_shadow,
             price_backdrop: self.prefs.price_backdrop,
-            price_only: self.prefs.price_only_chips,
             badge_offset: [
                 self.prefs.badge_offset[0].clamp(-1.0, 1.0),
                 self.prefs.badge_offset[1].clamp(-1.0, 1.0),
@@ -2277,7 +2273,6 @@ impl App {
                 self.prefs.badge_backdrop = true;
                 self.prefs.badge_shadow = true;
                 self.prefs.price_backdrop = true;
-                self.prefs.price_only_chips = true;
                 self.prefs.badge_color_done = String::new();
                 self.prefs.badge_color_pinned = String::new();
                 self.prefs.badge_color_story = String::new();

@@ -187,10 +187,6 @@ pub struct BadgeStyle {
     /// Translucent pill behind price text.
     #[serde(default = "default_true")]
     pub price_backdrop: bool,
-    /// Show price-only chips on recognised items with no quest
-    /// badge (supervisor-side; needs prices on).
-    #[serde(default = "default_true")]
-    pub price_only: bool,
     /// Fine placement offsets (fraction of cell size) added to
     /// the anchor positions; the renderer clamps the result so
     /// elements stay inside the cell. Set by dragging in the
@@ -214,7 +210,6 @@ impl Default for BadgeStyle {
             backdrop: true,
             shadow: true,
             price_backdrop: true,
-            price_only: true,
             badge_offset: [0.0, 0.0],
             price_offset: [0.0, 0.0],
             colors: default_badge_colors(),
