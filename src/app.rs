@@ -1145,6 +1145,11 @@ pub struct App {
     keep_query: String,
     keep_tab: KeepTab,
     keep_hide_complete: bool,
+    /// Keep-table column widths in unscaled (font-scale=1) units;
+    /// the Quests column takes the remaining panel width. Set by
+    /// dragging the header dividers (see keep_view).
+    keep_item_w: f32,
+    keep_stock_w: f32,
     startup_error: Option<String>,
     dirty_message: Option<String>,
     click_through_changed: Option<bool>,
@@ -1295,6 +1300,8 @@ impl App {
             keep_query: String::new(),
             keep_tab: KeepTab::All,
             keep_hide_complete: false,
+            keep_item_w: 215.0,
+            keep_stock_w: 155.0,
             startup_error,
             dirty_message: None,
             click_through_changed: None,

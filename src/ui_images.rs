@@ -52,24 +52,33 @@ pub fn fitted_rect(tex_size: egui::Vec2, within: Rect) -> Rect {
     Rect::from_center_size(within.center(), tex_size * s)
 }
 
-/// Like `fitted_rect`, but aligns the art's centroid
-/// (`centroid` in texture pixels) with `within`'s centre
-/// instead of the texture's geometric centre — game icons
-/// often draw the item off-centre in their canvas, and the
-/// texture may overflow `within` slightly (clip when painting).
+/// Like `fitted_rect`, but shifts the texture so the art's
+/// centroid (`centroid` in texture pixels) moves toward
+/// `within`'s centre instead of the texture's geometric
+/// centre — game icons often draw the item off-centre in
+/// their canvas (a flour pile in the lower left, say).
+///
+/// The shift is capped at an eighth of `within` per axis:
+/// full centroid alignment would crop edge-to-edge art at
+/// the slot border, while clamping the texture fully inside
+/// `within` (the previous behaviour) made the shift exactly
+/// zero whenever the texture filled the slot — the common
+/// case for square icons in square slots — leaving the art
+/// as off-centre as painted geometrically. With the cap the
+/// texture may overflow `within` by at most that eighth on
+/// one side, so callers must clip when painting.
 pub fn fitted_rect_centroid(tex_size: egui::Vec2, centroid: egui::Vec2, within: Rect) -> Rect {
     if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
         return within;
     }
     let s = (within.width() / tex_size.x).min(within.height() / tex_size.y);
     let size = tex_size * s;
-    // Align centroid to the centre, but clamp so the texture
-    // never spills outside `within` (centroid alignment must
-    // not crop art that spans the full texture).
-    let origin = within.center() - centroid * s;
+    let centred = within.min + (within.size() - size) / 2.0;
+    let desired = within.center() - centroid * s;
+    let max_shift = within.size() / 8.0;
     let origin = egui::Pos2::new(
-        origin.x.clamp(within.min.x, (within.max.x - size.x).max(within.min.x)),
-        origin.y.clamp(within.min.y, (within.max.y - size.y).max(within.min.y)),
+        desired.x.clamp(centred.x - max_shift.x, centred.x + max_shift.x),
+        desired.y.clamp(centred.y - max_shift.y, centred.y + max_shift.y),
     );
     Rect::from_min_size(origin, size)
 }
@@ -467,6 +476,33 @@ fn dungeon_cutout(rgba: &mut image::RgbaImage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Pos2, Vec2};
+
+    #[test]
+    fn fitted_rect_centroid_shifts_off_centre_art_toward_centre() {
+        // Square texture in a square slot: fit == within, so the
+        // old clamp-inside behaviour could not shift at all. Art
+        // centred at (44%, 70%) (a pile low in the canvas) must
+        // move up toward the centre, capped at an eighth.
+        let within = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::splat(80.0));
+        let dest = fitted_rect_centroid(Vec2::splat(128.0), Vec2::new(56.0, 90.0), within);
+        assert_eq!(dest.size(), Vec2::splat(80.0));
+        // Desired shift from the centred origin: x +5 (under the
+        // 10px cap), y -16.25 (capped to -10).
+        assert_eq!(dest.min, Pos2::new(15.0, 10.0));
+        // The rendered centroid sits 6.25px below the slot centre
+        // instead of the 16.25px it would without any shift.
+        let rendered_centroid_y = dest.min.y + 90.0 * (80.0 / 128.0);
+        assert!((within.center().y - rendered_centroid_y).abs() < 7.0);
+    }
+
+    #[test]
+    fn fitted_rect_centroid_centred_art_stays_centred() {
+        let within = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 50.0));
+        // Wide texture fitted by width, centred centroid: no shift.
+        let dest = fitted_rect_centroid(Vec2::new(200.0, 100.0), Vec2::new(100.0, 50.0), within);
+        assert_eq!(dest, within);
+    }
 
     #[test]
     fn dungeon_cutout_keeps_warm_fills_drops_grey_background() {

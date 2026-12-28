@@ -505,7 +505,7 @@ impl App {
                             _ => within,
                         };
                         let mut clipped = painter.clone();
-                        clipped.set_clip_rect(within);
+                        clipped.set_clip_rect(within.intersect(painter.clip_rect()));
                         clipped.image(
                             t,
                             dest,
@@ -612,7 +612,7 @@ impl App {
                     _ => within,
                 };
                 let mut clipped = painter.clone();
-                clipped.set_clip_rect(within);
+                clipped.set_clip_rect(within.intersect(painter.clip_rect()));
                 clipped.image(
                     tex,
                     dest,
