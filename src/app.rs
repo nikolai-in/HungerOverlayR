@@ -100,16 +100,16 @@ impl ViewKind {
     /// GSUB ligature table — see assets/material-symbols-outlined.ttf).
     pub fn glyph(&self) -> &'static str {
         match self {
-            Self::Launcher => "\u{e9b2}",       // home
-            Self::Search => "\u{ef7a}",         // search
-            Self::Quests => "\u{f09a}",         // star
-            Self::Keep => "\u{f0c6}",           // flag
-            Self::Map => "\u{e55b}",            // map
-            Self::Teach => "\u{ea19}",          // menu_book
-            Self::Settings => "\u{e8b8}",       // settings
-            Self::Detail => "\u{e873}",         // description
-            Self::Debug => "\u{e868}",          // bug_report
-            Self::MapSidebar => "\u{e429}",     // tune
+            Self::Launcher => "\u{e9b2}",   // home
+            Self::Search => "\u{ef7a}",     // search
+            Self::Quests => "\u{f09a}",     // star
+            Self::Keep => "\u{f0c6}",       // flag
+            Self::Map => "\u{e55b}",        // map
+            Self::Teach => "\u{ea19}",      // menu_book
+            Self::Settings => "\u{e8b8}",   // settings
+            Self::Detail => "\u{e873}",     // description
+            Self::Debug => "\u{e868}",      // bug_report
+            Self::MapSidebar => "\u{e429}", // tune
         }
     }
 
@@ -2085,7 +2085,6 @@ impl App {
         self.draw_shell(ctx, images, egui_state, canvas_alpha);
     }
 
-
     /// Whether the physical screen point is inside any drawn
     /// window (drives OS cursor pass-through for the fullscreen
     /// canvas). Window rects are canvas-logical; they are mapped
@@ -2580,7 +2579,6 @@ mod tests {
         assert!(parse_preset_json("not json").is_empty());
         assert!(parse_preset_json(r#"{"name":"D"}"#)[0].pins.is_empty());
     }
-
 
     #[test]
     fn default_preferences_have_safe_drop_filter_and_empty_progress() {

@@ -220,8 +220,17 @@ impl App {
                     response.clone().on_hover_cursor(egui::CursorIcon::Grabbing);
                 }
                 self.draw_map_contents(
-                    ui, texture, &entries, &entry_tex, map_w, map_h, rect, response, true,
-                    notch_corner, panel_inset,
+                    ui,
+                    texture,
+                    &entries,
+                    &entry_tex,
+                    map_w,
+                    map_h,
+                    rect,
+                    response,
+                    true,
+                    notch_corner,
+                    panel_inset,
                 );
             }
             None if image_path.as_deref().is_some_and(|path| {
@@ -236,10 +245,7 @@ impl App {
                 // with a label beneath. Centered on the visible
                 // area (the floating panel covers the right inset).
                 let (_, rect) = ui.allocate_space(avail);
-                let center = Pos2::new(
-                    rect.center().x - panel_inset * 0.5,
-                    rect.center().y,
-                );
+                let center = Pos2::new(rect.center().x - panel_inset * 0.5, rect.center().y);
                 let radius = 13.0 * fs;
                 let dt = ui.ctx().input(|i| i.predicted_dt);
                 self.map.spinner_t += dt;
@@ -754,16 +760,16 @@ impl App {
             }
         }
         if !compact {
-        ui.separator();
-        text_colored(ui, self.theme().heading, "Minimap");
-        self.quick_map_controls(ui, "##map-sidebar");
-        self.quick_hold_key_control(ui, true);
-        ui.add_space(6.0);
-        let resp = small_btn(ui, "\u{e8b8} Settings##map-sidebar-settings");
-        if resp.clone().clicked() {
-            self.set_view_open(ViewKind::Settings, true);
-        }
-        resp.on_hover_text("Open the full Settings window.");
+            ui.separator();
+            text_colored(ui, self.theme().heading, "Minimap");
+            self.quick_map_controls(ui, "##map-sidebar");
+            self.quick_hold_key_control(ui, true);
+            ui.add_space(6.0);
+            let resp = small_btn(ui, "\u{e8b8} Settings##map-sidebar-settings");
+            if resp.clone().clicked() {
+                self.set_view_open(ViewKind::Settings, true);
+            }
+            resp.on_hover_text("Open the full Settings window.");
         }
     }
 
@@ -1034,7 +1040,11 @@ impl App {
                         )
                     };
                     painter.circle_filled(p, 11.5 * m, c32([0.08, 0.08, 0.08, outline_a]));
-                    painter.circle_filled(p, 9.0 * m, c32([color[0], color[1], color[2], color[3]]));
+                    painter.circle_filled(
+                        p,
+                        9.0 * m,
+                        c32([color[0], color[1], color[2], color[3]]),
+                    );
                     let number = e.n.to_string();
                     painter.text(
                         Pos2::new(p.x + 1.0, p.y + 1.0),

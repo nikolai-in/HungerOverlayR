@@ -89,17 +89,55 @@ impl App {
     pub(super) fn settings_single(&mut self, ui: &mut Ui, images: &mut UiImages) {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let sections: [(&str, &str, &str, &str); 7] = [
-            ("updates", "\u{f090}", "Updates", "Version and update checks."),
-            ("quickmap", "\u{ec1c}", "Quick map", "Hold or toggle a key to peek at a large map over the game."),
-            ("markers", "\u{e55c}", "Markers", "In-game item badges and map markers."),
-            ("gamedata", "\u{f20e}", "Game data", "Catalog data folder, character and game window."),
-            ("panel", "\u{e40a}", "Panel and display", "Opacity, font size, accent and frame rate."),
-            ("keybinds", "\u{e312}", "Key binds", "Global shortcuts, editable."),
-            ("debug", "\u{e868}", "Debug", "Live pipeline status, capture and recognition diagnostics."),
+            (
+                "updates",
+                "\u{f090}",
+                "Updates",
+                "Version and update checks.",
+            ),
+            (
+                "quickmap",
+                "\u{ec1c}",
+                "Quick map",
+                "Hold or toggle a key to peek at a large map over the game.",
+            ),
+            (
+                "markers",
+                "\u{e55c}",
+                "Markers",
+                "In-game item badges and map markers.",
+            ),
+            (
+                "gamedata",
+                "\u{f20e}",
+                "Game data",
+                "Catalog data folder, character and game window.",
+            ),
+            (
+                "panel",
+                "\u{e40a}",
+                "Panel and display",
+                "Opacity, font size, accent and frame rate.",
+            ),
+            (
+                "keybinds",
+                "\u{e312}",
+                "Key binds",
+                "Global shortcuts, editable.",
+            ),
+            (
+                "debug",
+                "\u{e868}",
+                "Debug",
+                "Live pipeline status, capture and recognition diagnostics.",
+            ),
         ];
         // Unknown stored sections (e.g. the removed Interface
         // section) fall back to the first section.
-        let current = if sections.iter().any(|(k, _, _, _)| *k == self.prefs.settings_section) {
+        let current = if sections
+            .iter()
+            .any(|(k, _, _, _)| *k == self.prefs.settings_section)
+        {
             self.prefs.settings_section.clone()
         } else {
             sections[0].0.to_string()
@@ -109,31 +147,29 @@ impl App {
             .min_size(160.0 * fs)
             .max_size(420.0 * fs)
             .resizable(true)
-            .frame(
-                Frame::new().inner_margin(Margin {
-                    left: (10.0 * fs) as i8,
-                    right: (10.0 * fs) as i8,
-                    top: 0,
-                    bottom: 0,
-                }),
-            )
+            .frame(Frame::new().inner_margin(Margin {
+                left: (10.0 * fs) as i8,
+                right: (10.0 * fs) as i8,
+                top: 0,
+                bottom: 0,
+            }))
             .show(ui, |ui| {
-                    for (key, glyph, label, _desc) in sections {
-                        let clicked = self.nav_row(
-                            ui,
-                            (ui.available_width() - 12.0 * fs).max(60.0),
-                            fs,
-                            glyph,
-                            label,
-                            current == key,
-                            false,
-                            None,
-                        );
-                        if clicked && self.prefs.settings_section != key {
-                            self.prefs.settings_section = key.to_string();
-                            self.save_prefs();
-                        }
+                for (key, glyph, label, _desc) in sections {
+                    let clicked = self.nav_row(
+                        ui,
+                        (ui.available_width() - 12.0 * fs).max(60.0),
+                        fs,
+                        glyph,
+                        label,
+                        current == key,
+                        false,
+                        None,
+                    );
+                    if clicked && self.prefs.settings_section != key {
+                        self.prefs.settings_section = key.to_string();
+                        self.save_prefs();
                     }
+                }
             });
         egui::CentralPanel::default()
             .frame(Frame::new().inner_margin(Margin {
@@ -143,39 +179,43 @@ impl App {
                 bottom: 0,
             }))
             .show(ui, |ui| {
-            // ScrollArea content inherits the parent layout, so
-            // force vertical stacking here.
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        let section = sections
-                            .iter()
-                            .find(|(k, _, _, _)| *k == current)
-                            .unwrap_or(&sections[0]);
-                        text_disabled(ui, section.3);
-                        ui.add_space(8.0 * fs);
-                        match section.0 {
-                            "updates" => self.settings_updates(ui),
-                            "quickmap" => self.settings_quickmap(ui),
-                            "markers" => self.settings_markers(ui, images),
-                            "gamedata" => {
-                                self.settings_gamedata(ui);
-                                ui.separator();
-                                text_colored(ui, [0.89, 0.714, 0.333, 1.0], "Game window");
-                                self.settings_gamewindow(ui);
-                                ui.separator();
-                                text_colored(ui, [0.89, 0.714, 0.333, 1.0], "Game configuration (read-only)");
-                                self.settings_gameconfig(ui);
+                // ScrollArea content inherits the parent layout, so
+                // force vertical stacking here.
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            let section = sections
+                                .iter()
+                                .find(|(k, _, _, _)| *k == current)
+                                .unwrap_or(&sections[0]);
+                            text_disabled(ui, section.3);
+                            ui.add_space(8.0 * fs);
+                            match section.0 {
+                                "updates" => self.settings_updates(ui),
+                                "quickmap" => self.settings_quickmap(ui),
+                                "markers" => self.settings_markers(ui, images),
+                                "gamedata" => {
+                                    self.settings_gamedata(ui);
+                                    ui.separator();
+                                    text_colored(ui, [0.89, 0.714, 0.333, 1.0], "Game window");
+                                    self.settings_gamewindow(ui);
+                                    ui.separator();
+                                    text_colored(
+                                        ui,
+                                        [0.89, 0.714, 0.333, 1.0],
+                                        "Game configuration (read-only)",
+                                    );
+                                    self.settings_gameconfig(ui);
+                                }
+                                "panel" => self.settings_panel(ui),
+                                "keybinds" => self.key_binds_section(ui),
+                                "debug" => self.debug(ui, images),
+                                _ => self.settings_updates(ui),
                             }
-                            "panel" => self.settings_panel(ui),
-                            "keybinds" => self.key_binds_section(ui),
-                            "debug" => self.debug(ui, images),
-                            _ => self.settings_updates(ui),
-                        }
+                        });
                     });
-                });
-        });
+            });
     }
 
     fn settings_updates(&mut self, ui: &mut Ui) {
@@ -320,7 +360,10 @@ impl App {
                 self.save_prefs();
             }
             let mut show_legends = self.prefs.show_legends;
-            if ui.checkbox(&mut show_legends, "Show marker legends").changed() {
+            if ui
+                .checkbox(&mut show_legends, "Show marker legends")
+                .changed()
+            {
                 self.prefs.show_legends = show_legends;
                 self.live_badges_dirty = true;
                 self.save_prefs();
@@ -339,10 +382,7 @@ impl App {
                             crate::markers::LegendPosition::BottomLeft,
                             crate::markers::LegendPosition::BottomRight,
                         ] {
-                            if ui
-                                .selectable_label(pos == current, pos.label())
-                                .clicked()
-                            {
+                            if ui.selectable_label(pos == current, pos.label()).clicked() {
                                 picked = Some(pos);
                             }
                         }
@@ -363,7 +403,10 @@ impl App {
                 self.save_prefs();
             }
             let mut show_item_prices = self.prefs.show_item_prices;
-            if ui.checkbox(&mut show_item_prices, "Show item prices").changed() {
+            if ui
+                .checkbox(&mut show_item_prices, "Show item prices")
+                .changed()
+            {
                 self.prefs.show_item_prices = show_item_prices;
                 self.live_badges_dirty = true;
                 self.save_prefs();
@@ -378,10 +421,7 @@ impl App {
                 self.save_prefs();
             }
             let mut hover_ocr = self.prefs.hover_ocr_teach;
-            let resp = ui.checkbox(
-                &mut hover_ocr,
-                "Read hovered item names for Teach (OCR)",
-            );
+            let resp = ui.checkbox(&mut hover_ocr, "Read hovered item names for Teach (OCR)");
             if resp.changed() {
                 self.prefs.hover_ocr_teach = hover_ocr;
                 self.live_badges_dirty = true;
@@ -525,8 +565,7 @@ impl App {
             egui::ComboBox::from_id_salt("accent-colour")
                 .selected_text(current)
                 .show_ui(ui, |ui| {
-                    for (label, value) in
-                        [("Brass", "brass"), ("Blue", "blue"), ("Green", "green")]
+                    for (label, value) in [("Brass", "brass"), ("Blue", "blue"), ("Green", "green")]
                     {
                         if ui
                             .selectable_label(self.prefs.accent == value, label)
@@ -558,10 +597,7 @@ impl App {
                         ("Fixed 60 fps", "60"),
                         ("Fixed 30 fps", "30"),
                     ] {
-                        let resp = ui.selectable_label(
-                            self.prefs.canvas_fps_mode == value,
-                            label,
-                        );
+                        let resp = ui.selectable_label(self.prefs.canvas_fps_mode == value, label);
                         resp_keep = Some(resp.clone());
                         if resp.clicked() && self.prefs.canvas_fps_mode != value {
                             picked = Some(value);
@@ -580,8 +616,7 @@ impl App {
         }
         {
             let fps = self.prefs.capture_fps;
-            let current =
-                format!("{fps} fps{}", if fps == 10 { " (recommended)" } else { "" });
+            let current = format!("{fps} fps{}", if fps == 10 { " (recommended)" } else { "" });
             let mut picked = None;
             let mut resp_keep = None;
             egui::ComboBox::from_id_salt("capture-rate")
@@ -592,10 +627,7 @@ impl App {
                             "{value} fps{}",
                             if value == 10 { " (recommended)" } else { "" }
                         );
-                        let resp = ui.selectable_label(
-                            self.prefs.capture_fps == value,
-                            label,
-                        );
+                        let resp = ui.selectable_label(self.prefs.capture_fps == value, label);
                         resp_keep = Some(resp.clone());
                         if resp.clicked() && self.prefs.capture_fps != value {
                             picked = Some(value);

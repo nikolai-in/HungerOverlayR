@@ -25,8 +25,14 @@ fn win_glyph(painter: &egui::Painter, rect: Rect, kind: u8, fs: f32, color: Colo
         }
         _ => {
             let d = g * 0.55;
-            painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], s);
-            painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], s);
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                s,
+            );
         }
     }
 }
@@ -77,8 +83,7 @@ impl App {
         badge: Option<String>,
     ) -> bool {
         let h = 40.0 * fs;
-        let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
         let painter = ui.painter().clone();
         if active {
             painter.rect_filled(rect, CornerRadius::same(radius(fs, 6.0)), c32(PILL_BG));
@@ -94,9 +99,17 @@ impl App {
                 c32(GOLD),
             );
         } else if resp.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(radius(fs, 6.0)), c32([0.122, 0.129, 0.149, 1.0]));
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(radius(fs, 6.0)),
+                c32([0.122, 0.129, 0.149, 1.0]),
+            );
         }
-        let icon_color = if active { c32(GOLD) } else { c32([0.655, 0.671, 0.702, 1.0]) };
+        let icon_color = if active {
+            c32(GOLD)
+        } else {
+            c32([0.655, 0.671, 0.702, 1.0])
+        };
         let icon_x = if collapsed {
             rect.center().x
         } else {
@@ -171,7 +184,16 @@ impl App {
         badge: Option<String>,
     ) {
         let active = self.single_view() == kind;
-        if self.nav_row(ui, width, fs, kind.glyph(), kind.title(), active, collapsed, badge) {
+        if self.nav_row(
+            ui,
+            width,
+            fs,
+            kind.glyph(),
+            kind.title(),
+            active,
+            collapsed,
+            badge,
+        ) {
             self.set_single_view(kind);
         }
     }
@@ -194,7 +216,11 @@ impl App {
         } else {
             CARD_BG
         };
-        painter.rect_filled(rect, CornerRadius::same((size * 0.22).round() as u8), c32(bg));
+        painter.rect_filled(
+            rect,
+            CornerRadius::same((size * 0.22).round() as u8),
+            c32(bg),
+        );
         // Material glyphs sit ~0.16em above the layout center
         // (measured); nudge down so the ink is centered.
         painter.text(
@@ -246,8 +272,7 @@ impl App {
             self.suppress_picker = false;
             return;
         }
-        let loose = self.loose_map_now()
-            && (self.ui_hidden || self.quick_hold_active_now());
+        let loose = self.loose_map_now() && (self.ui_hidden || self.quick_hold_active_now());
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         let theme = self.theme();
         let window_alpha = if loose {
@@ -291,8 +316,10 @@ impl App {
         );
         let pos = self.shell_pos.unwrap_or(def_pos);
         let clamped_pos = Pos2::new(
-            pos.x.clamp(0.0, (screen.width() - def_size.x - 5.0).max(0.0)),
-            pos.y.clamp(0.0, (screen.height() - def_size.y - 5.0).max(0.0)),
+            pos.x
+                .clamp(0.0, (screen.width() - def_size.x - 5.0).max(0.0)),
+            pos.y
+                .clamp(0.0, (screen.height() - def_size.y - 5.0).max(0.0)),
         );
         // The egui frame paints the fill/border itself at the
         // window's actual rect, so the background always tracks
@@ -412,11 +439,23 @@ impl App {
                 let zone_at = |p: Pos2| -> Option<ShellResize> {
                     let edge = 10.0 * fs;
                     let corner = 18.0 * fs;
-                    if p.x >= o.max.x - corner && p.y >= o.max.y - corner && p.x <= o.max.x && p.y <= o.max.y {
+                    if p.x >= o.max.x - corner
+                        && p.y >= o.max.y - corner
+                        && p.x <= o.max.x
+                        && p.y <= o.max.y
+                    {
                         Some(ShellResize::SouthEast)
-                    } else if p.x >= o.max.x - edge && p.x <= o.max.x && p.y > o.min.y && p.y < o.max.y - corner {
+                    } else if p.x >= o.max.x - edge
+                        && p.x <= o.max.x
+                        && p.y > o.min.y
+                        && p.y < o.max.y - corner
+                    {
                         Some(ShellResize::East)
-                    } else if p.y >= o.max.y - edge && p.y <= o.max.y && p.x > o.min.x && p.x < o.max.x - corner {
+                    } else if p.y >= o.max.y - edge
+                        && p.y <= o.max.y
+                        && p.x > o.min.x
+                        && p.x < o.max.x - corner
+                    {
                         Some(ShellResize::South)
                     } else {
                         None
@@ -488,12 +527,14 @@ impl App {
                 // those areas). Starts after a small movement
                 // threshold so rail button clicks are unaffected;
                 // the search field and hide button are excluded.
-                let rail_w_now = (if self.prefs.rail_collapsed { 72.0 } else { 216.0 }) * fs;
+                let rail_w_now = (if self.prefs.rail_collapsed {
+                    72.0
+                } else {
+                    216.0
+                }) * fs;
                 let in_move_zone = |p: Pos2| -> bool {
-                    let rail_rect = Rect::from_min_max(
-                        o.min,
-                        Pos2::new(o.min.x + rail_w_now, o.max.y),
-                    );
+                    let rail_rect =
+                        Rect::from_min_max(o.min, Pos2::new(o.min.x + rail_w_now, o.max.y));
                     let topbar_rect = Rect::from_min_max(
                         Pos2::new(o.min.x + rail_w_now, o.min.y),
                         Pos2::new(o.max.x, o.min.y + 52.0 * fs),
@@ -593,7 +634,8 @@ impl App {
         child.horizontal(|ui| {
             ui.add_space(if collapsed { 22.0 * fs } else { 12.0 * fs });
             let (tile, _tr) = ui.allocate_exact_size(Vec2::splat(28.0 * fs), Sense::hover());
-            ui.painter().rect_filled(tile, CornerRadius::same(radius(fs, 7.0)), c32(PILL_BG));
+            ui.painter()
+                .rect_filled(tile, CornerRadius::same(radius(fs, 7.0)), c32(PILL_BG));
             ui.painter().text(
                 tile.center(),
                 Align2::CENTER_CENTER,
@@ -604,7 +646,11 @@ impl App {
             if !collapsed {
                 ui.add_space(8.0 * fs);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("HUNGER").size(15.0 * fs).color(c32([0.949, 0.949, 0.941, 1.0])));
+                    ui.label(
+                        RichText::new("HUNGER")
+                            .size(15.0 * fs)
+                            .color(c32([0.949, 0.949, 0.941, 1.0])),
+                    );
                     text_disabled(ui, format!("v{}", env!("CARGO_PKG_VERSION")));
                 });
             }
@@ -670,7 +716,11 @@ impl App {
         // boxed button with the panel icon). Hide/exit live in
         // the top bar's window buttons (minimize/close).
         let collapse_glyph = if collapsed { "\u{f716}" } else { "\u{f717}" };
-        let collapse_tip = if collapsed { "Expand rail" } else { "Collapse rail" };
+        let collapse_tip = if collapsed {
+            "Expand rail"
+        } else {
+            "Collapse rail"
+        };
         if collapsed {
             ui.horizontal(|ui| {
                 if self.icon_button(ui, collapse_glyph, 40.0 * fs, false, collapse_tip) {
@@ -694,13 +744,15 @@ impl App {
         // character card (click = switch character; sync icon syncs)
         let card_w = (if collapsed { 36.0 } else { 192.0 }) * fs;
         let card_h = 44.0 * fs;
-        let (rect, card_resp) = ui.allocate_exact_size(
-            Vec2::new(card_w, card_h),
-            Sense::click(),
-        );
+        let (rect, card_resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
         let painter = ui.painter().clone();
         painter.rect_filled(rect, CornerRadius::same(radius(fs, 8.0)), c32(CARD_BG));
-        painter.rect_stroke(rect, CornerRadius::same(radius(fs, 8.0)), Stroke::new(1.0, c32(CARD_STROKE)), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(radius(fs, 8.0)),
+            Stroke::new(1.0, c32(CARD_STROKE)),
+            egui::StrokeKind::Inside,
+        );
         let avatar_c = Pos2::new(
             if collapsed {
                 rect.center().x
@@ -802,8 +854,10 @@ impl App {
         // The drag rect only reserves the top-bar height now;
         // move-dragging is tracked manually in draw_shell (the
         // expanded search field would otherwise win every press).
-        let (rect, _drag_resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), ui.available_height()), Sense::hover());
+        let (rect, _drag_resp) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), ui.available_height()),
+            Sense::hover(),
+        );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -851,10 +905,7 @@ impl App {
         // the top-right of the strip: transparent over the
         // strip, light hover (red for close, like Windows; the
         // close hover follows the window's rounded corner).
-        let seg_rect = Rect::from_min_max(
-            Pos2::new(rect.max.x - seg_w, rect.min.y),
-            rect.max,
-        );
+        let seg_rect = Rect::from_min_max(Pos2::new(rect.max.x - seg_w, rect.min.y), rect.max);
         let painter = child.painter().clone();
         let half_w = seg_w * 0.5;
         let min_rect = Rect::from_min_max(
@@ -866,7 +917,8 @@ impl App {
             seg_rect.max,
         );
         let min_resp = child.interact(min_rect, child.auto_id_with("win-min"), Sense::click());
-        let close_resp = child.interact(close_rect, child.auto_id_with("win-close"), Sense::click());
+        let close_resp =
+            child.interact(close_rect, child.auto_id_with("win-close"), Sense::click());
         if min_resp.hovered() {
             painter.rect_filled(min_rect, CornerRadius::ZERO, c32([1.0, 1.0, 1.0, 0.12]));
         }
@@ -1123,10 +1175,7 @@ impl App {
                             .fill(c32([0.086, 0.094, 0.114, 1.0]))
                             .stroke(Stroke::new(1.0, c32(CARD_STROKE)))
                             .corner_radius(CornerRadius::same(radius(fs, 12.0)))
-                            .inner_margin(Margin::symmetric(
-                                (16.0 * fs) as i8,
-                                (14.0 * fs) as i8,
-                            ))
+                            .inner_margin(Margin::symmetric((16.0 * fs) as i8, (14.0 * fs) as i8))
                             .outer_margin(Margin::symmetric((12.0 * fs) as i8, 0))
                             .show(ui, |ui| {
                                 self.detail(ui, index, images);
@@ -1157,14 +1206,14 @@ impl App {
                 bottom: 0,
             }))
             .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.add_space(10.0 * fs);
-                                    self.quests(ui, images);
-                                });
-                            });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.add_space(10.0 * fs);
+                            self.quests(ui, images);
+                        });
+                    });
             });
         egui::CentralPanel::default()
             .frame(Frame::new().inner_margin(Margin {
@@ -1246,8 +1295,17 @@ impl App {
                 Sense::click_and_drag(),
             );
             let painter = ui.painter().clone();
-            painter.rect_filled(panel_rect, CornerRadius::same(radius(fs, 8.0)), c32([0.063, 0.071, 0.086, 0.97]));
-            painter.rect_stroke(panel_rect, CornerRadius::same(radius(fs, 8.0)), Stroke::new(1.0, c32(CARD_STROKE)), egui::StrokeKind::Inside);
+            painter.rect_filled(
+                panel_rect,
+                CornerRadius::same(radius(fs, 8.0)),
+                c32([0.063, 0.071, 0.086, 0.97]),
+            );
+            painter.rect_stroke(
+                panel_rect,
+                CornerRadius::same(radius(fs, 8.0)),
+                Stroke::new(1.0, c32(CARD_STROKE)),
+                egui::StrokeKind::Inside,
+            );
         }
         let margin = if collapsed { 8.0 } else { 12.0 } * fs;
         let inner_rect = panel_rect.shrink(margin);
@@ -1279,11 +1337,7 @@ impl App {
                 .show(&mut child, |ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("\u{e429}")
-                                    .size(17.0 * fs)
-                                    .color(c32(GOLD)),
-                            );
+                            ui.label(RichText::new("\u{e429}").size(17.0 * fs).color(c32(GOLD)));
                             ui.add_space(6.0 * fs);
                             text_colored(ui, GOLD, "Map panel");
                             ui.with_layout(
