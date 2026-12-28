@@ -2638,73 +2638,141 @@ impl App {
 
     fn key_binds_section(&mut self, ui: &mut Ui) {
         self.poll_bind_capture();
-        egui::CollapsingHeader::new("Key binds")
-            .default_open(true)
-            .show(ui, |ui| {
-                ui.label(
-                    "Global shortcuts, editable. “Set bind” then press the combination (Esc cancels). Changes apply immediately and are saved.",
+        text_disabled(
+            ui,
+            "Set bind, then press the combination (Esc cancels). Changes apply immediately and are saved.",
+        );
+        ui.add_space(6.0);
+        // Table in the Keep list's pattern: dark header row, aligned
+        // columns (Action | Shortcut | buttons), hover-filled rows.
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+        let avail_w = ui.available_width();
+        let header_h = 24.0 * fs;
+        let row_h = 34.0 * fs;
+        let shortcut_w = 170.0 * fs;
+        let buttons_w = 152.0 * fs;
+        let action_w = (avail_w - shortcut_w - buttons_w).max(80.0 * fs);
+        let action_x = ui.min_rect().min.x;
+        let shortcut_x = action_x + action_w;
+        let buttons_x = shortcut_x + shortcut_w;
+
+        let (header_rect, _) =
+            ui.allocate_exact_size(Vec2::new(avail_w, header_h), Sense::hover());
+        let hp = ui.painter().clone();
+        hp.rect_filled(header_rect, 0.0, c32([0.055, 0.06, 0.075, 1.0]));
+        for (label, pos, align) in [
+            (
+                "Action",
+                Pos2::new(action_x + 8.0 * fs, header_rect.center().y),
+                Align2::LEFT_CENTER,
+            ),
+            (
+                "Shortcut",
+                Pos2::new(shortcut_x + shortcut_w / 2.0, header_rect.center().y),
+                Align2::CENTER_CENTER,
+            ),
+        ] {
+            hp.text(
+                pos,
+                align,
+                label,
+                FontId::new(11.0 * fs, FontFamily::Proportional),
+                c32([0.62, 0.65, 0.70, 1.0]),
+            );
+        }
+
+        let mut actions: Vec<BindAction> = BindAction::ALL.to_vec();
+        actions.push(BindAction::QuickHoldKey);
+        for action in actions {
+            let (modifiers, vk) = self.bind_for(action);
+            let chord = crate::platform::chord_name(modifiers, vk);
+            let capturing = matches!(self.bind_capture, Some((a, _)) if a == action);
+            let (row_rect, _) =
+                ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
+            let hovered = ui.ctx().dragged_id().is_none()
+                && ui
+                    .ctx()
+                    .rect_contains_pointer(ui.layer_id(), row_rect);
+            if hovered {
+                ui.painter().rect_filled(
+                    row_rect,
+                    0.0,
+                    c32([0.122, 0.129, 0.149, 1.0]),
                 );
-                for action in BindAction::ALL {
-                    let (modifiers, vk) = self.bind_for(action);
-                    let chord = crate::platform::chord_name(modifiers, vk);
-                    let capturing = matches!(self.bind_capture, Some((a, _)) if a == action);
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}: ", action.label()));
-                        ui.label(if chord.is_empty() {
-                            "—".to_string()
-                        } else {
-                            chord
-                        });
-                        if capturing {
-                            text_disabled(ui, "press keys... (Esc cancels)");
-                        } else {
-                            if small_btn(ui, format!("Set bind##bind-{}", action.id())).clicked() {
+            }
+            let cells = [
+                Rect::from_x_y_ranges(
+                    action_x..=shortcut_x,
+                    row_rect.y_range(),
+                ),
+                Rect::from_x_y_ranges(
+                    shortcut_x..=buttons_x,
+                    row_rect.y_range(),
+                ),
+                Rect::from_x_y_ranges(buttons_x..=row_rect.max.x, row_rect.y_range()),
+            ];
+            for (col, cell_rect) in cells.iter().enumerate() {
+                let mut cell_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(*cell_rect)
+                        .id_salt((action.id(), col))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                match col {
+                    0 => {
+                        cell_ui.add_space(8.0 * fs);
+                        cell_ui.label(action.label());
+                    }
+                    1 => {
+                        cell_ui.with_layout(
+                            egui::Layout::centered_and_justified(
+                                egui::Direction::LeftToRight,
+                            ),
+                            |ui| {
+                                if capturing {
+                                    text_disabled(ui, "press keys… (Esc cancels)");
+                                } else if chord.is_empty() {
+                                    text_disabled(ui, "—");
+                                } else {
+                                    ui.label(chord.clone());
+                                }
+                            },
+                        );
+                    }
+                    _ => {
+                        if !capturing {
+                            let set_label = if action == BindAction::QuickHoldKey {
+                                "Set hold key"
+                            } else {
+                                "Set bind"
+                            };
+                            if small_btn(
+                                &mut cell_ui,
+                                format!("{set_label}##bind-{}", action.id()),
+                            )
+                            .clicked()
+                            {
                                 let snapshot: std::collections::HashSet<u16> =
                                     crate::platform::pressed_vks().into_iter().collect();
                                 self.bind_capture = Some((action, snapshot));
                             }
                             if vk != 0
-                                && small_btn(ui, format!("Clear##bind-{}", action.id())).clicked()
+                                && small_btn(
+                                    &mut cell_ui,
+                                    format!("Clear##bind-{}", action.id()),
+                                )
+                                .clicked()
                             {
                                 self.set_bind(action, 0, 0);
                             }
                         }
-                    });
+                    }
                 }
-                self.quick_hold_key_control(ui, false);
-                for failure in &self.hotkey_failures {
-                    text_colored(ui, [1.0, 0.55, 0.45, 1.0], failure.clone());
-                }
-                let binds_summary: Vec<String> = self
-                    .key_binds()
-                    .iter()
-                    .filter(|b| b.is_bound())
-                    .map(|b| {
-                        let action = match b.event {
-                            crate::platform::HotkeyEvent::ToggleOverlay => "Toggle overlay",
-                            crate::platform::HotkeyEvent::ToggleClickThrough => {
-                                "Toggle click-through"
-                            }
-                            crate::platform::HotkeyEvent::ToggleMarkers => {
-                                "Toggle in-game markers"
-                            }
-                            crate::platform::HotkeyEvent::SyncJournal => "Sync Journal",
-                            crate::platform::HotkeyEvent::ToggleItemPrices => {
-                                "Toggle item prices"
-                            }
-                            crate::platform::HotkeyEvent::ToggleQuickMap => "Toggle quick map",
-                        };
-                        format!(
-                            "{}: {}",
-                            action,
-                            crate::platform::chord_name(b.modifiers, b.vk)
-                        )
-                    })
-                    .collect();
-                if !binds_summary.is_empty() {
-                    text_disabled(ui, binds_summary.join(" · "));
-                }
-            });
+            }
+        }
+        for failure in &self.hotkey_failures {
+            text_colored(ui, [1.0, 0.55, 0.45, 1.0], failure.clone());
+        }
     }
 
     fn current_character(&self) -> Option<&CharacterProgress> {
