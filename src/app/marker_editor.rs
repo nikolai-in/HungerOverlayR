@@ -319,14 +319,29 @@ impl App {
             .map(|(_, size)| size)
             .unwrap_or(Vec2::new(INV_CROP_W as f32, INV_CROP_H as f32));
         let (box_w, box_h) = (native.x * scale, native.y * scale);
+        // Allocate only panel-width space (never wider), then
+        // draw the resolution-sized box inside a clipped child:
+        // when the box exceeds the panel it clips at the panel
+        // edge instead of widening the scroll content/layout.
+        let avail_w = ui.available_width().max(60.0);
+        let (slot, _) = ui.allocate_exact_size(Vec2::new(avail_w, box_h), Sense::hover());
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(slot)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        // Intersect (not replace) the clip: the slot extends
+        // below the scroll viewport, and replacing the clip
+        // would let the oversized box paint outside the window.
+        child.shrink_clip_rect(slot);
         let mut rect = None;
-        ui.horizontal(|ui| {
-            ui.add_space(((ui.available_width() - box_w) / 2.0).max(0.0));
+        child.horizontal(|ui| {
+            ui.add_space(((slot.width() - box_w) / 2.0).max(0.0));
             let (r, _) = ui.allocate_exact_size(Vec2::new(box_w, box_h), Sense::hover());
             rect = Some(r);
         });
         let rect = rect.unwrap();
-        let painter = ui.painter().clone();
+        let painter = child.painter().clone();
         let ctx = ui.ctx().clone();
         let cells = inventory_cell_fracs();
 
