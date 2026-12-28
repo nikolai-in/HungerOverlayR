@@ -164,7 +164,7 @@ pub fn settings_warnings(s: Option<&GameUserSettings>) -> Vec<String> {
     };
     let mut out = Vec::new();
     if s.fullscreen_mode == Some(0) {
-        out.push("The game is in exclusive fullscreen: switch Display Mode to windowed fullscreen (borderless) so the overlay can show on top.".to_string());
+        out.push("The game is in exclusive fullscreen: the overlay runs in non-activating mode (clicks and marker draws won't steal focus), but windowed fullscreen (borderless) is still smoother if the game flickers or reloads.".to_string());
     }
     if let Some(culture) = &s.culture {
         if !culture.is_empty() && !culture.to_ascii_lowercase().starts_with("en") {

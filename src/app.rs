@@ -2018,6 +2018,19 @@ impl App {
         &self.prefs.window_title
     }
 
+    /// Whether the game's saved settings say exclusive fullscreen
+    /// (`FullscreenMode=0`). Under Fullscreen Optimizations the game
+    /// still composites through DWM, but overlay activation/show-hide
+    /// churn makes it lose focus and reload its window, so the main
+    /// loop switches to non-activating window styles in this mode.
+    pub fn exclusive_mode(&self) -> bool {
+        self.game_saves
+            .settings
+            .as_ref()
+            .and_then(|s| s.fullscreen_mode)
+            == Some(0)
+    }
+
     pub fn set_game_window_found(&mut self, found: bool) {
         self.game_window_found = found;
     }

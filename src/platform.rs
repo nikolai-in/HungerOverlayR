@@ -606,7 +606,18 @@ mod native {
         unregister_binds(&registered);
     }
 
-    pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
+    /// Toggle mouse pass-through. With `keep_noactivate` (exclusive
+    /// fullscreen game), the interactive state keeps
+    /// `WS_EX_NOACTIVATE`: mouse input still works, but clicking the
+    /// panel no longer activates it — activation in exclusive mode
+    /// makes the game lose foreground and reload its window. The
+    /// caller activates explicitly only when a text field needs the
+    /// keyboard (see `activate_window`).
+    pub fn set_click_through(
+        window: &Window,
+        enabled: bool,
+        keep_noactivate: bool,
+    ) -> Result<(), String> {
         let raw = window
             .window_handle()
             .map_err(|e| format!("couldn't get overlay HWND: {e}"))?
@@ -620,7 +631,12 @@ mod native {
         if enabled {
             next |= (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize;
         } else {
-            next &= !((WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize);
+            next &= !(WS_EX_TRANSPARENT as isize);
+            if keep_noactivate {
+                next |= WS_EX_NOACTIVATE as isize;
+            } else {
+                next &= !(WS_EX_NOACTIVATE as isize);
+            }
         }
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
@@ -671,6 +687,25 @@ mod native {
         };
         unsafe {
             ShowWindow(hwnd, cmd);
+        }
+        Ok(())
+    }
+
+    /// Bring the window to the foreground and give it keyboard focus.
+    /// Used sparingly (exclusive-fullscreen mode): only when a text
+    /// field in the `WS_EX_NOACTIVATE` canvas actually needs keys.
+    pub fn activate_window(window: &Window) -> Result<(), String> {
+        let raw = window
+            .window_handle()
+            .map_err(|e| format!("couldn't get overlay HWND: {e}"))?
+            .as_raw();
+        let hwnd = match raw {
+            raw_window_handle::RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
+            _ => return Err("overlay doesn't have a Win32 window handle".to_string()),
+        };
+        unsafe {
+            SetForegroundWindow(hwnd);
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
         }
         Ok(())
     }
@@ -1661,7 +1696,11 @@ mod native {
         None
     }
 
-    pub fn set_click_through(_window: &Window, _enabled: bool) -> Result<(), String> {
+    pub fn set_click_through(
+        _window: &Window,
+        _enabled: bool,
+        _keep_noactivate: bool,
+    ) -> Result<(), String> {
         Err("mouse click-through is only supported on Windows".to_string())
     }
 
@@ -1671,6 +1710,10 @@ mod native {
         _activate: bool,
     ) -> Result<(), String> {
         Err("window visibility control is only supported on Windows".to_string())
+    }
+
+    pub fn activate_window(_window: &Window) -> Result<(), String> {
+        Err("window activation is only supported on Windows".to_string())
     }
 
     pub fn set_marker_passthrough(_window: &Window) -> Result<(), String> {
@@ -1751,12 +1794,20 @@ mod native {
 
 pub use native::{cursor_screen_pos, pressed_vks, Hotkeys};
 
-pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
-    native::set_click_through(window, enabled)
+pub fn set_click_through(
+    window: &Window,
+    enabled: bool,
+    keep_noactivate: bool,
+) -> Result<(), String> {
+    native::set_click_through(window, enabled, keep_noactivate)
 }
 
 pub fn set_window_visible(window: &Window, visible: bool, activate: bool) -> Result<(), String> {
     native::set_window_visible(window, visible, activate)
+}
+
+pub fn activate_window(window: &Window) -> Result<(), String> {
+    native::activate_window(window)
 }
 
 pub fn set_marker_passthrough(window: &Window) -> Result<(), String> {

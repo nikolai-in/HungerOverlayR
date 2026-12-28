@@ -288,6 +288,15 @@ fn main() {
     // canvas frame, and previous-tick canvas visibility.
     let mut last_canvas_generation: Option<u64> = None;
     let mut last_mouse_pos: Option<Pos2> = None;
+    // Canvas mouse press since the last redraw: in exclusive mode
+    // the canvas stays WS_EX_NOACTIVATE, so OS activation happens
+    // only when the press lands in a text field (checked post-pass).
+    let mut canvas_mouse_pressed = false;
+    let mut canvas_os_focused = false;
+    // Exclusive mode: once shown, the marker window stays shown
+    // (empty frames present transparent) instead of toggling —
+    // show/hide churn over an FSO game forces swapchain reloads.
+    let mut marker_was_shown = false;
     let mut prev_visible = true;
     let mut prev_activate = true;
     // Display size (points) as of the last presented canvas frame
@@ -331,7 +340,7 @@ fn main() {
         }
     };
     if app.click_through_enabled() {
-        if let Err(error) = platform::set_click_through(&window, true) {
+        if let Err(error) = platform::set_click_through(&window, true, app.exclusive_mode()) {
             eprintln!("Couldn't enable click-through: {error}");
         }
     }
@@ -380,7 +389,9 @@ fn main() {
                     app.toggle_click_through();
                     let enabled = app.click_through_enabled();
                     let _ = app.take_click_through_changed();
-                    if let Err(error) = platform::set_click_through(&window, enabled) {
+                    if let Err(error) =
+                        platform::set_click_through(&window, enabled, app.exclusive_mode())
+                    {
                         eprintln!("Couldn't change click-through: {error}");
                     }
                 }
@@ -572,7 +583,11 @@ fn main() {
                         }
                     };
                     if ignore_cursor != last_ignore_cursor {
-                        if let Err(error) = platform::set_click_through(&window, ignore_cursor) {
+                        if let Err(error) = platform::set_click_through(
+                            &window,
+                            ignore_cursor,
+                            app.exclusive_mode(),
+                        ) {
                             eprintln!("Couldn't toggle canvas pass-through: {error}");
                         }
                         last_ignore_cursor = ignore_cursor;
@@ -593,7 +608,12 @@ fn main() {
                     }
                     // Markers are independent of panel visibility: hiding the
                     // panel (Ctrl+Shift+H) keeps the marker layer drawing.
-                    let desired_marker_visible = app.live_marker_nonempty();
+                    // In exclusive mode the marker window stays shown
+                    // once first shown (empty frames present
+                    // transparent): toggling a fullscreen layered
+                    // window over an FSO game makes it reload.
+                    let desired_marker_visible = app.live_marker_nonempty()
+                        || (app.exclusive_mode() && marker_was_shown);
                     if desired_marker_visible != marker_visible {
                         if desired_marker_visible {
                             // Winit may rewrite cached window styles during
@@ -602,8 +622,15 @@ fn main() {
                             if let Err(error) = platform::set_marker_passthrough(&marker_window) {
                                 eprintln!("Couldn't restore marker passthrough: {error}");
                             }
+                            marker_was_shown = true;
                         }
-                        marker_window.set_visible(desired_marker_visible);
+                        // SW_SHOWNOACTIVATE path: the marker window must
+                        // never activate (winit's set_visible would).
+                        if let Err(error) =
+                            platform::set_window_visible(&marker_window, desired_marker_visible, false)
+                        {
+                            eprintln!("Couldn't toggle marker visibility: {error}");
+                        }
                         if desired_marker_visible {
                             if let Err(error) = platform::raise_overlay_above_marker(&window) {
                                 eprintln!("Couldn't keep overlay above marker layer: {error}");
@@ -676,7 +703,15 @@ fn main() {
                             last_marker_render = Instant::now();
                             let job = MarkerWorkerJob {
                                 hwnd: platform::window_hwnd(&marker_window).unwrap_or(0),
-                                overlay_hwnd: platform::window_hwnd(&window).unwrap_or(0),
+                                // Exclusive mode: skip the per-present
+                                // TOPMOST raise of the canvas (z-order
+                                // churn over the game); the raise on
+                                // marker show (above) is enough there.
+                                overlay_hwnd: if app.exclusive_mode() {
+                                    0
+                                } else {
+                                    platform::window_hwnd(&window).unwrap_or(0)
+                                },
                                 x: dest.0,
                                 y: dest.1,
                                 width: marker_size.0,
@@ -743,6 +778,19 @@ fn main() {
                     let full_output = ctx.run_pass(raw_input, |ctx| {
                         app.draw_canvas(ctx, &mut images, &mut egui_state)
                     });
+                    // Exclusive mode: the canvas stays
+                    // WS_EX_NOACTIVATE, so clicks don't activate it
+                    // (the game would lose foreground and reload its
+                    // window). Activate only when this press landed
+                    // keyboard focus in a widget (text field), which
+                    // needs real key events to reach the panel.
+                    if app.exclusive_mode() && canvas_mouse_pressed {
+                        let focused = ctx.memory(|m| m.focused().is_some());
+                        if focused && !canvas_os_focused {
+                            let _ = platform::activate_window(&window);
+                        }
+                    }
+                    canvas_mouse_pressed = false;
                     let egui::FullOutput {
                         shapes,
                         mut textures_delta,
@@ -958,6 +1006,14 @@ fn main() {
                         } = &event
                         {
                             if *window_id == window.id() {
+                                match window_event {
+                                    WindowEvent::Focused(f) => canvas_os_focused = *f,
+                                    WindowEvent::MouseInput {
+                                        state: winit::event::ElementState::Pressed,
+                                        ..
+                                    } => canvas_mouse_pressed = true,
+                                    _ => {}
+                                }
                                 let _ = egui_state.on_window_event(&window, window_event);
                             }
                         }
