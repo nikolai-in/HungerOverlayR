@@ -649,13 +649,31 @@ impl App {
         };
         let pointer_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
         if !pointer_down && !loose {
+            // Adopt the measured size only when it matches the
+            // intended def_size (the fixed point: outer = def + 5px
+            // stroke). Egui Window auto-grows past def_size for wide
+            // content (quest detail rows); adopting any growth —
+            // even clamped to def+2 — ratchets the panel wider
+            // every frame and detaches the frame border (drawn at
+            // def_size) from the actual window edge. Drags update
+            // shell_size_live directly, so def_size follows legit
+            // resizes without adoption needing to chase content.
             let s = Vec2::new(content_rect.width as f32, content_rect.height as f32);
-            if s.x >= min_size.x && s.y >= min_size.y {
+            if (s.x - def_size.x).abs() <= 2.0
+                && (s.y - def_size.y).abs() <= 2.0
+                && s.x >= min_size.x
+                && s.y >= min_size.y
+            {
                 self.shell_size_live = Some(s);
             }
         }
+        // Only persist bounds that match the intended size: a
+        // content-driven stretch must not be saved as the new size.
+        let size_matches_def = (content_rect.width as f32 - def_size.x).abs() <= 2.0
+            && (content_rect.height as f32 - def_size.y).abs() <= 2.0;
         if self.prefs.bounds != Some(content_rect)
             && !pointer_down
+            && size_matches_def
             && self
                 .last_view_save
                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250))
@@ -1266,6 +1284,11 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Hard-cap the column width: without this, wide
+                // detail rows (unwrapped objective text + buttons)
+                // measure wider than the column in the sizing pass
+                // and drag the whole window wider with them.
+                ui.set_max_width(ui.available_width());
                 ui.vertical(|ui| match self.search_state.selected {
                     Some(index) => {
                         // Floating detail card (inset from the
@@ -1278,6 +1301,7 @@ impl App {
                             .inner_margin(Margin::symmetric((16.0 * fs) as i8, (14.0 * fs) as i8))
                             .outer_margin(Margin::symmetric((12.0 * fs) as i8, 0))
                             .show(ui, |ui| {
+                                ui.set_max_width(ui.available_width());
                                 self.detail(ui, index, images);
                             });
                     }
