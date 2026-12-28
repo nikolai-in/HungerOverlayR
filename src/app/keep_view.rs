@@ -130,20 +130,19 @@ impl App {
                 .id_salt("keep-items")
                 .num_rows(rows.len() as u64)
                 .columns(vec![
-                    // Range mins = initial widths: the first-frame
-                    // content fit must not shrink columns below
-                    // their designed widths; auto-sizing then
-                    // grows Item/Quests to fill the panel.
-                    egui_table::Column::new(250.0 * fs)
-                        .range(egui::Rangef::new(250.0 * fs, f32::INFINITY)),
-                    egui_table::Column::new(210.0 * fs)
-                        .range(egui::Rangef::new(210.0 * fs, f32::INFINITY)),
+                    // Columns fit their content on the first frame
+                    // (AutoSizeMode::Never below keeps those widths;
+                    // ranges only bound manual drags).
+                    egui_table::Column::new(220.0 * fs)
+                        .range(egui::Rangef::new(150.0 * fs, 420.0 * fs)),
+                    egui_table::Column::new(240.0 * fs)
+                        .range(egui::Rangef::new(140.0 * fs, 520.0 * fs)),
                     egui_table::Column::new(132.0 * fs)
-                        .range(egui::Rangef::new(132.0 * fs, 200.0 * fs)),
+                        .range(egui::Rangef::new(120.0 * fs, 170.0 * fs)),
                 ])
                 .headers(vec![header])
                 .num_sticky_cols(1)
-                .auto_size_mode(egui_table::AutoSizeMode::Always)
+                .auto_size_mode(egui_table::AutoSizeMode::Never)
                 .highlight_hovered_row(true)
                 .show(ui, &mut delegate);
         }
@@ -225,7 +224,7 @@ impl egui_table::TableDelegate for KeepTable<'_> {
     }
 
     fn default_row_height(&self) -> f32 {
-        52.0 * self.fs
+        58.0 * self.fs
     }
 
     fn cell_ui(&mut self, ui: &mut Ui, cell: &egui_table::CellInfo) {
@@ -275,14 +274,20 @@ impl egui_table::TableDelegate for KeepTable<'_> {
                         .and_then(|(_, item)| item.image.as_deref())
                         .and_then(|p| self.images.get(&self.ctx, self.data_dir, p, 64));
                     if let Some(tex) = tex {
-                        // Fit-preserve aspect, centred in the slot
-                        // (source icons are not all square).
-                        let dest = self
-                            .images
-                            .size_of(tex)
-                            .map(|s| crate::ui_images::fitted_rect(s, slot.shrink(3.0 * fs)))
-                            .unwrap_or_else(|| slot.shrink(3.0 * fs));
-                        painter.image(
+                        // Fit-preserve aspect and centre the art's
+                        // centroid in the slot (source icons draw
+                        // the item off-centre in their canvas),
+                        // clipped to the slot interior.
+                        let within = slot.shrink(3.0 * fs);
+                        let dest = match (self.images.size_of(tex), self.images.centroid_of(tex)) {
+                            (Some(size), Some(centroid)) => {
+                                crate::ui_images::fitted_rect_centroid(size, centroid, within)
+                            }
+                            _ => within,
+                        };
+                        let mut clipped = painter.clone();
+                        clipped.set_clip_rect(within);
+                        clipped.image(
                             tex,
                             dest,
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
@@ -296,7 +301,7 @@ impl egui_table::TableDelegate for KeepTable<'_> {
                 });
             }
             1 => {
-                ui.add_space((row_h - 18.0 * fs) / 2.0);
+                ui.add_space(8.0 * fs);
                 let text = row
                     .quests
                     .iter()
@@ -309,8 +314,11 @@ impl egui_table::TableDelegate for KeepTable<'_> {
                     .map(|q| format!("{}: {}", q.title, q.qty))
                     .collect::<Vec<_>>()
                     .join("\n");
-                let resp = ui.label(
-                    RichText::new(text).color(c32([0.62, 0.65, 0.70, 1.0])),
+                // Wrap long quest lists within the row height
+                // (full list stays on hover).
+                let resp = ui.add(
+                    egui::Label::new(RichText::new(text).color(c32([0.62, 0.65, 0.70, 1.0])))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
                 );
                 resp.on_hover_text(full);
             }

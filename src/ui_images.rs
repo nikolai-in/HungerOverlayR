@@ -16,7 +16,7 @@ use egui::{
 use crate::image_path::image_file;
 
 type ThumbnailJob = (String, PathBuf, u32, bool);
-type ThumbnailResult = (String, Option<(Vec<u8>, u32, u32)>);
+type ThumbnailResult = (String, Option<(Vec<u8>, u32, u32, (f32, f32))>);
 
 const LOADER_THREADS: usize = 4;
 
@@ -52,10 +52,24 @@ pub fn fitted_rect(tex_size: egui::Vec2, within: Rect) -> Rect {
     Rect::from_center_size(within.center(), tex_size * s)
 }
 
+/// Like `fitted_rect`, but aligns the art's centroid
+/// (`centroid` in texture pixels) with `within`'s centre
+/// instead of the texture's geometric centre — game icons
+/// often draw the item off-centre in their canvas, and the
+/// texture may overflow `within` slightly (clip when painting).
+pub fn fitted_rect_centroid(tex_size: egui::Vec2, centroid: egui::Vec2, within: Rect) -> Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+        return within;
+    }
+    let s = (within.width() / tex_size.x).min(within.height() / tex_size.y);
+    Rect::from_min_size(within.center() - centroid * s, tex_size * s)
+}
+
 #[derive(Default)]
 pub struct UiImages {
     ids: HashMap<String, TextureHandle>,
-    sizes: HashMap<TextureId, egui::Vec2>,
+    // TextureId -> (pixel size, art centroid in texture pixels).
+    sizes: HashMap<TextureId, (egui::Vec2, egui::Vec2)>,
     // Re-uploadable textures (e.g. the live video replay preview), keyed by
     // name, with the generation of the last upload for change detection.
     dynamic: HashMap<String, (TextureHandle, u64)>,
@@ -214,9 +228,9 @@ impl UiImages {
                             if cutout {
                                 dungeon_cutout(&mut thumb);
                             }
-                            let thumb = trim_to_content(thumb);
+                            let (thumb, cx, cy) = trim_to_content(thumb);
                             let (width, height) = thumb.dimensions();
-                            (thumb.into_raw(), width, height)
+                            (thumb.into_raw(), width, height, (cx, cy))
                         });
                         if result_tx.send((key, result)).is_err() {
                             break;
@@ -233,15 +247,17 @@ impl UiImages {
         self.poll_results();
         while let Some((key, result)) = self.ready.pop_front() {
             match result {
-                Some((rgba, width, height)) => {
+                Some((rgba, width, height, (cx, cy))) => {
                     self.loading.remove(&key);
                     let handle = ctx.load_texture(
                         format!("thumb:{key}"),
                         color_image(&rgba, width, height),
                         texture_options(),
                     );
-                    self.sizes
-                        .insert(handle.id(), egui::Vec2::new(width as f32, height as f32));
+                    self.sizes.insert(
+                        handle.id(),
+                        (egui::Vec2::new(width as f32, height as f32), egui::Vec2::new(cx, cy)),
+                    );
                     self.ids.insert(key, handle);
                 }
                 None => {
@@ -285,15 +301,25 @@ impl UiImages {
                 handle.set(image, texture_options());
                 *uploaded_generation = generation;
                 let id = handle.id();
-                self.sizes
-                    .insert(id, egui::Vec2::new(width as f32, height as f32));
+                self.sizes.insert(
+                    id,
+                    (
+                        egui::Vec2::new(width as f32, height as f32),
+                        egui::Vec2::new(width as f32 / 2.0, height as f32 / 2.0),
+                    ),
+                );
                 Some(id)
             }
             None => {
                 let handle = ctx.load_texture(key, image, texture_options());
                 let id = handle.id();
-                self.sizes
-                    .insert(id, egui::Vec2::new(width as f32, height as f32));
+                self.sizes.insert(
+                    id,
+                    (
+                        egui::Vec2::new(width as f32, height as f32),
+                        egui::Vec2::new(width as f32 / 2.0, height as f32 / 2.0),
+                    ),
+                );
                 self.dynamic.insert(key.to_string(), (handle, generation));
                 Some(id)
             }
@@ -307,7 +333,13 @@ impl UiImages {
     /// Pixel size of an uploaded texture (for aspect-preserving
     /// fit-and-centre painting into fixed slots).
     pub fn size_of(&self, id: TextureId) -> Option<egui::Vec2> {
-        self.sizes.get(&id).copied()
+        self.sizes.get(&id).map(|(size, _)| *size)
+    }
+
+    /// Art centroid of an uploaded texture in texture pixels
+    /// (luminance-weighted centre of the visible art).
+    pub fn centroid_of(&self, id: TextureId) -> Option<egui::Vec2> {
+        self.sizes.get(&id).map(|(_, centroid)| *centroid)
     }
 }
 
@@ -317,7 +349,7 @@ impl UiImages {
 /// off-centre (e.g. a diagonal trophy), so centring the raw
 /// texture in a slot leaves the art visibly off-centre;
 /// trimming first makes fit-and-centre painting align the art.
-fn trim_to_content(img: image::RgbaImage) -> image::RgbaImage {
+fn trim_to_content(img: image::RgbaImage) -> (image::RgbaImage, f32, f32) {
     let (w, h) = img.dimensions();
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
     for y in 0..h {
@@ -332,20 +364,44 @@ fn trim_to_content(img: image::RgbaImage) -> image::RgbaImage {
             }
         }
     }
-    if x1 < x0 || y1 < y0 {
-        return img;
+    let cropped = if x1 < x0 || y1 < y0 {
+        img
+    } else {
+        let pad = 3;
+        let x0 = x0.saturating_sub(pad);
+        let y0 = y0.saturating_sub(pad);
+        let x1 = (x1 + pad).min(w - 1);
+        let y1 = (y1 + pad).min(h - 1);
+        if x0 == 0 && y0 == 0 && x1 == w - 1 && y1 == h - 1 {
+            img
+        } else {
+            image::DynamicImage::ImageRgba8(img)
+                .crop_imm(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+                .to_rgba8()
+        }
+    };
+    // Luminance-weighted centroid of the visible art (what the
+    // eye reads as the picture's centre), in cropped pixels.
+    let (mut sx, mut sy, mut sw) = (0f64, 0f64, 0f64);
+    for y in 0..cropped.height() {
+        for x in 0..cropped.width() {
+            let p = cropped.get_pixel(x, y);
+            if p[3] <= 10 {
+                continue;
+            }
+            let lum = (p[0] as i32 * 77 + p[1] as i32 * 150 + p[2] as i32 * 29) >> 8;
+            let wt = (lum - 16).max(0) as f64;
+            sx += x as f64 * wt;
+            sy += y as f64 * wt;
+            sw += wt;
+        }
     }
-    let pad = 3;
-    let x0 = x0.saturating_sub(pad);
-    let y0 = y0.saturating_sub(pad);
-    let x1 = (x1 + pad).min(w - 1);
-    let y1 = (y1 + pad).min(h - 1);
-    if x0 == 0 && y0 == 0 && x1 == w - 1 && y1 == h - 1 {
-        return img;
-    }
-    image::DynamicImage::ImageRgba8(img)
-        .crop_imm(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
-        .to_rgba8()
+    let (cx, cy) = if sw > 0.0 {
+        ((sx / sw) as f32, (sy / sw) as f32)
+    } else {
+        (cropped.width() as f32 / 2.0, cropped.height() as f32 / 2.0)
+    };
+    (cropped, cx, cy)
 }
 
 /// Make the overworld background of a dungeon chart transparent,

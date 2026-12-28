@@ -497,11 +497,16 @@ impl App {
                 );
                 if let Some(path) = thumbs.get(i % thumbs.len().max(1)) {
                     if let Some(t) = images.get(&ctx, &self.data_dir, path, 128) {
-                        let dest = images
-                            .size_of(t)
-                            .map(|s| crate::ui_images::fitted_rect(s, cr.shrink(3.0)))
-                            .unwrap_or_else(|| cr.shrink(3.0));
-                        painter.image(
+                        let within = cr.shrink(3.0);
+                        let dest = match (images.size_of(t), images.centroid_of(t)) {
+                            (Some(size), Some(centroid)) => {
+                                crate::ui_images::fitted_rect_centroid(size, centroid, within)
+                            }
+                            _ => within,
+                        };
+                        let mut clipped = painter.clone();
+                        clipped.set_clip_rect(within);
+                        clipped.image(
                             t,
                             dest,
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
@@ -599,11 +604,16 @@ impl App {
             .as_deref()
             .and_then(|p| images.get(&ctx, &self.data_dir, p, 256))
             .map(|tex| {
-                let dest = images
-                    .size_of(tex)
-                    .map(|s| crate::ui_images::fitted_rect(s, cell.shrink(10.0 * fs)))
-                    .unwrap_or_else(|| cell.shrink(10.0 * fs));
-                painter.image(
+                let within = cell.shrink(10.0 * fs);
+                let dest = match (images.size_of(tex), images.centroid_of(tex)) {
+                    (Some(size), Some(centroid)) => {
+                        crate::ui_images::fitted_rect_centroid(size, centroid, within)
+                    }
+                    _ => within,
+                };
+                let mut clipped = painter.clone();
+                clipped.set_clip_rect(within);
+                clipped.image(
                     tex,
                     dest,
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
