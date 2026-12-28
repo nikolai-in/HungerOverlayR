@@ -273,10 +273,29 @@ pub struct Database {
     pub quests_by_id: HashMap<String, usize>,
 }
 
+/// Whether `dir` holds game data: the HungerMine split-file layout
+/// (`items.json`) is preferred, the legacy scraped `db.json` is the
+/// fallback.
+pub fn has_game_data(dir: &Path) -> bool {
+    dir.join("items.json").exists() || dir.join("db.json").exists()
+}
+
 impl Database {
     pub fn load_from_file(path: &Path) -> Option<Self> {
         let content = fs::read_to_string(path).ok()?;
         Self::from_json_str(&content)
+    }
+
+    /// Load game data from a data directory: the HungerMine
+    /// split-file layout (`items.json`, see `mine_db`) when present,
+    /// else the legacy single-file `db.json`.
+    pub fn load_from_dir(dir: &Path) -> Option<Self> {
+        if dir.join("items.json").exists() {
+            if let Some(db) = crate::mine_db::load_from_dir(dir) {
+                return Some(db);
+            }
+        }
+        Self::load_from_file(&dir.join("db.json"))
     }
 
     pub fn from_json_str(json: &str) -> Option<Self> {
@@ -306,39 +325,55 @@ impl Database {
                 section_names.push(k.clone());
             }
         }
+        // Consume each section list instead of cloning every record
+        // just to iterate it.
+        let sections: Vec<(String, Vec<Record>)> = section_names
+            .iter()
+            .map(|sec| {
+                (
+                    sec.clone(),
+                    raw.sections.remove(sec).unwrap_or_default(),
+                )
+            })
+            .collect();
+        Some(Self::assemble(raw.generated_at, sections))
+    }
+
+    /// Build the search indexes from records grouped by section, in
+    /// display order. Shared by the legacy `db.json` loader and the
+    /// HungerMine split-file loader (`mine_db`).
+    pub fn assemble(generated_at: Option<String>, sections: Vec<(String, Vec<Record>)>) -> Self {
+        let mut section_names = Vec::new();
         let mut records = Vec::new();
         let mut title_lower = Vec::new();
         let mut by_path = HashMap::new();
         let mut quests_by_id = HashMap::new();
-        for sec in &section_names {
-            // Consume the section list instead of cloning every
-            // record just to iterate it.
-            if let Some(list) = raw.sections.remove(sec) {
-                for mut rec in list {
-                    if rec.section.is_empty() {
-                        rec.section = sec.clone();
-                    }
-                    let idx = records.len();
-                    let p = rec.path();
-                    if !p.is_empty() {
-                        by_path.insert(p, idx);
-                    }
-                    if rec.section == "quests" && !rec.id.is_empty() {
-                        quests_by_id.insert(rec.id.clone(), idx);
-                    }
-                    title_lower.push(rec.title.to_lowercase());
-                    records.push(rec);
+        for (sec, list) in sections {
+            section_names.push(sec.clone());
+            for mut rec in list {
+                if rec.section.is_empty() {
+                    rec.section = sec.clone();
                 }
+                let idx = records.len();
+                let p = rec.path();
+                if !p.is_empty() {
+                    by_path.insert(p, idx);
+                }
+                if rec.section == "quests" && !rec.id.is_empty() {
+                    quests_by_id.insert(rec.id.clone(), idx);
+                }
+                title_lower.push(rec.title.to_lowercase());
+                records.push(rec);
             }
         }
-        Some(Self {
-            generated_at: raw.generated_at,
+        Self {
+            generated_at,
             section_names,
             records,
             title_lower,
             by_path,
             quests_by_id,
-        })
+        }
     }
 
     pub fn search(&self, query: &str, active_section: Option<&str>, limit: usize) -> Vec<usize> {

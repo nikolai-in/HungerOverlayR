@@ -98,10 +98,11 @@ pub(crate) fn cached_quest_marker_image(
         .and_then(|p| cached_marker_image(marker_cache, data_dir, p))
 }
 
-/// Decode a marker thumbnail from data/images (hashed file name), resized
-/// to at most 96px. `None` on any failure (wrong path, decode error).
+/// Decode a marker thumbnail (legacy hashed `data/images` file or a
+/// HungerMine `icons/` path), resized to at most 96px. `None` on any
+/// failure (wrong path, decode error).
 pub(crate) fn decode_marker_image(data_dir: &Path, site_path: &str) -> Option<(Vec<u8>, u32, u32)> {
-    let file = crate::image_path::image_file(&data_dir.join("images"), site_path);
+    let file = crate::image_path::resolve_image_file(data_dir, site_path);
     let img = image::open(&file).ok()?.thumbnail(96, 96).to_rgba8();
     let (w, h) = img.dimensions();
     Some((img.into_raw(), w, h))
@@ -116,7 +117,8 @@ pub(crate) fn load_maps(
     BTreeMap<String, PreparedMap>,
 ) {
     let raw_dir = data_dir.join("maps").join("raw");
-    let Some(data) = crate::quest_markers::load_quest_markers(&raw_dir, &data_dir.join("db.json"))
+    let db = crate::db::Database::load_from_dir(data_dir);
+    let Some(data) = crate::quest_markers::load_quest_markers(&raw_dir, data_dir, db.as_ref())
     else {
         return (
             crate::quest_markers::QuestMarkersData::default(),

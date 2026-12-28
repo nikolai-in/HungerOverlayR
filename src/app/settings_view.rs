@@ -523,7 +523,7 @@ impl App {
             text_colored(
                 ui,
                 [1.0, 0.55, 0.32, 1.0],
-                "No game data (db.json) found in this folder.",
+                "No game data (items.json or db.json) found in this folder.",
             );
         }
         let dl_state = self

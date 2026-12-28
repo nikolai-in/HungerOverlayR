@@ -211,9 +211,8 @@ fn main() {
     println!("texture pngs: {}", tex_files.len());
 
     // ---- db + existing index ----
-    let db_path = data_dir.join("db.json");
-    let Some(db) = Database::load_from_file(&db_path) else {
-        eprintln!("no db.json at {}", db_path.display());
+    let Some(db) = Database::load_from_dir(&data_dir) else {
+        eprintln!("no game data at {}", data_dir.display());
         std::process::exit(1);
     };
     let index_path = data_dir.join("icon-index.json");

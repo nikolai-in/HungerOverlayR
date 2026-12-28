@@ -486,9 +486,9 @@ pub(crate) fn maybe_hover_ocr_teach(
         }
     }
 
-    // Lazily load (title, path) pairs for items/gathering from db.json.
+    // Lazily load (title, path) pairs for items/gathering from the game data.
     if item_titles.is_none() {
-        let titles = crate::db::Database::load_from_file(&data_dir.join("db.json")).map(|db| {
+        let titles = crate::db::Database::load_from_dir(data_dir).map(|db| {
             db.records
                 .iter()
                 .filter(|r| r.section == "items" || r.section == "gathering")

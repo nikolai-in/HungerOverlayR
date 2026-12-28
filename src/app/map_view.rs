@@ -27,7 +27,8 @@ impl App {
         if !self.map.markers_loaded {
             self.map.markers = crate::quest_markers::load_quest_markers(
                 &self.data_dir.join("maps").join("raw"),
-                &self.data_dir.join("db.json"),
+                &self.data_dir.clone(),
+                self.db.as_deref(),
             );
             self.map.markers_loaded = true;
         }

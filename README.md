@@ -5,7 +5,7 @@ This repository is a new implementation; it does not change or replace the exist
 
 ## Status
 
-The native app now loads the existing local `data/db.json` and provides:
+The native app now loads local game data — the HungerMine split files (`items.json`, `quests.json`, … plus `icons/`) when present, else the legacy companion `data/db.json` — and provides:
 
 - Search across the game catalog with category filters, image thumbnails, and record detail views.
 - Per-character quest progress from imported site progress and read-only game save files.
@@ -62,7 +62,7 @@ Requires a recent stable Rust toolchain and a working graphics driver:
 cargo run
 ```
 
-Game data (`db.json`, images, map data) lives in `%APPDATA%\hunger-overlay-r\data` by
+Game data (HungerMine split JSONs + `icons/`, or legacy `db.json` + hashed `images/`, plus map data) lives in `%APPDATA%\hunger-overlay-r\data` by
 default — its own folder, separate from the Electron overlay's `%APPDATA%\hunger-overlay`,
 so the two apps never collide over the data tree. On first run under the new folder, your
 user files (settings, progress, Teach icons) are copied over from the old shared folder;

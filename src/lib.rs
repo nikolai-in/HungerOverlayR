@@ -14,6 +14,7 @@ pub mod map_capture;
 pub mod marker_surface;
 pub mod marker_window;
 pub mod markers;
+pub mod mine_db;
 pub mod ocr;
 pub mod platform;
 pub mod progress;

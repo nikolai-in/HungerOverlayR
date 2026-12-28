@@ -1,4 +1,5 @@
-// Quest markers, container spots, and item spots from data/maps/raw and data/db.json.
+// Quest markers, container spots, and item spots from data/maps/raw
+// plus the game database (legacy db.json or HungerMine split files).
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    db::RawDatabase,
+    db::Database,
     journal::{similarity, OcrLine},
 };
 
@@ -304,19 +305,23 @@ pub struct RawPointsFile {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct RawQuestMarkerFiles {
+pub struct RawQuestMarkerFiles<'a> {
     pub quests: RawQuestsFile,
     pub geo: BTreeMap<String, RawGeoFile>,
     pub str_files: BTreeMap<String, RawStrFile>,
     pub points: BTreeMap<i64, RawPointsFile>,
-    pub db: Option<RawDatabase>,
+    pub db: Option<&'a Database>,
 }
 
 fn clean_image(img: Option<&str>) -> Option<String> {
     img.map(|s| s.split('?').next().unwrap_or(s).to_string())
 }
 
-pub fn load_quest_markers(raw_dir: &Path, db_file: &Path) -> Option<QuestMarkersData> {
+pub fn load_quest_markers(
+    raw_dir: &Path,
+    data_dir: &Path,
+    db: Option<&Database>,
+) -> Option<QuestMarkersData> {
     let exp_dir = raw_dir.join("expedition");
     let quests_str = fs::read_to_string(exp_dir.join("quests.en.json")).ok()?;
     let quests: RawQuestsFile = serde_json::from_str(&quests_str).ok()?;
@@ -343,9 +348,6 @@ pub fn load_quest_markers(raw_dir: &Path, db_file: &Path) -> Option<QuestMarkers
             }
         }
     }
-    let db = fs::read_to_string(db_file)
-        .ok()
-        .and_then(|s| serde_json::from_str::<RawDatabase>(&s).ok());
     let files = RawQuestMarkerFiles {
         quests,
         geo,
@@ -357,17 +359,15 @@ pub fn load_quest_markers(raw_dir: &Path, db_file: &Path) -> Option<QuestMarkers
     // Optional dungeon sidecar (data/maps/dungeons.json + pois/<slug>.json,
     // written by examples/fetch_dungeon_maps.rs): absent for
     // upstream-downloaded data, which is fine. POIs merge into the
-    // container/item indexes below â€” one source of truth.
+    // container/item indexes below — one source of truth.
     if let Some(maps_dir) = raw_dir.parent() {
-        load_dungeon_sidecars(maps_dir, &mut data, files.db.as_ref());
+        load_dungeon_sidecars(maps_dir, &mut data, db);
     }
-    // Optional gathering-node sidecar next to db.json (see
+    // Optional gathering-node sidecar next to the game data (see
     // GatheringNodeInfo); upstream data has none, which is fine.
-    if let Some(dir) = db_file.parent() {
-        if let Ok(s) = fs::read_to_string(dir.join("gathering-nodes.json")) {
-            if let Ok(nodes) = serde_json::from_str(&s) {
-                data.gathering_nodes = nodes;
-            }
+    if let Ok(s) = fs::read_to_string(data_dir.join("gathering-nodes.json")) {
+        if let Ok(nodes) = serde_json::from_str(&s) {
+            data.gathering_nodes = nodes;
         }
     }
     Some(data)
@@ -487,7 +487,7 @@ pub fn build_quest_markers(files: &RawQuestMarkerFiles) -> QuestMarkersData {
     }
 
     let containers = build_container_spots(&files.points, &maps);
-    let items = build_item_spots(&files.points, &maps, files.db.as_ref());
+    let items = build_item_spots(&files.points, &maps, files.db);
     QuestMarkersData {
         build: q.pack_version.clone(),
         maps,
@@ -507,8 +507,20 @@ pub fn build_quest_markers(files: &RawQuestMarkerFiles) -> QuestMarkersData {
 fn load_dungeon_sidecars(
     maps_dir: &Path,
     data: &mut QuestMarkersData,
-    db: Option<&RawDatabase>,
+    db: Option<&Database>,
 ) {
+    // Record-id membership for poi_target (built once, not per POI).
+    let (container_ids, all_ids): (HashSet<String>, HashSet<String>) = match db {
+        Some(db) => (
+            db.records
+                .iter()
+                .filter(|r| r.section == "containers")
+                .map(|r| r.id.clone())
+                .collect(),
+            db.records.iter().map(|r| r.id.clone()).collect(),
+        ),
+        None => (HashSet::new(), HashSet::new()),
+    };
     let Ok(s) = fs::read_to_string(maps_dir.join("dungeons.json")) else {
         return;
     };
@@ -551,7 +563,7 @@ fn load_dungeon_sidecars(
             .filter(|p| p.status.as_deref().is_none_or(|s| s == "approved"))
             .collect();
         let parent = d.parent.clone();
-        merge_pois(data, &d.slug, pois, db);
+        merge_pois(data, &d.slug, pois, &container_ids, &all_ids);
         // Mirror underground quest geo spots onto the dungeon chart
         // (copy, not move: the parent overworld keeps its spots), via
         // the fitted transform.
@@ -865,9 +877,14 @@ enum PoiTarget {
 }
 
 /// Where a site POI belongs in the companion indexes: exact slug,
-/// then label/title match, then db.json section membership, then a
+/// then label/title match, then database record membership, then a
 /// new container entry keyed by the site type id.
-fn poi_target(data: &QuestMarkersData, poi: &RawPoi, db: Option<&RawDatabase>) -> PoiTarget {
+fn poi_target(
+    data: &QuestMarkersData,
+    poi: &RawPoi,
+    container_ids: &HashSet<String>,
+    all_ids: &HashSet<String>,
+) -> PoiTarget {
     let t = poi.type_id.as_str();
     if data.containers.contains_key(t) {
         return PoiTarget::Container(t.to_string());
@@ -893,18 +910,13 @@ fn poi_target(data: &QuestMarkersData, poi: &RawPoi, db: Option<&RawDatabase>) -
             return PoiTarget::Item(k.clone());
         }
     }
-    if let Some(db) = db {
-        for (section, records) in &db.sections {
-            if let Some(r) = records.iter().find(|r| r.id == t) {
-                return if section == "containers" {
-                    PoiTarget::Container(t.to_string())
-                } else {
-                    // Any other section with this id is an item-ish record.
-                    let _ = r;
-                    PoiTarget::Item(t.to_string())
-                };
-            }
-        }
+    if all_ids.contains(t) {
+        return if container_ids.contains(t) {
+            PoiTarget::Container(t.to_string())
+        } else {
+            // Any other section with this id is an item-ish record.
+            PoiTarget::Item(t.to_string())
+        };
     }
     PoiTarget::Container(t.to_string())
 }
@@ -914,12 +926,13 @@ fn merge_pois(
     data: &mut QuestMarkersData,
     slug: &str,
     pois: Vec<RawPoi>,
-    db: Option<&RawDatabase>,
+    container_ids: &HashSet<String>,
+    all_ids: &HashSet<String>,
 ) {
     for poi in pois {
         let x = poi.x.round() as i32;
         let y = poi.y.round() as i32;
-        match poi_target(data, &poi, db) {
+        match poi_target(data, &poi, container_ids, all_ids) {
             PoiTarget::Container(ns) => {
                 let label = strip_count_suffix(&poi.title);
                 let e = data.containers.entry(ns).or_insert_with(|| ContainerEntry {
@@ -1369,38 +1382,39 @@ pub fn build_container_spots(
 pub fn build_item_spots(
     points: &BTreeMap<i64, RawPointsFile>,
     maps: &[MapInfo],
-    db: Option<&RawDatabase>,
+    db: Option<&Database>,
 ) -> BTreeMap<String, ItemSpotEntry> {
     let mut out: BTreeMap<String, ItemSpotEntry> = BTreeMap::new();
     if let Some(db) = db {
-        for sec in ["gathering", "items"] {
-            if let Some(records) = db.sections.get(sec) {
-                for r in records {
-                    let e = out.entry(r.id.clone()).or_insert_with(|| ItemSpotEntry {
-                        label: r.id.clone(),
-                        img: None,
-                        spots: BTreeMap::new(),
-                        drops: Vec::new(),
-                    });
-                    e.label = r.title.clone();
-                    if let Some(im) = clean_image(r.image.as_deref()) {
-                        e.img = Some(im);
-                    }
-                    if r.section != "items" && sec != "items" {
-                        continue;
-                    }
-                    if let Some(obtain) = r.tabs.get("Obtain") {
-                        for (k, list) in obtain {
-                            if !k.contains("Containers") {
-                                continue;
-                            }
-                            for c in list {
-                                let ns = c.href.as_deref().and_then(extract_container_slug);
-                                let pct = c.odds.as_ref().and_then(|o| o.pct);
-                                if let (Some(ns), Some(pct)) = (ns, pct) {
-                                    let chance = (pct * 100.0).round() / 10000.0;
-                                    e.drops.push(ItemDrop { ns, chance });
-                                }
+        // Gathering records share the item slug in both layouts;
+        // seeding both keeps labels/images when only one exists.
+        for r in db
+            .records
+            .iter()
+            .filter(|r| r.section == "gathering" || r.section == "items")
+        {
+            let e = out.entry(r.id.clone()).or_insert_with(|| ItemSpotEntry {
+                label: r.id.clone(),
+                img: None,
+                spots: BTreeMap::new(),
+                drops: Vec::new(),
+            });
+            e.label = r.title.clone();
+            if let Some(im) = clean_image(r.image.as_deref()) {
+                e.img = Some(im);
+            }
+            if r.section == "items" {
+                if let Some(obtain) = r.tabs.get("Obtain") {
+                    for (k, list) in obtain {
+                        if !k.contains("Containers") {
+                            continue;
+                        }
+                        for c in list {
+                            let ns = c.href.as_deref().and_then(extract_container_slug);
+                            let pct = c.odds.as_ref().and_then(|o| o.pct);
+                            if let (Some(ns), Some(pct)) = (ns, pct) {
+                                let chance = (pct * 100.0).round() / 10000.0;
+                                e.drops.push(ItemDrop { ns, chance });
                             }
                         }
                     }
@@ -2188,7 +2202,7 @@ pub fn active_quests(
 mod tests {
     use super::*;
 
-    fn sample_files() -> RawQuestMarkerFiles {
+    fn sample_files() -> RawQuestMarkerFiles<'static> {
         let quests: RawQuestsFile = serde_json::from_str(
             r#"{
                 "pack_version": "b1",
@@ -2512,11 +2526,11 @@ mod tests {
         .unwrap();
         let mut points = BTreeMap::new();
         points.insert(2, pt_file);
-        let db: RawDatabase = serde_json::from_str(
+        let db = Database::from_json_str(
             r#"{
                 "sections": {
                     "items": [
-                        { "section": "items", "id": "saltpetre", "title": "Saltpetre", "image": "/media/items/S.png?v=1", "tabs": { "Obtain": { "By chance Â· Containers": [{ "name": "Tooling Bin", "href": "/containers/tooling-bin", "odds": { "pct": 18.71 } }, { "name": "Rare", "href": "/containers/rare", "odds": { "pct": 2.0 } }] } } },
+                        { "section": "items", "id": "saltpetre", "title": "Saltpetre", "image": "/media/items/S.png?v=1", "tabs": { "Obtain": { "By chance · Containers": [{ "name": "Tooling Bin", "href": "/containers/tooling-bin", "odds": { "pct": 18.71 } }, { "name": "Rare", "href": "/containers/rare", "odds": { "pct": 2.0 } }] } } },
                         { "section": "items", "id": "copper-twine", "title": "Copper Twine", "image": "/media/items/C.png", "tabs": {} },
                         { "section": "items", "id": "nowhere", "title": "Nowhere", "tabs": {} }
                     ],

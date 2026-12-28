@@ -1247,7 +1247,7 @@ impl App {
             prefs.single_view = "settings".to_string();
             prefs.settings_section = "debug".to_string();
         }
-        let db = Database::load_from_file(&data_dir.join("db.json")).map(std::sync::Arc::new);
+        let db = Database::load_from_dir(&data_dir).map(std::sync::Arc::new);
         let (quest_indices, item_indices) = match &db {
             Some(db) => (db.section_indices("quests"), db.section_indices("items")),
             None => (Vec::new(), Vec::new()),
@@ -1271,7 +1271,7 @@ impl App {
         let live_data_dir = data_dir.clone();
         let startup_error = if db.is_none() {
             Some(format!(
-                "Couldn't load data/db.json from {}. Set HUNGER_OVERLAY_DATA to your HungerOverlay data folder.",
+                "Couldn't load game data (items.json or db.json) from {}. Set HUNGER_OVERLAY_DATA to your data folder.",
                 data_dir.display()
             ))
         } else {
@@ -1724,7 +1724,7 @@ impl App {
         let dest = data_dir::appdata_data_dir();
         self.data_dir = dest.clone();
         self.local_progress_path = dest.join("journal-progress.json");
-        self.db = Database::load_from_file(&dest.join("db.json")).map(Arc::new);
+        self.db = Database::load_from_dir(&dest).map(Arc::new);
         match &self.db {
             Some(db) => {
                 self.quest_indices = db.section_indices("quests");

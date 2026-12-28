@@ -9,19 +9,28 @@
 // migrate_legacy_user_files. Game data is not copied: it re-seeds
 // from the bundled release data (or re-downloads).
 //
+// Game data comes in two layouts (see db::has_game_data): the
+// HungerMine split files (items.json, quests.json, ... plus icons/)
+// and the legacy companion db.json (+ images/, maps/ sidecars).
+// The loader prefers the HungerMine layout when both are present.
+//
 // Resolution order (resolve_data_dir):
 // 1. HUNGER_OVERLAY_DATA env var if set (and it exists)
 // 2. %APPDATA%/hunger-overlay-r/data, once populated (seeded from
 //    the bundled release data or downloaded — see below); this is
 //    the long-term home so data survives exe replacement/self-update
 // 3. Development layouts: ./data, ../HungerOverlay/data (sibling
-//    repo), exe-relative equivalents — used directly, never seeded
+//    repo), ../HungerMine/data, exe-relative equivalents — used
+//    directly here, never seeded
 // 4. Bundled release data next to the exe (<exe>/data)
 // 5. The %APPDATA% path (empty; the Settings download fills it)
 //
 // resolve_with_seed additionally copies a bundled release data/
 // into %APPDATA% on first run (see seed_data), so a release zip's
-// data outlives the folder the zip was extracted to.
+// data outlives the folder the zip was extracted to. In a dev
+// checkout it instead seeds the HungerMine sibling (../HungerMine/
+// data) into %APPDATA% once per HungerMine manifest generation
+// (see seed_mine_data), preserving overlay files already there.
 use std::{
     env, fs, io, thread,
     path::{Path, PathBuf},
@@ -44,7 +53,7 @@ pub fn appdata_data_dir() -> PathBuf {
 }
 
 fn has_db(dir: &Path) -> bool {
-    dir.join("db.json").exists()
+    crate::db::has_game_data(dir)
 }
 
 fn env_data_dir() -> Option<PathBuf> {
@@ -61,14 +70,25 @@ fn exe_dir() -> Option<PathBuf> {
 
 /// Development layouts (workspace-relative), used directly.
 fn dev_data_dir() -> Option<PathBuf> {
-    for candidate in ["data", "../HungerOverlay/data", "../../HungerOverlay/data"] {
+    for candidate in [
+        "data",
+        "../HungerOverlay/data",
+        "../../HungerOverlay/data",
+        "../HungerMine/data",
+        "../../HungerMine/data",
+    ] {
         let p = PathBuf::from(candidate);
         if has_db(&p) {
             return Some(p);
         }
     }
     let exe = exe_dir()?;
-    for rel in ["../data", "../../HungerOverlay/data"] {
+    for rel in [
+        "../data",
+        "../../HungerOverlay/data",
+        "../HungerMine/data",
+        "../../../HungerMine/data",
+    ] {
         let p = exe.join(rel);
         if has_db(&p) {
             return Some(p);
@@ -115,6 +135,17 @@ pub fn resolve_with_seed() -> PathBuf {
         return p;
     }
     let appdata = appdata_data_dir();
+    // Dev HungerMine sibling: seed its split files + icons into
+    // %APPDATA% (once per manifest generation) and use the merged
+    // folder, which keeps the legacy overlay files (db.json images,
+    // maps sidecars, icon index, progress) alongside.
+    if let Some(src) = mine_seed_source() {
+        match seed_mine_data(&src, &appdata) {
+            Ok(_) if has_db(&appdata) => return appdata,
+            Ok(_) => {}
+            Err(e) => eprintln!("HungerMine seed failed: {e}"),
+        }
+    }
     if has_db(&appdata) {
         return appdata;
     }
@@ -221,6 +252,106 @@ pub fn seed_data(bundled: &Path, target: &Path, version: &str) -> io::Result<boo
     }
     copy_dir_recursive(bundled, target)?;
     fs::write(stamp_file, version)?;
+    Ok(true)
+}
+
+/// Sentinel recording which HungerMine manifest generation was
+/// last seeded into this data dir.
+const MINE_STAMP: &str = ".hungermine-stamp";
+
+/// Split-file JSONs copied from a HungerMine data dir. Map data
+/// (`maps/`, `maps-img/`) is intentionally not copied yet — the
+/// Map tab still uses the companion sidecars already in %APPDATA%.
+const MINE_FILES: [&str; 23] = [
+    "manifest.json",
+    "items.json",
+    "recipes.json",
+    "quests.json",
+    "characters.json",
+    "professions.json",
+    "npcs.json",
+    "bestiary.json",
+    "effects.json",
+    "traps.json",
+    "gathering.json",
+    "loot.json",
+    "containers.json",
+    "categories.json",
+    "skins.json",
+    "mastery.json",
+    "spawners.json",
+    "raids.json",
+    "brushes.json",
+    "icons.json",
+    "maps.json",
+    "map-textures.json",
+    "quest-points.json",
+];
+
+/// Locate a HungerMine data checkout to seed from: `$HUNGER_MINE_DATA`,
+/// else the sibling repo relative to the working dir / exe.
+pub fn mine_seed_source() -> Option<PathBuf> {
+    if let Ok(d) = env::var("HUNGER_MINE_DATA") {
+        let p = PathBuf::from(d);
+        if p.join("items.json").exists() {
+            return Some(p);
+        }
+    }
+    for candidate in ["../HungerMine/data", "../../HungerMine/data"] {
+        let p = PathBuf::from(candidate);
+        if p.join("items.json").exists() {
+            return Some(p);
+        }
+    }
+    let exe = exe_dir()?;
+    for rel in [
+        "../HungerMine/data",
+        "../../../HungerMine/data",
+        "../../../../HungerMine/data",
+    ] {
+        let p = exe.join(rel);
+        if p.join("items.json").exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn mine_generated_at(src: &Path) -> Option<String> {
+    let s = fs::read_to_string(src.join("manifest.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&s).ok()?;
+    v.get("generatedAt")?.as_str().map(str::to_string)
+}
+
+/// Copy the HungerMine split files + `icons/` tree from `src` into
+/// `target` (%APPDATA% data dir) when the manifest generation
+/// changed. Existing overlay files in `target` (legacy db.json,
+/// hashed images, maps sidecars, icon index, user progress/Teach
+/// icons) are preserved. Returns whether a copy happened.
+pub fn seed_mine_data(src: &Path, target: &Path) -> io::Result<bool> {
+    let stamp = mine_generated_at(src).unwrap_or_default();
+    let stamp_file = target.join(MINE_STAMP);
+    if !stamp.is_empty() {
+        if let Ok(last) = fs::read_to_string(&stamp_file) {
+            if last.trim() == stamp {
+                return Ok(false);
+            }
+        }
+    }
+    fs::create_dir_all(target)?;
+    for f in MINE_FILES {
+        let s = src.join(f);
+        if s.exists() {
+            fs::copy(&s, target.join(f))?;
+        }
+    }
+    let icons = src.join("icons");
+    if icons.is_dir() {
+        copy_dir_recursive(&icons, &target.join("icons"))?;
+    }
+    if !stamp.is_empty() {
+        fs::write(&stamp_file, &stamp)?;
+    }
     Ok(true)
 }
 
@@ -456,7 +587,7 @@ pub fn download_game_data(
         Some(root) => {
             let src = if has_db(&root) { root.clone() } else { root.join("data") };
             if !has_db(&src) {
-                Err("downloaded archive has no data/db.json".to_string())
+                Err("downloaded archive has no game data (items.json or db.json)".to_string())
             } else {
                 copy_download_tree(&src, dest, Path::new(""))
                     .map_err(|e| format!("installing game data failed: {e}"))
@@ -571,6 +702,56 @@ mod tests {
             fs::read_to_string(new.join("overlay-settings.json")).unwrap(),
             "old-settings"
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn seed_mine_data_copies_split_files_once_per_generation_keeping_user_files() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = env::temp_dir().join(format!("ho-mine-seed-{unique}"));
+        let src = tmp.join("HungerMine").join("data");
+        let target = tmp.join("appdata").join("data");
+        fs::create_dir_all(src.join("icons")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(
+            src.join("manifest.json"),
+            r#"{"generatedAt":"2026-12-28T16:01:58.542Z"}"#,
+        )
+        .unwrap();
+        fs::write(src.join("items.json"), "v1").unwrap();
+        fs::write(src.join("icons").join("T_X.png"), "png").unwrap();
+        // Pre-existing overlay/user files must survive seeding.
+        fs::write(target.join("progress.json"), "mine").unwrap();
+        fs::write(target.join("db.json"), "legacy").unwrap();
+
+        assert!(seed_mine_data(&src, &target).unwrap());
+        assert_eq!(fs::read_to_string(target.join("items.json")).unwrap(), "v1");
+        assert_eq!(
+            fs::read_to_string(target.join("icons").join("T_X.png")).unwrap(),
+            "png"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("progress.json")).unwrap(),
+            "mine"
+        );
+        assert_eq!(fs::read_to_string(target.join("db.json")).unwrap(), "legacy");
+
+        // Same generation: no re-copy.
+        fs::write(src.join("items.json"), "v2").unwrap();
+        assert!(!seed_mine_data(&src, &target).unwrap());
+        assert_eq!(fs::read_to_string(target.join("items.json")).unwrap(), "v1");
+
+        // New generation: re-copy.
+        fs::write(
+            src.join("manifest.json"),
+            r#"{"generatedAt":"2026-12-29T00:00:00.000Z"}"#,
+        )
+        .unwrap();
+        assert!(seed_mine_data(&src, &target).unwrap());
+        assert_eq!(fs::read_to_string(target.join("items.json")).unwrap(), "v2");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

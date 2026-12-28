@@ -129,20 +129,20 @@ fn usable(video: &Path, label: &str) -> Option<(PathBuf, PathBuf)> {
     }
 }
 
-/// Game-data dir with db.json + icon index + map pictures, if available.
+/// Game-data dir with db.json/items.json + icon index + map pictures, if available.
 fn data_dir() -> Option<PathBuf> {
     if let Ok(d) = std::env::var("HUNGER_OVERLAY_DATA") {
         let p = PathBuf::from(d);
-        if p.join("db.json").exists() {
+        if hunger_overlay_native::db::has_game_data(&p) {
             return Some(p);
         }
     }
     let sibling = manifest_dir().join("..").join("HungerOverlay").join("data");
-    if sibling.join("db.json").exists() {
+    if hunger_overlay_native::db::has_game_data(&sibling) {
         return Some(sibling);
     }
     let local = manifest_dir().join("data");
-    local.join("db.json").exists().then_some(local)
+    hunger_overlay_native::db::has_game_data(&local).then_some(local)
 }
 
 fn frame_png(video: &Path, ffmpeg: &Path, secs: u32) -> Option<PathBuf> {
@@ -212,8 +212,8 @@ fn one_frame(video: &Path, ffmpeg: &Path, secs: u32) -> Option<(Vec<u8>, u32, u3
 /// Prepared grey map pictures (2048px), replicating live_capture::load_maps.
 fn load_prepared_maps(dir: &Path) -> BTreeMap<String, PreparedMap> {
     let raw = dir.join("maps").join("raw");
-    let db = dir.join("db.json");
-    let data = hunger_overlay_native::quest_markers::load_quest_markers(&raw, &db)
+    let db = hunger_overlay_native::db::Database::load_from_dir(dir);
+    let data = hunger_overlay_native::quest_markers::load_quest_markers(&raw, dir, db.as_ref())
         .expect("quest marker data should load");
     let images = dir.join("images");
     // Decode/resize/integrate in parallel like production load_maps
@@ -848,8 +848,7 @@ fn tooltip_crop_ocr_reads_item_name() {
     // The hover pipeline's title matcher resolves the read name to the
     // item path (when game data is available).
     if let Some(dir) = data_dir() {
-        if let Some(db) = hunger_overlay_native::db::Database::load_from_file(&dir.join("db.json"))
-        {
+        if let Some(db) = hunger_overlay_native::db::Database::load_from_dir(&dir) {
             let titles: Vec<(String, String)> = db
                 .records
                 .iter()
@@ -913,7 +912,7 @@ fn weapon_tooltip_cell_anchored_crop_resolves_short_sword() {
         }
     };
     let _ = fs::remove_file(&path);
-    let Some(db) = hunger_overlay_native::db::Database::load_from_file(&dir.join("db.json")) else {
+    let Some(db) = hunger_overlay_native::db::Database::load_from_dir(&dir) else {
         return;
     };
     let titles: Vec<(String, String)> = db

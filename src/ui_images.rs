@@ -13,7 +13,7 @@ use egui::{
     Color32, Rect, TextureFilter, TextureHandle, TextureId, TextureOptions, TextureWrapMode,
 };
 
-use crate::image_path::image_file;
+use crate::image_path::resolve_image_file;
 
 type ThumbnailJob = (String, PathBuf, u32, bool);
 type ThumbnailResult = (String, Option<(Vec<u8>, u32, u32, (f32, f32))>);
@@ -112,7 +112,7 @@ impl UiImages {
         site_path: &str,
         max_size: u32,
     ) -> Option<TextureId> {
-        let file = image_file(&data_dir.join("images"), site_path);
+        let file = resolve_image_file(data_dir, site_path);
         // The data dir is part of the key: after a game-data
         // download switches folders, same-path images must not
         // keep serving the previous folder's textures.
@@ -135,7 +135,7 @@ impl UiImages {
         site_path: &str,
         max_size: u32,
     ) -> Option<TextureId> {
-        let file = image_file(&data_dir.join("images"), site_path);
+        let file = resolve_image_file(data_dir, site_path);
         self.get_file(
             ctx,
             &file,

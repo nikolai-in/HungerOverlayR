@@ -219,9 +219,8 @@ impl CaptureService {
             }
         };
 
-        let db_path = self.data_dir.join("db.json");
-        let Some(db) = Database::load_from_file(&db_path) else {
-            self.status.message = "No quest data yet: data/db.json is missing.".to_string();
+        let Some(db) = Database::load_from_dir(&self.data_dir) else {
+            self.status.message = "No quest data yet: no game data in the data folder.".to_string();
             return JournalSyncResult {
                 ok: false,
                 message: self.status.message.clone(),

@@ -73,7 +73,7 @@ fn data_dir() -> PathBuf {
     }
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let sibling = manifest.join("..\\HungerOverlay\\data");
-    if sibling.join("db.json").exists() {
+    if hunger_overlay_native::db::has_game_data(&sibling) {
         return sibling;
     }
     manifest.join("data")
@@ -177,8 +177,8 @@ fn median(v: &[f64]) -> f64 {
 
 fn load_prepared_maps(data_dir: &Path) -> BTreeMap<String, PreparedMap> {
     let raw = data_dir.join("maps\\raw");
-    let db = data_dir.join("db.json");
-    let data = hunger_overlay_native::quest_markers::load_quest_markers(&raw, &db)
+    let db = hunger_overlay_native::db::Database::load_from_dir(data_dir);
+    let data = hunger_overlay_native::quest_markers::load_quest_markers(&raw, data_dir, db.as_ref())
         .expect("quest marker data");
     let images = data_dir.join("images");
     let mut out = BTreeMap::new();
