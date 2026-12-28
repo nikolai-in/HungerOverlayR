@@ -142,6 +142,28 @@ impl App {
                     self.prefs.show_item_prices = show_prices;
                     self.marker_style_changed();
                 }
+                // Price text size slider (+ reset), independent
+                // of the badge text size.
+                let mut pscale = self.prefs.price_text_scale.clamp(0.6, 2.0);
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    changed = ui
+                        .add(
+                            egui::Slider::new(&mut pscale, 0.6..=2.0)
+                                .text("Price text size")
+                                .custom_formatter(|v, _| format!("{v:.2}")),
+                        )
+                        .changed();
+                    let before = pscale;
+                    egui::reset_button_with(ui, &mut pscale, "Reset", 1.0);
+                    if pscale != before {
+                        changed = true;
+                    }
+                });
+                if changed {
+                    self.prefs.price_text_scale = snap_to(pscale, 0.05);
+                    self.marker_style_changed();
+                }
                 let current = PriceAnchor::from_pref(&self.prefs.price_anchor);
                 let mut picked = None;
                 ui.label("Price position");
@@ -245,7 +267,8 @@ impl App {
                     ui,
                     "Drag the badge chip or the price to fine-place it \
                      (offset from its anchor, clamped inside the cell). \
-                     Drag the chip's corner handle to scale. \
+                     Drag the chip's or the price's corner handle to scale \
+                     badges/prices individually. \
                      Double-click the chip or price to reset its offset.",
                 );
                 if !self.prefs.in_game_markers {
@@ -572,22 +595,32 @@ impl App {
             }
         }
 
+        // Price scale handle at the price pill's bottom-right
+        // corner (scales prices independently of badges).
+        if let Some(pill) = pill_rect {
+            let phandle = Rect::from_center_size(pill.max, Vec2::splat(16.0 * fs));
+            draw_scale_handle(&painter, phandle, fs);
+            let presp = ui.interact(
+                phandle,
+                ui.auto_id_with("marker-mock-price-scale"),
+                Sense::click_and_drag(),
+            );
+            presp.clone().on_hover_cursor(egui::CursorIcon::ResizeSouthEast);
+            if presp.dragged() {
+                let d = presp.drag_delta();
+                self.prefs.price_text_scale =
+                    (self.prefs.price_text_scale + (d.x + d.y) * 0.004).clamp(0.6, 2.0);
+                self.live_badges_dirty = true;
+            }
+            if presp.drag_stopped() {
+                self.prefs.price_text_scale = snap_to(self.prefs.price_text_scale, 0.05);
+                self.save_prefs();
+            }
+        }
+
         // Scale handle at the chip's bottom-right corner.
         let handle = Rect::from_center_size(chip_rect.max, Vec2::splat(16.0 * fs));
-        painter.rect_filled(handle, CornerRadius::same(radius(fs, 3.0)), c32(GOLD));
-        painter.rect_stroke(
-            handle,
-            CornerRadius::same(radius(fs, 3.0)),
-            Stroke::new(1.0, c32([0.08, 0.08, 0.08, 1.0])),
-            egui::StrokeKind::Inside,
-        );
-        painter.line_segment(
-            [
-                handle.min + Vec2::new(3.0 * fs, 13.0 * fs),
-                handle.min + Vec2::new(13.0 * fs, 3.0 * fs),
-            ],
-            Stroke::new(1.5, c32([0.08, 0.08, 0.08, 1.0])),
-        );
+        draw_scale_handle(&painter, handle, fs);
         let handle_resp = ui.interact(
             handle,
             ui.auto_id_with("marker-mock-scale"),
@@ -609,12 +642,13 @@ impl App {
         text_disabled(
             ui,
             format!(
-                "Badge offset {:.2}, {:.2} · Price offset {:.2}, {:.2} · Scale {:.2}",
+                "Badge offset {:.2}, {:.2} · Price offset {:.2}, {:.2} · Badge scale {:.2} · Price scale {:.2}",
                 self.prefs.badge_offset[0],
                 self.prefs.badge_offset[1],
                 self.prefs.price_offset[0],
                 self.prefs.price_offset[1],
                 self.prefs.badge_text_scale,
+                self.prefs.price_text_scale,
             ),
         );
         if small_btn(ui, "Reset offsets").clicked() {
@@ -623,6 +657,24 @@ impl App {
             self.marker_style_changed();
         }
     }
+}
+
+/// Gold corner scale handle (drag diagonally to scale).
+fn draw_scale_handle(painter: &egui::Painter, handle: Rect, fs: f32) {
+    painter.rect_filled(handle, CornerRadius::same(radius(fs, 3.0)), c32(GOLD));
+    painter.rect_stroke(
+        handle,
+        CornerRadius::same(radius(fs, 3.0)),
+        Stroke::new(1.0, c32([0.08, 0.08, 0.08, 1.0])),
+        egui::StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [
+            handle.min + Vec2::new(3.0 * fs, 13.0 * fs),
+            handle.min + Vec2::new(13.0 * fs, 3.0 * fs),
+        ],
+        Stroke::new(1.5, c32([0.08, 0.08, 0.08, 1.0])),
+    );
 }
 
 /// New clamped fine offset after dragging an element by `delta`
@@ -719,8 +771,16 @@ fn draw_preview_badge(
 ) -> (Rect, Option<Rect>) {
     let scale = style.text_scale.clamp(0.6, 2.0);
     let font = FontId::new(13.0 * fs * scale, FontFamily::Proportional);
+    let price_font = FontId::new(
+        13.0 * fs * style.price_scale.clamp(0.6, 2.0),
+        FontFamily::Proportional,
+    );
     let text_h = painter
         .layout_no_wrap("Ag".to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .y;
+    let price_text_h = painter
+        .layout_no_wrap("Ag".to_string(), price_font.clone(), Color32::WHITE)
         .size()
         .y;
     let (x, y) = (cell.min.x, cell.min.y);
@@ -789,7 +849,7 @@ fn draw_preview_badge(
             .iter()
             .map(|(amount, coin)| {
                 painter
-                    .layout_no_wrap(format!("{amount}{coin}"), font.clone(), Color32::WHITE)
+                    .layout_no_wrap(format!("{amount}{coin}"), price_font.clone(), Color32::WHITE)
                     .size()
                     .x
             })
@@ -797,7 +857,7 @@ fn draw_preview_badge(
             + 3.0 * parts.len().saturating_sub(1) as f32;
         if w > 0.0 {
             let pill_w = w + 10.0;
-            let pill_h = text_h + 4.0;
+            let pill_h = price_text_h + 4.0;
             let (pill_x, pill_y) = match style.price_anchor {
                 PriceAnchor::TopCenter => (x + (cell_w - pill_w) / 2.0, y + 1.0),
                 PriceAnchor::TopLeft => (x + 1.0, y + 1.0),
@@ -832,7 +892,7 @@ fn draw_preview_badge(
             for (amount, coin) in parts {
                 let token = format!("{amount}{coin}");
                 let tw = painter
-                    .layout_no_wrap(token.clone(), font.clone(), Color32::WHITE)
+                    .layout_no_wrap(token.clone(), price_font.clone(), Color32::WHITE)
                     .size()
                     .x;
                 let color = mono.unwrap_or_else(|| {
@@ -847,14 +907,14 @@ fn draw_preview_badge(
                     Pos2::new(tx + 1.0, pill_y + 3.0),
                     Align2::LEFT_TOP,
                     &token,
-                    font.clone(),
+                    price_font.clone(),
                     c32([0.0, 0.0, 0.0, 0.7]),
                 );
                 painter.text(
                     Pos2::new(tx, pill_y + 2.0),
                     Align2::LEFT_TOP,
                     &token,
-                    font.clone(),
+                    price_font.clone(),
                     color,
                 );
                 tx += tw + 3.0;

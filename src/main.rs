@@ -1271,6 +1271,12 @@ fn draw_markers_on(
         base_font.size * style.text_scale.clamp(0.6, 2.0),
         base_font.family.clone(),
     );
+    // Prices scale independently of badge text.
+    let price_font = FontId::new(
+        base_font.size * style.price_scale.clamp(0.6, 2.0),
+        base_font.family.clone(),
+    );
+    let price_text_h = marker_text_size(painter, "Ag", &price_font).y;
     let price_override = price_color_override(style);
 
     // Slim badge chip only as wide as the quest text, anchored
@@ -1342,10 +1348,10 @@ fn draw_markers_on(
             );
         }
         if let Some(price) = &badge.price {
-            let w = price_digits_width(painter, &font, price);
+            let w = price_digits_width(painter, &price_font, price);
             if w > 0.0 {
                 let pill_w = w + 10.0;
-                let pill_h = text_h + 4.0;
+                let pill_h = price_text_h + 4.0;
                 let (pill_x, pill_y) = match style.price_anchor {
                     hunger_overlay_native::markers::PriceAnchor::TopCenter => {
                         (x + (cell_w - pill_w) / 2.0, y + 1.0)
@@ -1382,7 +1388,7 @@ fn draw_markers_on(
                 }
                 draw_price_digits(
                     painter,
-                    &font,
+                    &price_font,
                     pill_x + 5.0,
                     pill_y + 2.0,
                     price,

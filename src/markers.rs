@@ -168,9 +168,13 @@ fn default_badge_colors() -> [[f32; 3]; 5] {
 /// The `Default` is the original fixed look.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BadgeStyle {
-    /// Badge/price text size multiplier (0.6..2.0).
+    /// Badge text size multiplier (0.6..2.0).
     #[serde(default = "default_one")]
     pub text_scale: f32,
+    /// Price text size multiplier (0.6..2.0), independent of
+    /// `text_scale`.
+    #[serde(default = "default_one")]
+    pub price_scale: f32,
     #[serde(default)]
     pub anchor: BadgeAnchor,
     #[serde(default)]
@@ -204,6 +208,7 @@ impl Default for BadgeStyle {
     fn default() -> Self {
         Self {
             text_scale: 1.0,
+            price_scale: 1.0,
             anchor: BadgeAnchor::default(),
             price_anchor: PriceAnchor::default(),
             prefixes: true,

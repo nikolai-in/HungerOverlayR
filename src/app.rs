@@ -527,6 +527,8 @@ struct NativePrefs {
     /// the built-in palette).
     #[serde(default = "default_one_f32")]
     badge_text_scale: f32,
+    #[serde(default = "default_one_f32")]
+    price_text_scale: f32,
     #[serde(default)]
     badge_anchor: String,
     #[serde(default)]
@@ -693,6 +695,7 @@ impl Default for NativePrefs {
             marker_size: 1.0,
             marker_opacity: 1.0,
             badge_text_scale: 1.0,
+            price_text_scale: 1.0,
             badge_anchor: String::new(),
             price_anchor: String::new(),
             badge_prefixes: true,
@@ -1860,6 +1863,7 @@ impl App {
         use crate::markers::{BadgeAnchor, BadgeStyle, PriceAnchor};
         let mut style = BadgeStyle {
             text_scale: self.prefs.badge_text_scale.clamp(0.6, 2.0),
+            price_scale: self.prefs.price_text_scale.clamp(0.6, 2.0),
             anchor: BadgeAnchor::from_pref(&self.prefs.badge_anchor),
             price_anchor: PriceAnchor::from_pref(&self.prefs.price_anchor),
             prefixes: self.prefs.badge_prefixes,
@@ -2267,6 +2271,7 @@ impl App {
             }
             ConfirmAction::ResetMarkerStyle => {
                 self.prefs.badge_text_scale = 1.0;
+                self.prefs.price_text_scale = 1.0;
                 self.prefs.badge_anchor = String::new();
                 self.prefs.price_anchor = String::new();
                 self.prefs.badge_prefixes = true;
