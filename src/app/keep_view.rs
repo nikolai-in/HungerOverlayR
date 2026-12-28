@@ -14,7 +14,7 @@ const QUESTS_MIN: f32 = 160.0;
 
 impl App {
     pub(super) fn keep_items(&mut self, ui: &mut Ui, images: &mut UiImages) {
-        self.character_picker(ui);
+        self.character_picker(ui, images);
         let Some(db) = self.db.clone() else {
             text_disabled(ui, "Game data is unavailable.");
             return;

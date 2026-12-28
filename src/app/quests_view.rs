@@ -4,7 +4,7 @@ use super::*;
 
 impl App {
     pub(super) fn quests(&mut self, ui: &mut Ui, images: &mut UiImages) {
-        self.character_picker(ui);
+        self.character_picker(ui, images);
         let syncing = matches!(
             *self
                 .journal_sync_state

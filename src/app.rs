@@ -2031,6 +2031,17 @@ impl App {
             == Some(0)
     }
 
+    /// Character record (portrait/image) for a progress character key
+    /// (`"eva"`, `"hugo"`, …); `None` for the local `"me"` pseudo-
+    /// character, which has no roster entry.
+    fn character_record(&self, name: &str) -> Option<&Record> {
+        self.db.as_ref().and_then(|db| {
+            db.records
+                .iter()
+                .find(|r| r.section == "characters" && r.id.eq_ignore_ascii_case(name))
+        })
+    }
+
     pub fn set_game_window_found(&mut self, found: bool) {
         self.game_window_found = found;
     }

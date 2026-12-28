@@ -411,7 +411,7 @@ impl App {
                             .inner_margin(Margin::ZERO),
                     )
                     .show(ui, |ui| {
-                        self.rail_contents(ui, fs);
+                        self.rail_contents(ui, images, fs);
                     });
                 egui::Panel::top("topbar")
                     .exact_size(52.0 * fs)
@@ -627,7 +627,7 @@ impl App {
         }
     }
 
-    fn rail_contents(&mut self, ui: &mut Ui, fs: f32) {
+    fn rail_contents(&mut self, ui: &mut Ui, images: &mut UiImages, fs: f32) {
         let collapsed = self.prefs.rail_collapsed;
         let rail_w = if collapsed { 72.0 } else { 216.0 } * fs;
         // (Rail background is the left panel's frame fill.)
@@ -704,20 +704,59 @@ impl App {
         let footer_h = (if collapsed { 156.0 } else { 104.0 }) * fs;
         let spare = (child.available_height() - footer_h).max(0.0);
         child.add_space(spare);
-        self.rail_footer(child, fs, collapsed);
+        self.rail_footer(child, images, fs, collapsed);
     }
 
-    fn rail_footer(&mut self, ui: &mut Ui, fs: f32, collapsed: bool) {
+    fn rail_footer(&mut self, ui: &mut Ui, images: &mut UiImages, fs: f32, collapsed: bool) {
         // Indent the footer like the nav rows (12px expanded,
         // centered 36px card when collapsed).
         let indent = if collapsed { 18.0 } else { 12.0 } * fs;
         ui.horizontal(|ui| {
             ui.add_space(indent);
-            ui.vertical(|ui| self.rail_footer_inner(ui, fs, collapsed));
+            ui.vertical(|ui| self.rail_footer_inner(ui, images, fs, collapsed));
         });
     }
 
-    fn rail_footer_inner(&mut self, ui: &mut Ui, fs: f32, collapsed: bool) {
+    /// Paint the character's portrait fitted into `rect` (centred,
+    /// aspect-preserved). On hover, swaps to the dead variant
+    /// (`T_UI_Portrait_<Name>_Dead.png`) when the data has one.
+    /// Returns false when no texture is available (caller falls
+    /// back to the initial-letter avatar).
+    pub(super) fn character_portrait(
+        &mut self,
+        ui: &mut Ui,
+        images: &mut UiImages,
+        name: &str,
+        rect: Rect,
+        hovered: bool,
+    ) -> bool {
+        let Some(record) = self.character_record(name) else {
+            return false;
+        };
+        let Some(image) = record.image.clone() else {
+            return false;
+        };
+        let ctx = ui.ctx().clone();
+        let dead = if hovered {
+            crate::image_path::dead_variant_path(&image)
+        } else {
+            None
+        };
+        let tex = dead
+            .as_deref()
+            .and_then(|d| images.get(&ctx, &self.data_dir, d, 128))
+            .or_else(|| images.get(&ctx, &self.data_dir, &image, 128));
+        let Some(tex) = tex else { return false };
+        let Some(size) = images.size_of(tex) else {
+            return false;
+        };
+        let dest = crate::ui_images::fitted_rect(size, rect);
+        ui.painter()
+            .image(tex, dest, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        true
+    }
+
+    fn rail_footer_inner(&mut self, ui: &mut Ui, images: &mut UiImages, fs: f32, collapsed: bool) {
         // Collapse toggle above the character card (normal
         // boxed button with the panel icon). Hide/exit live in
         // the top bar's window buttons (minimize/close).
@@ -768,30 +807,39 @@ impl App {
             rect.center().y,
         );
         painter.circle_filled(avatar_c, 13.0 * fs, c32(PILL_BG));
-        let initial = self
-            .prefs
-            .character
-            .as_deref()
-            .unwrap_or(progress::LOCAL_CHARACTER)
-            .chars()
-            .next()
-            .unwrap_or('h')
-            .to_string()
-            .to_uppercase();
-        painter.text(
-            avatar_c,
-            Align2::CENTER_CENTER,
-            initial.as_str(),
-            FontId::new(13.0 * fs, FontFamily::Proportional),
-            c32(GOLD),
-        );
-        let card_clicked = card_resp.clicked();
-        card_resp.on_hover_text("Switch character");
         let name = self
             .prefs
             .character
             .clone()
             .unwrap_or_else(|| progress::LOCAL_CHARACTER.to_string());
+        // Portrait (dead variant while the card is hovered) over the
+        // initial-letter avatar, which remains as the fallback while
+        // the texture loads or when the data has no portrait.
+        let avatar_rect = Rect::from_center_size(avatar_c, Vec2::splat(26.0 * fs));
+        let drew_portrait = self.character_portrait(
+            ui,
+            images,
+            &name,
+            avatar_rect,
+            card_resp.hovered(),
+        );
+        if !drew_portrait {
+            let initial = name
+                .chars()
+                .next()
+                .unwrap_or('h')
+                .to_string()
+                .to_uppercase();
+            painter.text(
+                avatar_c,
+                Align2::CENTER_CENTER,
+                initial.as_str(),
+                FontId::new(13.0 * fs, FontFamily::Proportional),
+                c32(GOLD),
+            );
+        }
+        let card_clicked = card_resp.clicked();
+        card_resp.on_hover_text("Switch character");
         let display_name = title_case(&name);
         let done_count = self
             .progress

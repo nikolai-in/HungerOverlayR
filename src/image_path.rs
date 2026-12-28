@@ -26,6 +26,21 @@ pub fn image_file(images_dir: &Path, site_path: &str) -> PathBuf {
     images_dir.join(hex)
 }
 
+/// Dead-variant portrait path for a `T_UI_Portrait_<Name>.png` image
+/// (`..._Dead.png` inserted before the extension), for hover swaps in
+/// character selection. `None` for non-portrait images (e.g. legacy
+/// `/media/characters/<Name>_Cosmetic_...__full.webp` art, which has
+/// no dead variant) and for paths already dead.
+pub fn dead_variant_path(image: &str) -> Option<String> {
+    let stem_end = image.find(".png")?;
+    let stem = &image[..stem_end];
+    let file = stem.rsplit('/').next().unwrap_or(stem);
+    if !file.starts_with("T_UI_Portrait_") || file.ends_with("_Dead") {
+        return None;
+    }
+    Some(format!("{stem}_Dead{}", &image[stem_end..]))
+}
+
 /// Resolve an image reference to a local file under `data_dir`:
 /// 1. a literal relative path (`icons/T_UI_Item_Flour.png`,
 ///    `maps-img/Map01.png`) when it exists — the HungerMine layout;
@@ -57,6 +72,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dead_variant_only_for_portrait_pngs() {
+        assert_eq!(
+            dead_variant_path("icons/T_UI_Portrait_Hugo.png").as_deref(),
+            Some("icons/T_UI_Portrait_Hugo_Dead.png")
+        );
+        assert_eq!(
+            dead_variant_path("/media/T_UI_Portrait_Eva.png?v=1").as_deref(),
+            Some("/media/T_UI_Portrait_Eva_Dead.png?v=1")
+        );
+        assert_eq!(dead_variant_path("icons/T_UI_Portrait_Hugo_Dead.png"), None);
+        assert_eq!(
+            dead_variant_path("/media/characters/Eva_Cosmetic_01a__full.webp"),
+            None
+        );
+        assert_eq!(dead_variant_path("icons/T_UI_Item_Flour.png"), None);
+    }
+
     fn hashes_clean_site_path_and_preserves_extension() {
         let p = image_file(
             Path::new("data/images"),

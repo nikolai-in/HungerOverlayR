@@ -227,7 +227,7 @@ impl App {
                                 "quickmap" => self.settings_quickmap(ui),
                                 "markers" => self.settings_markers(ui, images),
                                 "gamedata" => {
-                                    self.settings_gamedata(ui);
+                                    self.settings_gamedata(ui, images);
                                     ui.separator();
                                     text_colored(ui, [0.89, 0.714, 0.333, 1.0], "Game window");
                                     self.settings_gamewindow(ui);
@@ -511,14 +511,14 @@ impl App {
         }
     }
 
-    fn settings_gamedata(&mut self, ui: &mut Ui) {
+    fn settings_gamedata(&mut self, ui: &mut Ui, images: &mut UiImages) {
         text_disabled(ui, format!("Data folder: {}", self.data_dir.display()));
         if let Some(generated) = self.db.as_ref().and_then(|d| d.generated_at.as_deref()) {
             let date = generated.split('T').next().unwrap_or(generated);
             text_disabled(ui, format!("Game data dated {date}"));
         }
         ui.label("Character");
-        self.character_picker(ui);
+        self.character_picker(ui, images);
         if self.db.is_none() {
             text_colored(
                 ui,
@@ -816,7 +816,7 @@ impl App {
         }
     }
 
-    pub(super) fn character_picker(&mut self, ui: &mut Ui) {
+    pub(super) fn character_picker(&mut self, ui: &mut Ui, images: &mut UiImages) {
         // Single-pane mode carries character identity in the
         // rail card (click to switch); the picker would duplicate it.
         if self.suppress_picker {
@@ -831,6 +831,29 @@ impl App {
             .unwrap_or(progress::LOCAL_CHARACTER)
             .to_string();
         let mut picked = None;
+        ui.horizontal(|ui| {
+            // Selected character's portrait (dead variant on hover).
+            let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+            let size = 40.0 * fs;
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+            let drew = self.character_portrait(ui, images, &current, rect, resp.hovered());
+            if !drew {
+                let initial = current
+                    .chars()
+                    .next()
+                    .unwrap_or('h')
+                    .to_string()
+                    .to_uppercase();
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    initial.as_str(),
+                    egui::FontId::new(16.0 * fs, egui::FontFamily::Proportional),
+                    c32([0.89, 0.714, 0.333, 1.0]),
+                );
+            }
+            ui.add_space(6.0 * fs);
         egui::ComboBox::from_id_salt("character")
             .selected_text(current.clone())
             .width(ui.available_width().max(60.0))
@@ -853,6 +876,7 @@ impl App {
                     }
                 }
             });
+        });
         if let Some(name) = picked {
             self.prefs.character = Some(name);
             self.live_badges_dirty = true;
