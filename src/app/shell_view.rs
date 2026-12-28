@@ -385,12 +385,7 @@ impl App {
                                 sw: 0,
                                 se: 0,
                             })
-                            .inner_margin(Margin {
-                                left: 0,
-                                right: 0,
-                                top: 0,
-                                bottom: (10.0 * fs) as i8,
-                            }),
+                            .inner_margin(Margin::ZERO),
                     )
                     .show(ui, |ui| {
                         self.topbar(ui, clamped_pos);
@@ -909,15 +904,33 @@ impl App {
             // windows had vscroll for the same reason).
             ViewKind::Quests => self.quests_single(ui, images),
             ViewKind::Keep => {
+                let fs = self.prefs.font_scale.clamp(0.75, 1.75);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| ui.vertical(|ui| self.keep_items(ui, images)));
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.add_space(10.0 * fs);
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0 * fs);
+                                self.keep_items(ui, images);
+                            });
+                        })
+                    });
             }
             ViewKind::Map => self.map_single(ui, images, egui_state, approx_outer),
             ViewKind::Teach => {
+                let fs = self.prefs.font_scale.clamp(0.75, 1.75);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| ui.vertical(|ui| self.teach(ui, images)));
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.add_space(10.0 * fs);
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0 * fs);
+                                self.teach(ui, images);
+                            });
+                        })
+                    });
             }
             ViewKind::Settings | ViewKind::Debug => self.settings_single(ui, images),
             _ => self.search_single(ui, images),
@@ -941,7 +954,7 @@ impl App {
             .resizable(true)
             .frame(Frame::new().inner_margin(Margin {
                 left: (10.0 * fs) as i8,
-                right: 0,
+                right: (10.0 * fs) as i8,
                 top: 0,
                 bottom: 0,
             }))
@@ -1000,7 +1013,10 @@ impl App {
                                 let r = &db.records[*index];
                                 let selected = self.search_state.selected == Some(*index);
                                 let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(res_w - 16.0 * fs, 64.0 * fs),
+                                    Vec2::new(
+                                        (ui.available_width() - 6.0 * fs).max(60.0),
+                                        64.0 * fs,
+                                    ),
                                     Sense::click(),
                                 );
                                 let painter = ui.painter().clone();
@@ -1068,7 +1084,12 @@ impl App {
                     }
             });
         egui::CentralPanel::default()
-            .frame(Frame::NONE)
+            .frame(Frame::new().inner_margin(Margin {
+                left: (10.0 * fs) as i8,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            }))
             .show(ui, |ui| {
                 self.detail_column(ui, images, "Select a result to see its details here.");
             });
@@ -1121,7 +1142,7 @@ impl App {
             .resizable(true)
             .frame(Frame::new().inner_margin(Margin {
                 left: (10.0 * fs) as i8,
-                right: 0,
+                right: (10.0 * fs) as i8,
                 top: 0,
                 bottom: 0,
             }))
@@ -1129,11 +1150,19 @@ impl App {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.vertical(|ui| self.quests(ui, images));
+                                ui.vertical(|ui| {
+                                    ui.add_space(10.0 * fs);
+                                    self.quests(ui, images);
+                                });
                             });
             });
         egui::CentralPanel::default()
-            .frame(Frame::NONE)
+            .frame(Frame::new().inner_margin(Margin {
+                left: (10.0 * fs) as i8,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            }))
             .show(ui, |ui| {
                 self.detail_column(ui, images, "Select a quest to see its details here.");
             });

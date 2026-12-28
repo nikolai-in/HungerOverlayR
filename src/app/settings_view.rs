@@ -112,7 +112,7 @@ impl App {
             .frame(
                 Frame::new().inner_margin(Margin {
                     left: (10.0 * fs) as i8,
-                    right: 0,
+                    right: (10.0 * fs) as i8,
                     top: 0,
                     bottom: 0,
                 }),
@@ -137,7 +137,7 @@ impl App {
             });
         egui::CentralPanel::default()
             .frame(Frame::new().inner_margin(Margin {
-                left: 0,
+                left: (10.0 * fs) as i8,
                 right: 0,
                 top: (10.0 * fs) as i8,
                 bottom: 0,
