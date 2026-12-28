@@ -101,6 +101,55 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Hover-OCR pending suggestions: one-click accept
+                // teaches the inbox crop as the suggested item and
+                // reloads the matcher; Dismiss drops the suggestion
+                // (the crop stays in the inbox for manual naming).
+                let pending_suggestions = self.learn.pending_suggestions();
+                if !pending_suggestions.is_empty() {
+                    text_colored(
+                        ui,
+                        self.theme().heading,
+                        format!("Pending suggestions ({})", pending_suggestions.len()),
+                    );
+                    for (file, suggested) in &pending_suggestions {
+                        ui.horizontal(|ui| {
+                            let path = self.learn.dirs.inbox.join(file);
+                            let key = format!("{}#96", path.display());
+                            match images.get_file(&ctx, &path, 96, &key, false) {
+                                Some(tex) => {
+                                    image_sized(ui, tex, [48.0, 48.0]);
+                                }
+                                None => {
+                                    ui.allocate_space(Vec2::splat(48.0));
+                                }
+                            }
+                            let title = match &self.db {
+                                Some(db) => db
+                                    .by_path
+                                    .get(suggested)
+                                    .map(|&idx| db.records[idx].title.clone())
+                                    .unwrap_or_else(|| suggested.clone()),
+                                None => suggested.clone(),
+                            };
+                            ui.label(format!("Suggested: {title}"));
+                            if small_btn(ui, format!("Accept##sugg-{file}")).clicked() {
+                                if self.learn.label(file, suggested).is_ok() {
+                                    self.live.reload_index();
+                                }
+                                if self.teach_state.selected_file.as_deref()
+                                    == Some(file.as_str())
+                                {
+                                    self.teach_state.selected_file = None;
+                                }
+                            }
+                            if small_btn(ui, format!("Dismiss##sugg-{file}")).clicked() {
+                                self.learn.deny_suggestion(file);
+                            }
+                        });
+                    }
+                    ui.separator();
+                }
                 text_colored(
                     ui,
                     self.theme().heading,
@@ -126,26 +175,8 @@ impl App {
                         }
                         let age_resp = ui.label(Self::inbox_age_label(file));
                         age_resp.on_hover_text(file.as_str());
-                        // Hover-OCR suggestion: one-click confirmation.
-                        if let Some(suggested) = self.learn.suggestion(file) {
-                            let title = match &self.db {
-                                Some(db) => db
-                                    .by_path
-                                    .get(&suggested)
-                                    .map(|&idx| db.records[idx].title.clone())
-                                    .unwrap_or_else(|| suggested.clone()),
-                                None => suggested.clone(),
-                            };
-                            text_disabled(ui, format!("Suggested: {title}"));
-                            if small_btn(ui, "Confirm").clicked() {
-                                if self.learn.label(file, &suggested).is_ok() {
-                                    self.live.reload_index();
-                                }
-                                if self.teach_state.selected_file.as_deref() == Some(file.as_str())
-                                {
-                                    self.teach_state.selected_file = None;
-                                }
-                            }
+                        if self.learn.suggestion(file).is_some() {
+                            text_disabled(ui, "has a pending suggestion (above)");
                         }
                         let selected =
                             self.teach_state.selected_file.as_deref() == Some(file.as_str());

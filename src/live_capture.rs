@@ -29,7 +29,7 @@ use crate::{
     },
 };
 
-mod hover_teach;
+pub mod hover_teach;
 mod marker_images;
 mod supervisor;
 mod video;

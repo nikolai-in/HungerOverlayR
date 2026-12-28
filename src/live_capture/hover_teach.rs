@@ -19,16 +19,16 @@ pub(crate) const PENDING_TTL: Duration = Duration::from_secs(600);
 /// exact reads label it, weaker reads attach it as a suggestion.
 /// The highlighted crop itself is never taught directly — its
 /// fingerprint stops matching once the highlight goes away.
-#[derive(Clone)]
-pub(crate) struct PendingTeach {
-    pub(crate) path: String,
-    pub(crate) fingerprint: Fingerprint,
-    pub(crate) exact: bool,
-    pub(crate) at: Instant,
+#[derive(Clone, Debug)]
+pub struct PendingTeach {
+    pub path: String,
+    pub fingerprint: Fingerprint,
+    pub exact: bool,
+    pub at: Instant,
 }
 
 impl PendingTeach {
-    pub(crate) fn matches(&self, fp: &Fingerprint) -> bool {
+    pub fn matches(&self, fp: &Fingerprint) -> bool {
         score(&fp.vec, &self.fingerprint.vec, &self.fingerprint.w) >= HOVER_MATCH
             || score(&self.fingerprint.vec, &fp.vec, &fp.w) >= HOVER_MATCH
     }
@@ -46,7 +46,7 @@ impl PendingTeach {
 /// crop matching a pending hover read is named immediately (labelled
 /// for exact reads, suggested otherwise). Returns item paths that were
 /// auto-taught, so the caller can reload the matcher index.
-pub(crate) fn collect_unknowns(
+pub fn collect_unknowns(
     learn: &mut LearnStore,
     seen: &mut HashMap<String, u8>,
     pending: &mut Vec<PendingTeach>,
@@ -437,13 +437,52 @@ pub(crate) fn maybe_hover_ocr_teach(
     frame: &Arc<OwnedFrame>,
     cells: &[RecognisedCell],
 ) {
-    if last_ocr.is_some_and(|t| t.elapsed() < Duration::from_millis(800)) {
-        return;
-    }
     let Some(window) = game_window else { return };
-    let Some((cx, cy)) = cursor_in_game_frame(window, frame.width, frame.height) else {
+    let Some(cursor) = cursor_in_game_frame(window, frame.width, frame.height) else {
         return;
     };
+    hover_ocr_teach_at_cursor(
+        learn,
+        attempted,
+        last_ocr,
+        reads,
+        pending,
+        item_titles,
+        index,
+        recogniser,
+        data_dir,
+        cursor,
+        Instant::now(),
+        frame,
+        cells,
+    );
+}
+
+/// Core of `maybe_hover_ocr_teach` with the cursor position and clock
+/// supplied by the caller, so replay/test harnesses can drive the
+/// same pipeline over recorded frames with a synthetic cursor.
+/// `cursor` is in frame pixels; `now` is the (possibly simulated)
+/// current instant used for throttles and pending-read expiry.
+#[allow(clippy::too_many_arguments)]
+pub fn hover_ocr_teach_at_cursor(
+    learn: &mut LearnStore,
+    attempted: &mut HashMap<String, Instant>,
+    last_ocr: &mut Option<Instant>,
+    reads: &mut HashMap<String, (String, Instant)>,
+    pending: &mut Vec<PendingTeach>,
+    item_titles: &mut Option<Vec<(String, String)>>,
+    index: &mut Option<IconIndex>,
+    recogniser: &mut Option<Recogniser>,
+    data_dir: &Path,
+    cursor: (f32, f32),
+    now: Instant,
+    frame: &Arc<OwnedFrame>,
+    cells: &[RecognisedCell],
+) {
+    let (cx, cy) = cursor;
+    if last_ocr.is_some_and(|t| now.duration_since(t) < Duration::from_millis(800)) {
+        return;
+    }
     let Some(cell) = cells.iter().find(|c| {
         matches!(c.status, CellStatus::Unknown | CellStatus::Pending)
             && cx >= c.cell.x as f32
@@ -461,16 +500,16 @@ pub(crate) fn maybe_hover_ocr_teach(
     // when scanning a stash.)
     if attempted
         .get(&key)
-        .is_some_and(|t| t.elapsed() < Duration::from_millis(800))
+        .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(800))
     {
         return;
     }
-    attempted.insert(key.clone(), Instant::now());
+    attempted.insert(key.clone(), now);
     if attempted.len() > 2000 {
         attempted.clear();
     }
-    *last_ocr = Some(Instant::now());
-    pending.retain(|p| p.at.elapsed() < PENDING_TTL);
+    *last_ocr = Some(now);
+    pending.retain(|p| now.duration_since(p.at) < PENDING_TTL);
 
     // The held crop (highlighted variant) + its fingerprint. Dedup by
     // icon, not just cell key: the same item re-hovered elsewhere
@@ -529,9 +568,9 @@ pub(crate) fn maybe_hover_ocr_teach(
     // transient text must not teach). The next hover beat confirms.
     let confirmed = reads
         .get(&key)
-        .is_some_and(|(p, t)| *p == path && t.elapsed() < Duration::from_secs(15));
+        .is_some_and(|(p, t)| *p == path && now.duration_since(*t) < Duration::from_secs(15));
     if !confirmed {
-        reads.insert(key.clone(), (path, Instant::now()));
+        reads.insert(key.clone(), (path, now));
         return;
     }
     reads.remove(&key);
@@ -566,7 +605,7 @@ pub(crate) fn maybe_hover_ocr_teach(
                         path: path.clone(),
                         fingerprint: fp,
                         exact: score >= 0.99,
-                        at: Instant::now(),
+                        at: now,
                     });
                     if pending.len() > 32 {
                         pending.remove(0);

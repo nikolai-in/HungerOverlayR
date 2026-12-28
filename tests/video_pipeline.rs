@@ -19,18 +19,22 @@
 // `examples/perf_replay.rs` runs the same analyses standalone.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use hunger_overlay_native::{
     journal::{self, OcrLine},
     keep::MarkerKinds,
-    live_capture::{LiveBadgeConfig, LiveCapture},
+    live_capture::{
+        hover_teach::{collect_unknowns, hover_ocr_teach_at_cursor},
+        LiveBadgeConfig, LiveCapture, OwnedFrame,
+    },
     vision::{
         grid::find_cells,
         icon_index::{augment_learned, load_icon_index, IconIndex, LearnStore},
@@ -930,6 +934,198 @@ fn weapon_tooltip_cell_anchored_crop_resolves_short_sword() {
         Some("/items/short-sword"),
         "cell-anchored tooltip crop must resolve the hovered weapon"
     );
+}
+
+/// Auto-teach end to end on the Weapon Storage hover tour (t≈248):
+/// the Longsword cell is Unknown to the recogniser, its tooltip reads
+/// exact twice, the read parks as pending (no resting crop in the
+/// inbox yet), steady collection on a later resting frame (cursor
+/// gone) applies it, and after an index reload the same cell is
+/// recognised as the Longsword from its unhighlighted crop.
+#[cfg(windows)]
+#[test]
+fn hover_teach_pending_labels_resting_longsword() {
+    let Some(dir) = data_dir() else {
+        eprintln!("skipping: no game data dir (set HUNGER_OVERLAY_DATA)");
+        return;
+    };
+    let Some((video, ffmpeg)) = fixtures() else {
+        return;
+    };
+    // Isolated data dir: shipped index + titles, fresh LearnStore.
+    let tmp = std::env::temp_dir().join(format!(
+        "hunger-teach-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    for f in ["icon-index.json", "db.json", "items.json"] {
+        let src = dir.join(f);
+        if src.exists() {
+            fs::copy(&src, tmp.join(f)).unwrap();
+        }
+    }
+    let Some(mut index) = load_icon_index(&tmp) else {
+        eprintln!("skipping: no icon index in {}", tmp.display());
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    };
+    augment_learned(&mut index, &tmp);
+    let mut index_opt = Some(index);
+    let mut recogniser: Option<Recogniser> = None;
+    let mut learn = LearnStore::new(&tmp);
+    let mut item_titles: Option<Vec<(String, String)>> = None;
+    let mut attempted: HashMap<String, Instant> = HashMap::new();
+    let mut last_ocr: Option<Instant> = None;
+    let mut reads: HashMap<String, (String, Instant)> = HashMap::new();
+    let mut pending = Vec::new();
+
+    // Hover frames: at t=248 the cursor has just landed and the
+    // tooltip may not have rendered in the seek-extracted frame yet;
+    // by t=249 it reads Louisville. Either weapon parking as an exact
+    // pending teach proves the hover side.
+    let mut hover_cell = None;
+    for secs in [248u32, 249] {
+        let Some(png) = frame_png(&video, &ffmpeg, secs) else {
+            continue;
+        };
+        let (rgba, w, h) = load_rgba(&png);
+        let owned = Arc::new(OwnedFrame {
+            width: w as usize,
+            height: h as usize,
+            data: rgba.clone(),
+        });
+        let frame = Frame::new(&rgba, w as usize, h as usize);
+        recogniser = Some(Recogniser::new(600));
+        let result = recogniser
+            .as_mut()
+            .unwrap()
+            .recognise(&frame, index_opt.as_ref().unwrap(), true, true, None);
+        let Some(cell) = result.cells.iter().find(|c| {
+            c.cell.wide
+                && matches!(c.status, CellStatus::Unknown | CellStatus::Pending)
+                && c.cell.x <= 299
+                && 299 < c.cell.x + c.cell.w
+                && c.cell.y <= 246
+                && 246 < c.cell.y + c.cell.h
+        }) else {
+            continue;
+        };
+        hover_cell = Some(cell.cell);
+        let cursor = (
+            (cell.cell.x + cell.cell.w / 2) as f32,
+            (cell.cell.y + cell.cell.h / 2) as f32,
+        );
+        // Two confirmed hover reads (stability rule), >800ms apart.
+        for _ in 0..2 {
+            hover_ocr_teach_at_cursor(
+                &mut learn,
+                &mut attempted,
+                &mut last_ocr,
+                &mut reads,
+                &mut pending,
+                &mut item_titles,
+                &mut index_opt,
+                &mut recogniser,
+                &tmp,
+                cursor,
+                Instant::now(),
+                &owned,
+                &result.cells,
+            );
+            std::thread::sleep(Duration::from_millis(900));
+        }
+    }
+    let Some(hover_cell) = hover_cell else {
+        eprintln!("skipping: hovered wide weapon cell not Unknown at t=248/249");
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    };
+    let pending_paths: HashSet<String> = pending.iter().map(|p| p.path.clone()).collect();
+    assert!(
+        pending_paths.contains("/items/longsword")
+            || pending_paths.contains("/items/louisville"),
+        "exact hover reads must park a pending teach, got {pending:?}"
+    );
+    assert!(pending.iter().any(|p| p.exact));
+
+    // Resting frame (cursor moved away): steady collection applies
+    // the pending read to the unhighlighted resting crop.
+    let Some(rest_png) = frame_png(&video, &ffmpeg, 251) else {
+        eprintln!("skipping: no frame at t=251");
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    };
+    let (rest_rgba, rw, rh) = load_rgba(&rest_png);
+    let rest_owned = OwnedFrame {
+        width: rw as usize,
+        height: rh as usize,
+        data: rest_rgba.clone(),
+    };
+    let rest_frame = Frame::new(&rest_rgba, rw as usize, rh as usize);
+    let mut rest_recogniser = Recogniser::new(600);
+    let rest_result = rest_recogniser.recognise(
+        &rest_frame,
+        index_opt.as_ref().unwrap(),
+        true,
+        true,
+        None,
+    );
+    let rest_cell = rest_result
+        .cells
+        .iter()
+        .find(|c| {
+            c.cell.wide
+                && c.cell.x <= 299
+                && 299 < c.cell.x + c.cell.w
+                && c.cell.y <= 246
+                && 246 < c.cell.y + c.cell.h
+        })
+        .map(|c| c.cell)
+        .or(Some(hover_cell));
+    let mut seen: HashMap<String, u8> = HashMap::new();
+    let mut taught: Vec<String> = Vec::new();
+    for _ in 0..3 {
+        taught = collect_unknowns(
+            &mut learn,
+            &mut seen,
+            &mut pending,
+            None,
+            &rest_owned,
+            &rest_result.cells,
+        );
+    }
+    let applied: Vec<String> = taught
+        .iter()
+        .filter(|p| pending_paths.contains(*p))
+        .cloned()
+        .collect();
+    assert!(
+        !applied.is_empty(),
+        "steady resting collection must auto-label a parked pending read, taught={taught:?} pending={pending_paths:?}"
+    );
+
+    // Reload like the supervisor does, then the resting cell must
+    // recognise as the taught item without any hover.
+    let mut idx = load_icon_index(&tmp).expect("reload index");
+    augment_learned(&mut idx, &tmp);
+    let mut recogniser2 = Recogniser::new(600);
+    let after = recogniser2.recognise(&rest_frame, &idx, true, true, None);
+    let recognised = after.cells.iter().find(|c| {
+        rest_cell.is_some_and(|rc| c.cell.x == rc.x && c.cell.y == rc.y)
+            && matches!(c.status, CellStatus::Item | CellStatus::Shared)
+            && c.items
+                .first()
+                .is_some_and(|i| applied.contains(&i.path))
+    });
+    assert!(
+        recognised.is_some(),
+        "taught item {applied:?} must recognise resting after auto-teach"
+    );
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 /// Heavy: sequential item tracking over the settled-browsing (10-30s) and

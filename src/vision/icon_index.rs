@@ -280,6 +280,28 @@ impl LearnStore {
         }
     }
 
+    /// Dismiss a hover-OCR suggestion without labelling the crop
+    /// (Teach tab "pending suggestions" Dismiss).
+    pub fn deny_suggestion(&mut self, file: &str) {
+        self.clear_suggestion(file);
+    }
+
+    /// (inbox file, suggested item path) pairs awaiting a decision in
+    /// the Teach tab, sorted by file name. Reloads suggestions.json
+    /// every call: the live supervisor writes new suggestions while
+    /// the app runs, and its store is a different instance.
+    pub fn pending_suggestions(&mut self) -> Vec<(String, String)> {
+        self.suggestions = None;
+        let inbox = self.inbox();
+        let suggestions = self.ensure_suggestions().clone();
+        let mut out: Vec<(String, String)> = suggestions
+            .into_iter()
+            .filter(|(file, _)| inbox.iter().any(|f| f == file))
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Existing inbox file whose fingerprint matches `png` (the dedupe
     /// check add_unknown performs), for attaching hover suggestions to
     /// crops that were already collected.
@@ -725,6 +747,50 @@ mod tests {
         );
         store2.label(&file, "/items/auster").unwrap();
         assert_eq!(store2.suggestion(&file), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_suggestions_accept_and_deny() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ho-pending-sugg-{unique}"));
+        let mut store = LearnStore::new(&dir);
+        let a = store.add_unknown(&make_icon_png("bar", 0)).unwrap();
+        let b = store.add_unknown(&make_icon_png("blob", 0)).unwrap();
+        store.set_suggestion(&a, "/items/auster");
+        store.set_suggestion(&b, "/items/bolero");
+
+        // Fresh instance (Teach tab): both pendings listed.
+        let mut store2 = LearnStore::new(&dir);
+        let mut expected = vec![
+            (a.clone(), "/items/auster".to_string()),
+            (b.clone(), "/items/bolero".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(store2.pending_suggestions(), expected);
+
+        // Dismiss: suggestion cleared, crop stays in the inbox.
+        store2.deny_suggestion(&a);
+        assert_eq!(store2.suggestion(&a), None);
+        assert_eq!(
+            store2.pending_suggestions(),
+            vec![(b.clone(), "/items/bolero".to_string())]
+        );
+        assert!(store2.inbox().contains(&a));
+
+        // One-click accept (Teach tab Confirm): label with the
+        // suggested path moves the crop to learned and clears it.
+        let learned = store2.label(&b, "/items/bolero").unwrap();
+        assert_eq!(
+            learned_item_path(&learned).as_deref(),
+            Some("/items/bolero")
+        );
+        assert!(store2.pending_suggestions().is_empty());
+        assert!(store2.learned().contains(&learned));
 
         let _ = fs::remove_dir_all(&dir);
     }
