@@ -1190,10 +1190,13 @@ impl App {
         // it or poking past the rounded corners. (Anchored to
         // approx_outer: the content scope's own max_rect bottom
         // lands a few px short of the inner edge, which left a
-        // frame-fill band under the map.)
+        // frame-fill band under the map.) The right edge is
+        // inset by the stroke width too, so the bleed rect's
+        // square bottom-right corner stays inside the frame's
+        // corner arc instead of poking through the border.
         let bleed = Rect::from_min_max(
             Pos2::new(content_rect.min.x - 10.0 * fs, bleed_top),
-            Pos2::new(content_rect.max.x, approx_outer.max.y - 2.5),
+            Pos2::new(content_rect.max.x - 2.5, approx_outer.max.y - 2.5),
         );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
