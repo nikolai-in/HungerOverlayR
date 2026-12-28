@@ -10,6 +10,21 @@ fn radius(fs: f32, r: f32) -> u8 {
     (r * fs).round().clamp(0.0, 255.0) as u8
 }
 
+/// Gold accent tick on a selected row's pill: a small rounded
+/// bar inset inside the pill's left edge. (Flush with the edge
+/// it met the pill's rounded corner — notched at the corner
+/// tangency, and poking outside the arc on larger-radius pills.)
+fn accent_bar(painter: &egui::Painter, rect: Rect, fs: f32) {
+    painter.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(rect.min.x + 2.0 * fs, rect.min.y + 6.0 * fs),
+            Vec2::new(3.0 * fs, (rect.height() - 12.0 * fs).max(0.0)),
+        ),
+        CornerRadius::same(radius(fs, 1.5)),
+        c32(GOLD),
+    );
+}
+
 /// Standard Windows window-button glyphs drawn with lines:
 /// 0 = minimize (hide), anything else = close (X).
 fn win_glyph(painter: &egui::Painter, rect: Rect, kind: u8, fs: f32, color: Color32) {
@@ -87,17 +102,7 @@ impl App {
         let painter = ui.painter().clone();
         if active {
             painter.rect_filled(rect, CornerRadius::same(radius(fs, 6.0)), c32(PILL_BG));
-            // Inset vertically by the pill radius so the accent
-            // bar stays inside the pill's squircle corner. (Plain
-            // rect: a 3px-wide squircle triangulates badly.)
-            painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(rect.min.x, rect.min.y + 6.0 * fs),
-                    Vec2::new(3.0 * fs, (h - 12.0 * fs).max(0.0)),
-                ),
-                CornerRadius::same(1),
-                c32(GOLD),
-            );
+            accent_bar(&painter, rect, fs);
         } else if resp.hovered() {
             painter.rect_filled(
                 rect,
@@ -386,6 +391,11 @@ impl App {
                 let collapsed = self.prefs.rail_collapsed;
                 let rail_w = (if collapsed { 72.0 } else { 216.0 }) * fs;
                 let win_r = radius(fs, 12.0);
+                // No inner margins on the rail frame: the rail
+                // content self-insets its rows by 12px, and the
+                // horizontal separator in the rail must run all
+                // the way into the panel's vertical line (an
+                // inner right margin left it stopping short).
                 egui::Panel::left("rail")
                     .exact_size(rail_w)
                     .resizable(false)
@@ -398,12 +408,7 @@ impl App {
                                 sw: win_r,
                                 se: 0,
                             })
-                            .inner_margin(Margin {
-                                left: 0,
-                                right: (10.0 * fs) as i8,
-                                top: 0,
-                                bottom: 0,
-                            }),
+                            .inner_margin(Margin::ZERO),
                     )
                     .show(ui, |ui| {
                         self.rail_contents(ui, fs);
@@ -1105,17 +1110,7 @@ impl App {
                                 let painter = ui.painter().clone();
                                 if selected {
                                     painter.rect_filled(rect, CornerRadius::same(radius(fs, 10.0)), c32(PILL_BG));
-                                    painter.rect_filled(
-                                        Rect::from_min_size(
-                                            Pos2::new(rect.min.x, rect.min.y + 6.0 * fs),
-                                            Vec2::new(
-                                                3.0 * fs,
-                                                (rect.height() - 12.0 * fs).max(0.0),
-                                            ),
-                                        ),
-                                        CornerRadius::same(1),
-                                        c32(GOLD),
-                                    );
+                                    accent_bar(&painter, rect, fs);
                                 } else if resp.hovered() {
                                     painter.rect_filled(
                                         rect,
