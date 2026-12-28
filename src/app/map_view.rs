@@ -149,7 +149,7 @@ impl App {
         });
     }
 
-    pub(super) fn map(&mut self, ui: &mut Ui, images: &mut UiImages) {
+    pub(super) fn map(&mut self, ui: &mut Ui, images: &mut UiImages, panel_inset: f32) {
         self.ensure_map_markers();
         let quest_file = self
             .data_dir
@@ -226,9 +226,13 @@ impl App {
             }) =>
             {
                 // Loading spinner: eight dots pulsing around a circle,
-                // with a label beneath.
+                // with a label beneath. Centered on the visible
+                // area (the floating panel covers the right inset).
                 let (_, rect) = ui.allocate_space(avail);
-                let center = rect.center();
+                let center = Pos2::new(
+                    rect.center().x - panel_inset * 0.5,
+                    rect.center().y,
+                );
                 let radius = 13.0 * fs;
                 let dt = ui.ctx().input(|i| i.predicted_dt);
                 self.map.spinner_t += dt;

@@ -339,7 +339,7 @@ impl App {
                 ui.set_max_size(def_size);
             }
             if loose {
-                self.map(ui, images);
+                self.map(ui, images, 0.0);
             } else {
                 let mut rail_rect_cap: Option<Rect> = None;
                 ui.horizontal(|ui| {
@@ -1169,15 +1169,34 @@ impl App {
         egui_state: &mut egui_winit::State,
     ) {
         let fs = self.prefs.font_scale.clamp(0.75, 1.75);
-        let content_rect = ui.max_rect();
-        self.map(ui, images);
         let collapsed = self.prefs.map_panel_collapsed;
         let panel_w = if collapsed { 52.0 } else { 300.0 } * fs;
-        // content_rect starts at the window top (the top bar is
-        // inside it): float the panel below the top bar.
-        let py = content_rect.min.y + 52.0 * fs + 18.0 * fs;
-        let panel_h = (content_rect.max.y - py - 12.0 * fs).max(200.0 * fs);
-        let px = content_rect.max.x - panel_w - 12.0 * fs;
+        let content_rect = ui.max_rect();
+        // Full bleed: expand the map viewport over the content
+        // spacing gaps to the separator lines at top/left (and
+        // the window bottom), like the right side which runs
+        // under the floating panel. The top edge is the top
+        // bar's bottom (the scope rect itself starts at the
+        // window top, above the bar).
+        let bleed_top = self
+            .shell_topbar_rect
+            .map(|tb| tb.max.y)
+            .unwrap_or(content_rect.min.y - 10.0 * fs);
+        let bleed = Rect::from_min_max(
+            Pos2::new(content_rect.min.x - 10.0 * fs, bleed_top),
+            content_rect.max,
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bleed)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.set_clip_rect(bleed);
+        self.map(&mut child, images, panel_w + 12.0 * fs);
+        // Float the panel below the top bar.
+        let py = bleed.min.y + 12.0 * fs;
+        let panel_h = (bleed.max.y - py - 12.0 * fs).max(200.0 * fs);
+        let px = bleed.max.x - panel_w - 12.0 * fs;
         // Inline child UI over the map (not a nested Window: a
         // nested Area loses the layering fight against the shell
         // whenever the shell is clicked to front).
