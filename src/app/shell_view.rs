@@ -213,7 +213,11 @@ impl App {
                 c32(GOLD),
             );
         }
-        resp.clicked()
+        // Custom-painted rows claim no cursor by themselves; give
+        // hover the pointing hand so the sidebar move-drag cursor
+        // (applied later in the pass) does not paint Grab over them.
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
     }
 
     /// One rail nav item; clicking switches the single-pane view.
@@ -277,6 +281,7 @@ impl App {
                 c32([0.949, 0.949, 0.941, 1.0])
             },
         );
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         let clicked = resp.clicked();
         if !tooltip.is_empty() {
             resp.on_hover_text(tooltip.to_string());
@@ -629,8 +634,19 @@ impl App {
                     self.shell_move_drag = false;
                 }
                 if self.shell_resize_drag.is_none() {
-                    if let Some(p) = pos {
-                        if in_move_zone(p) {
+                    if self.shell_move_drag {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if let Some(p) = pos {
+                        // Offer the drag cursor on sidebar/top-bar
+                        // background only: set_cursor_icon overwrites
+                        // unconditionally, so never stomp a cursor a
+                        // widget already claimed this pass (pointing
+                        // hand on nav rows/buttons, text in the search
+                        // field, resize arrows on the panel edges).
+                        if in_move_zone(p)
+                            && ctx.output_mut(|o| o.cursor_icon)
+                                == egui::CursorIcon::Default
+                        {
                             ctx.set_cursor_icon(egui::CursorIcon::Grab);
                         }
                     }
@@ -923,6 +939,9 @@ impl App {
             );
         }
         let card_clicked = card_resp.clicked();
+        card_resp
+            .clone()
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         card_resp.on_hover_text("Switch character");
         let display_name = title_case(&name);
         let done_count = self
