@@ -383,19 +383,19 @@ mod native {
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
                 DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetForegroundWindow,
-                GetMessageW,
+                GetMessageW, GetTopWindow, GetWindow,
                 GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
                 GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadIconW, MessageBoxW,
                 PeekMessageW, PostMessageW,
                 PostQuitMessage, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
                 SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow,
-                GWLP_USERDATA, GWL_EXSTYLE, HWND_MESSAGE, HWND_TOPMOST, IDI_APPLICATION,
-                MB_ICONINFORMATION, MB_OK, MF_STRING, MSG, PM_NOREMOVE, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOW,
-                SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
-                WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP,
-                WM_USER,
-                WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+                GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDNEXT, HWND_MESSAGE, HWND_TOPMOST,
+                IDI_APPLICATION, MB_ICONINFORMATION, MB_OK, MF_STRING, MSG, PM_NOREMOVE,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE,
+                SW_SHOW, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+                ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_QUIT,
+                WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
             },
         },
     };
@@ -710,6 +710,25 @@ mod native {
         Ok(())
     }
 
+    /// Extended styles the marker window must always carry: layered
+    /// (per-pixel alpha presents), transparent + no-activate
+    /// (click-through that never steals focus from the game), and
+    /// tool-window (keeps the marker layer out of Alt-Tab and the
+    /// taskbar). WS_EX_APPWINDOW must never be set alongside it —
+    /// winit sets that bit at creation, and it forces the window
+    /// back into Alt-Tab/taskbar regardless of the tool-window
+    /// bit — so marker presents clear it (see
+    /// `MARKER_FORBIDDEN_EXSTYLE`). Enforced here and on every
+    /// present, because winit rewrites cached exstyles during
+    /// show/resize.
+    pub(crate) const MARKER_REQUIRED_EXSTYLE: isize = WS_EX_LAYERED as isize
+        | WS_EX_TRANSPARENT as isize
+        | WS_EX_NOACTIVATE as isize
+        | WS_EX_TOOLWINDOW as isize;
+
+    /// Extended styles the marker window must never carry.
+    pub(crate) const MARKER_FORBIDDEN_EXSTYLE: isize = WS_EX_APPWINDOW as isize;
+
     /// Configure the marker HWND as a layered, non-activating, mouse-
     /// transparent surface. Its pixels are presented using UpdateLayeredWindow
     /// with per-pixel alpha, not by swapping the OpenGL window buffer.
@@ -723,10 +742,7 @@ mod native {
             _ => return Err("marker window doesn't have a Win32 handle".to_string()),
         };
         let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-        let next = current
-            | WS_EX_LAYERED as isize
-            | WS_EX_TRANSPARENT as isize
-            | WS_EX_NOACTIVATE as isize;
+        let next = (current | MARKER_REQUIRED_EXSTYLE) & !MARKER_FORBIDDEN_EXSTYLE;
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
             if SetWindowPos(
@@ -894,7 +910,8 @@ mod native {
             height,
             dest_x,
             dest_y,
-            WS_EX_LAYERED as isize | WS_EX_TRANSPARENT as isize | WS_EX_NOACTIVATE as isize,
+            MARKER_REQUIRED_EXSTYLE,
+            MARKER_FORBIDDEN_EXSTYLE,
         )
     }
 
@@ -923,6 +940,83 @@ mod native {
         Ok(())
     }
 
+    /// Whether the visible top-level window with the given whole
+    /// title sits above `hwnd` in the global z-order. The fullscreen
+    /// game re-raises itself inside the topmost band on focus
+    /// regain / mode switches, which buries the (still topmost)
+    /// marker layer beneath it; comparing against the game window
+    /// detects that without touching z-order when nothing sank.
+    pub fn named_window_above_hwnd(hwnd: usize, title: &str) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let Some(other) = find_window_hwnd(title) else {
+            return false;
+        };
+        let other = other as usize;
+        if other == hwnd {
+            return false;
+        }
+        super::zorder_precedes(&zorder_top_level(), other, hwnd)
+    }
+
+    /// Top-level windows in z-order, topmost first (capped: the
+    /// marker layer and the game are always near the top).
+    fn zorder_top_level() -> Vec<usize> {
+        let mut order = Vec::new();
+        let mut cur = unsafe { GetTopWindow(null_mut()) };
+        while !cur.is_null() && order.len() < 8192 {
+            order.push(cur as usize);
+            cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
+        }
+        order
+    }
+
+    /// HWND of the visible window with the given whole title
+    /// (trimmed, case-insensitive), if any.
+    fn find_window_hwnd(title: &str) -> Option<HWND> {
+        struct Search {
+            title: Vec<u16>,
+            hwnd: Option<HWND>,
+        }
+        unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let search = unsafe { &mut *(lparam as *mut Search) };
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            let len = unsafe { GetWindowTextLengthW(hwnd) };
+            if len <= 0 {
+                return 1;
+            }
+            let mut buffer = vec![0u16; len as usize + 1];
+            let got = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+            if got <= 0 {
+                return 1;
+            }
+            buffer.truncate(got as usize);
+            let candidate = OsString::from_wide(&buffer)
+                .to_string_lossy()
+                .trim()
+                .to_lowercase();
+            let wanted = String::from_utf16_lossy(&search.title)
+                .trim()
+                .to_lowercase();
+            if candidate != wanted {
+                return 1;
+            }
+            search.hwnd = Some(hwnd);
+            0
+        }
+        let mut search = Search {
+            title: title.encode_utf16().collect(),
+            hwnd: None,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(callback), &mut search as *mut Search as LPARAM);
+        }
+        search.hwnd
+    }
+
     pub fn present_marker_layer(
         window: &Window,
         rgba: &[u8],
@@ -941,7 +1035,8 @@ mod native {
             height,
             position.x,
             position.y,
-            WS_EX_LAYERED as isize | WS_EX_TRANSPARENT as isize | WS_EX_NOACTIVATE as isize,
+            MARKER_REQUIRED_EXSTYLE,
+            MARKER_FORBIDDEN_EXSTYLE,
         )
     }
 
@@ -971,9 +1066,11 @@ mod native {
             position.x,
             position.y,
             WS_EX_LAYERED as isize,
+            0,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn present_hwnd(
         hwnd: HWND,
         rgba: &[u8],
@@ -982,6 +1079,7 @@ mod native {
         dest_x: i32,
         dest_y: i32,
         required_style: isize,
+        forbidden_style: isize,
     ) -> Result<(), String> {
         let required = width as usize * height as usize * 4;
         if width == 0 || height == 0 || rgba.len() < required {
@@ -993,8 +1091,14 @@ mod native {
             // operations, so enforce the required layered styles at the
             // moment the native alpha surface is presented as well.
             let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            if current & required_style != required_style {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current | required_style);
+            if current & required_style != required_style
+                || current & forbidden_style != 0
+            {
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    (current | required_style) & !forbidden_style,
+                );
                 SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
@@ -1761,6 +1865,10 @@ mod native {
         Err("overlay z-order is only supported on Windows".to_string())
     }
 
+    pub fn named_window_above_hwnd(_hwnd: usize, _title: &str) -> bool {
+        false
+    }
+
     pub fn foreground_window_title() -> Option<String> {
         None
     }
@@ -1861,6 +1969,29 @@ pub fn present_marker_layer_hwnd(
 /// `raise_overlay_above_marker` by raw HWND, callable from any thread.
 pub fn raise_overlay_hwnd(hwnd: usize) -> Result<(), String> {
     native::raise_overlay_hwnd(hwnd)
+}
+
+/// Raise the marker window (by raw HWND) to the top of the topmost
+/// band, without activating it. Same TOPMOST insert as
+/// `raise_overlay_hwnd`; used to recover the marker layer after
+/// the fullscreen game has raised itself above it.
+pub fn raise_marker_hwnd(hwnd: usize) -> Result<(), String> {
+    native::raise_overlay_hwnd(hwnd)
+}
+
+/// Whether `a` appears before `b` in a topmost-first z-order list.
+fn zorder_precedes(order: &[usize], a: usize, b: usize) -> bool {
+    let pa = order.iter().position(|&hwnd| hwnd == a);
+    let pb = order.iter().position(|&hwnd| hwnd == b);
+    matches!((pa, pb), (Some(x), Some(y)) if x < y)
+}
+
+/// Whether the marker window (`marker_hwnd`) has sunk below the
+/// game window in the global z-order. False when the game window
+/// isn't found by title — recovery then relies on the raise on
+/// marker show.
+pub fn marker_below_game(marker_hwnd: usize, game_title: &str) -> bool {
+    native::named_window_above_hwnd(marker_hwnd, game_title)
 }
 
 pub fn find_window_title(title: &str) -> bool {

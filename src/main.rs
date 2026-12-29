@@ -327,6 +327,7 @@ fn main() {
         eprintln!("Couldn't make marker window transparent and click-through: {error}");
     }
     let mut marker_visible = false;
+    let mut last_marker_zorder_check = Instant::now() - Duration::from_millis(500);
     let initial_binds = app.key_binds();
     let hotkeys = match platform::Hotkeys::start(event_proxy, &initial_binds) {
         Ok(hotkeys) => {
@@ -638,6 +639,36 @@ fn main() {
                             last_hover = None;
                         }
                         marker_visible = desired_marker_visible;
+                    }
+                    // The fullscreen game can re-raise itself above
+                    // the marker layer inside the topmost band (focus
+                    // regain, mode switches, loading screens) — and in
+                    // exclusive mode the marker window stays shown
+                    // forever, so the raise-on-show above never runs
+                    // again and the markers stay buried. Poll the
+                    // z-order a few times a second and re-raise only
+                    // when the marker layer actually sank below the
+                    // game (no z-order churn in the normal case),
+                    // then put the canvas back above the markers.
+                    if marker_visible
+                        && last_marker_zorder_check.elapsed() >= Duration::from_millis(500)
+                    {
+                        last_marker_zorder_check = Instant::now();
+                        if let Some(marker_hwnd) = platform::window_hwnd(&marker_window) {
+                            if platform::marker_below_game(marker_hwnd, app.game_window_title())
+                            {
+                                if let Err(error) = platform::raise_marker_hwnd(marker_hwnd) {
+                                    eprintln!("Couldn't re-raise marker layer: {error}");
+                                }
+                                if let Err(error) =
+                                    platform::raise_overlay_above_marker(&window)
+                                {
+                                    eprintln!(
+                                        "Couldn't keep overlay above marker layer: {error}"
+                                    );
+                                }
+                            }
+                        }
                     }
                     // Throttle redraw requests to the adaptive
                     // interval: when a request is skipped, the
