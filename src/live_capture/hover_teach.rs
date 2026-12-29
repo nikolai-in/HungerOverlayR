@@ -267,7 +267,16 @@ pub(crate) fn cursor_in_game_frame(window: &GameWindow, frame_w: usize, frame_h:
     if unsafe { GetCursorPos(&mut pt) } == 0 {
         return None;
     }
-    let (x, y) = ((pt.x - rect.left) as f32, (pt.y - rect.top) as f32);
+    // Scale screen pixels into frame pixels: in exclusive mode the
+    // game may run at a different resolution than the desktop
+    // (GPU-scaled to fill), so window rect and frame size differ.
+    let rw = (rect.right - rect.left) as f32;
+    let rh = (rect.bottom - rect.top) as f32;
+    if rw <= 0.0 || rh <= 0.0 {
+        return None;
+    }
+    let x = (pt.x - rect.left) as f32 * frame_w as f32 / rw;
+    let y = (pt.y - rect.top) as f32 * frame_h as f32 / rh;
     (x >= 0.0 && y >= 0.0 && x < frame_w as f32 && y < frame_h as f32).then_some((x, y))
 }
 
@@ -565,10 +574,15 @@ pub fn hover_ocr_teach_at_cursor(
     };
     // Stability: the same name must be read twice in a row (first
     // attempts land while the tooltip is still rendering, and
-    // transient text must not teach). The next hover beat confirms.
-    let confirmed = reads
-        .get(&key)
-        .is_some_and(|(p, t)| *p == path && now.duration_since(*t) < Duration::from_secs(15));
+    // transient text must not teach) — unless the read is exact
+    // (>= 0.99 against the full title list, which transient text
+    // essentially never produces): fast hovers rarely dwell long
+    // enough for a second read, and exact reads were the ones
+    // auto-teaching in the HungerStash replay test anyway.
+    let confirmed = score >= 0.99
+        || reads
+            .get(&key)
+            .is_some_and(|(p, t)| *p == path && now.duration_since(*t) < Duration::from_secs(15));
     if !confirmed {
         reads.insert(key.clone(), (path, now));
         return;

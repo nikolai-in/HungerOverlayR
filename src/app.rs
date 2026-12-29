@@ -619,9 +619,12 @@ struct NativePrefs {
     #[serde(default = "default_true")]
     collect_icons: bool,
     /// Hover an unrecognised item to OCR its tooltip name and suggest it
-    /// in the Teach tab for one-click confirmation.
+    /// in the Teach tab for one-click confirmation. Stored inverted
+    /// (opt-out): hover teaching is on by default; the old
+    /// `hover_ocr_teach: false` default-artifact in existing prefs
+    /// files no longer disables it.
     #[serde(default)]
-    hover_ocr_teach: bool,
+    hover_ocr_teach_disabled: bool,
     /// Windows that stay up when the overlay is hidden via the
     /// hide/show hotkey (view keys; "launcher" pins the launcher).
     #[serde(default)]
@@ -752,7 +755,7 @@ impl Default for NativePrefs {
             open_views: default_open_views(),
             view_bounds: BTreeMap::new(),
             collect_icons: true,
-            hover_ocr_teach: false,
+            hover_ocr_teach_disabled: false,
             pinned_views: Vec::new(),
             accent: "brass".to_string(),
             canvas_fps_mode: "auto".to_string(),
@@ -1998,7 +2001,7 @@ impl App {
             show_item_prices: self.prefs.show_item_prices,
             prices,
             collect_unknowns: self.prefs.collect_icons,
-            hover_ocr_teach: self.prefs.hover_ocr_teach,
+            hover_ocr_teach: !self.prefs.hover_ocr_teach_disabled,
             hidden_items: self.prefs.map_hidden.clone(),
             marker_opacity: self.prefs.marker_opacity,
             obj_done: character.obj_done.clone(),

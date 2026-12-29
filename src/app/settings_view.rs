@@ -482,10 +482,10 @@ impl App {
                 self.live_badges_dirty = true;
                 self.save_prefs();
             }
-            let mut hover_ocr = self.prefs.hover_ocr_teach;
+            let mut hover_ocr = !self.prefs.hover_ocr_teach_disabled;
             let resp = ui.checkbox(&mut hover_ocr, "Read hovered item names for Teach (OCR)");
             if resp.changed() {
-                self.prefs.hover_ocr_teach = hover_ocr;
+                self.prefs.hover_ocr_teach_disabled = !hover_ocr;
                 self.live_badges_dirty = true;
                 self.save_prefs();
             }
