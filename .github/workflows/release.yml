@@ -44,24 +44,20 @@ jobs:
           $outro = @'
 
             Download the zip, extract it, and run `HungerOverlay.exe`.
-            The zip includes the game `data/` folder next to the exe; if you
-            unpack it elsewhere, point `HUNGER_OVERLAY_DATA` at a data folder
-            (e.g. from the Electron HungerOverlay repo).
+            On first run the app downloads the game data (~300 MB)
+            automatically into %APPDATA%\hunger-overlay-r\data. To use
+            an existing data folder instead, set `HUNGER_OVERLAY_DATA`
+            to it before launching.
 
             Safety model unchanged: ordinary topmost windows, screen capture
             only — no injection, no DLL loading, no game-memory reads.
           '@
           Set-Content release-body.md ($intro + "`n" + $notes + "`n" + $outro) -Encoding UTF8
 
-      # Game data (catalog, icon index, images) lives in the Electron repo;
-      # bundle it next to the exe so the release runs standalone.
-      - name: Fetch bundled game data
-        continue-on-error: true
-        uses: actions/checkout@v4
-        with:
-          repository: CrimsonMods/HungerOverlay
-          path: upstream
-          sparse-checkout: data
+      # Game data is NOT bundled in the zip: it ships as the separate
+      # hunger-overlay-data.zip release asset (uploaded manually after
+      # this workflow runs; the in-app downloader fetches it on first
+      # run). The zip therefore contains only the exe.
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -76,12 +72,6 @@ jobs:
           $stage = "dist/HungerOverlay"
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/HungerOverlay.exe $stage/
-          if (Test-Path upstream/data) {
-            Copy-Item -Recurse upstream/data $stage/data
-            Write-Host "Bundled upstream data/ into release"
-          } else {
-            Write-Warning "No upstream data fetched; release zip will contain only the exe"
-          }
           Compress-Archive -Path $stage -DestinationPath "HungerOverlay-${{ github.ref_name }}-windows-x64.zip"
           Copy-Item target/x86_64-pc-windows-msvc/release/HungerOverlay.exe "HungerOverlay.exe"
 

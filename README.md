@@ -135,18 +135,20 @@ overlay and screen capture to appear above it (exclusive fullscreen hides both).
 ## Releasing
 
 Releases are tag-driven (`.github/workflows/release.yml`): bump `version` in
-`Cargo.toml`, then push a `vX.Y.Z` tag. CI builds the exe and a portable zip (with
-upstream seed data bundled from `CrimsonMods/HungerOverlay`) and publishes both to the
-GitHub release with git-cliff notes.
+`Cargo.toml`, then push a `vX.Y.Z` tag. CI builds the exe and a portable zip
+(exe only — game data ships as the separate data zip below) and publishes both
+to the GitHub release with git-cliff notes.
 
 Game data itself is **never committed to this repo**. After the workflow publishes the
 release, upload the data zip as a release asset under the stable name the in-app
 downloader looks for (re-upload with `--clobber` to refresh):
 
 ```powershell
-# Stage a folder containing data/ with db.json, icon-index.json, images/ and maps/
-# from your local data dir (exclude progress.json, journal-progress.json and the
-# icons/ teach state), then:
+# Stage a folder containing data/ in the merged layout: the HungerMine
+# split JSONs + icons/ + maps/*.json from ../HungerMine/data, plus the
+# legacy sidecars from your local data dir (db.json, icon-index.json,
+# gathering-nodes.json, images/, maps/raw + points + dungeon POIs).
+# Exclude progress.json, journal-progress.json and the icons/ teach state.
 tar -a -cf hunger-overlay-data.zip -C <stage-root> hunger-overlay-data
 gh release upload vX.Y.Z hunger-overlay-data.zip --clobber
 ```
