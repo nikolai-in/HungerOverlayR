@@ -189,7 +189,7 @@ impl App {
                         if let Some((target, _)) =
                             self.db.as_ref().and_then(|d| d.record_by_path(href))
                         {
-                            if small_btn(ui, format!("{label}##best-{i}")).clicked() {
+                            if small_btn_fit(ui, format!("{label}##best-{i}")).clicked() {
                                 navigate_to = Some(target);
                             }
                         } else {
@@ -229,14 +229,14 @@ impl App {
                         "Pin item"
                     };
                     ui.horizontal(|ui| {
-                        let pin_resp = small_btn(ui, format!("{pin_label}##obj-pin-{i}-{slug}"));
+                        let pin_resp = small_btn_fit(ui, format!("{pin_label}##obj-pin-{i}-{slug}"));
                         if pin_resp.clicked() {
                             self.toggle_map_pin(&pin);
                         }
                         pin_resp.on_hover_text("Toggle only this item's map pin.");
                         let hidden = self.map_hidden(slug);
                         let hide_label = if hidden { "Show pins" } else { "Hide pins" };
-                        let hide_resp = small_btn(ui, format!("{hide_label}##obj-hide-{i}-{slug}"));
+                        let hide_resp = small_btn_fit(ui, format!("{hide_label}##obj-hide-{i}-{slug}"));
                         if hide_resp.clicked() {
                             self.toggle_map_hidden(slug);
                         }
@@ -269,7 +269,7 @@ impl App {
                 if let Some(href) = &row.href {
                     if let Some((target, _)) = self.db.as_ref().and_then(|d| d.record_by_path(href))
                     {
-                        if small_btn(ui, format!("{label}##reward-{i}")).clicked() {
+                        if small_btn_fit(ui, format!("{label}##reward-{i}")).clicked() {
                             navigate_to = Some(target);
                         }
                         continue;
@@ -305,7 +305,7 @@ impl App {
                 });
                 match target {
                     Some(target) => {
-                        if small_btn(ui, format!("{label}##ess-row-{bi}-{ri}")).clicked() {
+                        if small_btn_fit(ui, format!("{label}##ess-row-{bi}-{ri}")).clicked() {
                             navigate_to = Some(target);
                         }
                     }
@@ -325,7 +325,7 @@ impl App {
                 if let Some(href) = &link.href {
                     if let Some((target, _)) = self.db.as_ref().and_then(|d| d.record_by_path(href))
                     {
-                        if small_btn(ui, format!("{label}##ess-link-{bi}-{li}")).clicked() {
+                        if small_btn_fit(ui, format!("{label}##ess-link-{bi}-{li}")).clicked() {
                             navigate_to = Some(target);
                         }
                         continue;
@@ -360,7 +360,7 @@ impl App {
                             if let Some((target, _)) =
                                 self.db.as_ref().and_then(|d| d.record_by_path(href))
                             {
-                                if small_btn(ui, format!("{label}##{tab}-{group}-{i}")).clicked() {
+                                if small_btn_fit(ui, format!("{label}##{tab}-{group}-{i}")).clicked() {
                                     navigate_to = Some(target);
                                 }
                                 continue;

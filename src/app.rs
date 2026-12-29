@@ -220,6 +220,28 @@ fn small_btn(ui: &mut Ui, label: impl AsRef<str>) -> Response {
     ui.add(Button::new(visible).min_size(Vec2::new(w, h)))
 }
 
+/// Like [`small_btn`], but the button never exceeds the width
+/// available to it: long labels truncate (full text on hover)
+/// instead of allocating their natural width. A natural-width
+/// button in the detail card expands the card, and through the
+/// enclosing scroll area and panel, the whole shell window —
+/// and a wider window gives the next long label more room to
+/// demand, so selecting quests ratcheted the detail section
+/// wider and wider.
+fn small_btn_fit(ui: &mut Ui, label: impl AsRef<str>) -> Response {
+    let label = label.as_ref();
+    let visible = label.split("##").next().unwrap_or(label);
+    let fs = body_font_size(ui);
+    let tw = text_size(ui, visible, fs).x;
+    let h = (fs * 1.75).max(22.0);
+    let w = (tw + fs * 1.4).min(ui.available_width().max(0.0));
+    let resp = ui.add(Button::new(visible).min_size(Vec2::new(w, h)).truncate());
+    if tw + fs * 1.4 > w {
+        resp.clone().on_hover_text(visible.to_string());
+    }
+    resp
+}
+
 /// One drawable marker in map coordinates (quest step or pin).
 struct MapEntry {
     x: f64,

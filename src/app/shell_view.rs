@@ -391,16 +391,27 @@ impl App {
         // egui's built-in resize (edges/corner) is disabled: the
         // shell drives its size from `shell_size_live` via the
         // custom handles below, so drags are never fought by
-        // the content floor.
+        // the content floor. The window is also fixed-size at
+        // the intended outer size (def + 5px frame stroke):
+        // with only a default size, egui's resize state keeps
+        // the largest content size it has measured
+        // (`desired_size.max(last_content_size)`), so any
+        // content wider than the shell — a long quest-detail
+        // row — permanently widened the layout offered to the
+        // next frame, whose wider available width produced
+        // wider content again. Fixed size clamps the offered
+        // width back to `def_size` every frame; the custom
+        // handles are the only way the size changes.
+        let outer_def_size = def_size + Vec2::splat(5.0);
         let window = egui::Window::new("shell")
             .title_bar(false)
             .collapsible(false)
             .movable(false)
             .resizable(false)
             .frame(frame)
-            .min_size(min_size)
             .fixed_pos(clamped_pos)
-            .default_size(def_size);
+            .default_size(outer_def_size)
+            .fixed_size(outer_def_size);
         let approx_outer = Rect::from_min_size(clamped_pos, def_size + Vec2::splat(5.0));
         let resp = window.show(ctx, |ui| {
             ui.set_opacity(window_alpha);
@@ -655,23 +666,36 @@ impl App {
             // content (quest detail rows); adopting any growth —
             // even clamped to def+2 — ratchets the panel wider
             // every frame and detaches the frame border (drawn at
-            // def_size) from the actual window edge. Drags update
-            // shell_size_live directly, so def_size follows legit
-            // resizes without adoption needing to chase content.
+            // def_size) from the actual window edge. The adopted
+            // value is therefore def_size itself (rounded), never
+            // the measured size: a 1-2px content overshoot within
+            // the tolerance must not become next frame's def_size
+            // (from where the same overshoot repeats, wider).
+            // Drags update shell_size_live directly, so def_size
+            // follows legit resizes without adoption needing to
+            // chase content.
             let s = Vec2::new(content_rect.width as f32, content_rect.height as f32);
             if (s.x - def_size.x).abs() <= 2.0
                 && (s.y - def_size.y).abs() <= 2.0
                 && s.x >= min_size.x
                 && s.y >= min_size.y
             {
-                self.shell_size_live = Some(s);
+                self.shell_size_live =
+                    Some(Vec2::new(def_size.x.round(), def_size.y.round()));
             }
         }
         // Only persist bounds that match the intended size: a
         // content-driven stretch must not be saved as the new size.
+        // Persist the intended size (rounded), not the measured
+        // one, for the same no-drift reason as the adoption above.
         let size_matches_def = (content_rect.width as f32 - def_size.x).abs() <= 2.0
             && (content_rect.height as f32 - def_size.y).abs() <= 2.0;
-        if self.prefs.bounds != Some(content_rect)
+        let intended_rect = crate::window_bounds::Rect {
+            width: def_size.x.round() as i32,
+            height: def_size.y.round() as i32,
+            ..content_rect
+        };
+        if self.prefs.bounds != Some(intended_rect)
             && !pointer_down
             && size_matches_def
             && self
@@ -679,7 +703,7 @@ impl App {
                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250))
         {
             self.last_view_save = Some(std::time::Instant::now());
-            self.save_bounds(content_rect);
+            self.save_bounds(intended_rect);
         }
     }
 
