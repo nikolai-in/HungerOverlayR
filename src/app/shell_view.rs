@@ -363,11 +363,27 @@ impl App {
             def_size.y.min((screen.height() - 16.0).max(min_size.y)),
         );
         let pos = self.shell_pos.unwrap_or(def_pos);
+        // The canvas spans the virtual desktop, so the shell can
+        // be dragged onto a secondary display (clamped to the
+        // whole canvas). The loose quick-map picture instead stays
+        // over the game monitor: clamp it inside the game rect
+        // (falling back to the whole canvas when unknown).
+        let clamp_rect = if loose {
+            self.game_rect_local
+                .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+                .unwrap_or(screen)
+        } else {
+            screen
+        };
         let clamped_pos = Pos2::new(
-            pos.x
-                .clamp(0.0, (screen.width() - def_size.x - 5.0).max(0.0)),
-            pos.y
-                .clamp(0.0, (screen.height() - def_size.y - 5.0).max(0.0)),
+            pos.x.clamp(
+                clamp_rect.min.x,
+                (clamp_rect.max.x - def_size.x - 5.0).max(clamp_rect.min.x),
+            ),
+            pos.y.clamp(
+                clamp_rect.min.y,
+                (clamp_rect.max.y - def_size.y - 5.0).max(clamp_rect.min.y),
+            ),
         );
         // The egui frame paints the fill/border itself at the
         // window's actual rect, so the background always tracks

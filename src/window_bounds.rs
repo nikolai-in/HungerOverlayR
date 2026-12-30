@@ -99,6 +99,42 @@ pub fn resized_bounds(
     result
 }
 
+/// Bounding box of `rects` (the union in the monitors' shared
+/// coordinate space — physical pixels for the canvas spanning the
+/// virtual desktop). Degenerate rects are skipped; `None` when
+/// nothing usable remains.
+pub fn union_of(rects: &[Rect]) -> Option<Rect> {
+    let mut rects = rects.iter().filter(|r| r.width > 0 && r.height > 0);
+    let first = rects.next()?;
+    let mut min_x = first.x;
+    let mut min_y = first.y;
+    let mut max_x = first.x + first.width;
+    let mut max_y = first.y + first.height;
+    for r in rects {
+        min_x = min_x.min(r.x);
+        min_y = min_y.min(r.y);
+        max_x = max_x.max(r.x + r.width);
+        max_y = max_y.max(r.y + r.height);
+    }
+    Some(Rect {
+        x: min_x,
+        y: min_y,
+        width: max_x - min_x,
+        height: max_y - min_y,
+    })
+}
+
+/// Shrink by 1px per side (a borderless topmost window exactly
+/// covering a monitor reads as exclusive fullscreen to the
+/// game/DWM).
+pub fn inset_by_one(mut r: Rect) -> Rect {
+    r.x += 1;
+    r.y += 1;
+    r.width = (r.width - 2).max(1);
+    r.height = (r.height - 2).max(1);
+    r
+}
+
 pub fn pick_bounds(saved: Option<Rect>, work_areas: &[Rect], primary: Rect) -> Rect {
     let Some(saved) = saved else {
         return default_bounds(primary);
@@ -256,6 +292,41 @@ mod tests {
                 width: 300,
                 height: 520
             }
+        );
+    }
+
+    #[test]
+    fn union_of_spans_monitors_including_negative_origins() {
+        // Secondary left of (and above) the primary: the bounding
+        // box starts at the secondary's corner.
+        assert_eq!(
+            union_of(&[PRIMARY, LEFT]),
+            Some(Rect {
+                x: -1440,
+                y: -547,
+                width: 4880,
+                height: 2520,
+            })
+        );
+        assert_eq!(union_of(&[PRIMARY]), Some(PRIMARY));
+        assert_eq!(union_of(&[]), None);
+        // Degenerate rects don't poison the union.
+        assert_eq!(
+            union_of(&[
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+                PRIMARY,
+            ]),
+            Some(PRIMARY)
+        );
+        let inset = inset_by_one(PRIMARY);
+        assert_eq!(
+            (inset.x, inset.y, inset.width, inset.height),
+            (1, 1, PRIMARY.width - 2, PRIMARY.height - 2)
         );
     }
 

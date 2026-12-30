@@ -1259,6 +1259,12 @@ pub struct App {
     /// Last frame's search field rect (excluded from the
     /// top-bar move-drag zone so text selection still works).
     shell_field_rect: Option<egui::Rect>,
+    /// The game monitor's rect in canvas points (relative to the
+    /// canvas origin), set by the main loop. The canvas spans the
+    /// whole virtual desktop, so the shell can be parked on a
+    /// secondary display; the loose quick-map picture is clamped
+    /// to this rect instead so it still appears over the game.
+    game_rect_local: Option<egui::Rect>,
 }
 
 impl App {
@@ -1385,6 +1391,7 @@ impl App {
             shell_move_start: None,
             shell_move_base: None,
             shell_field_rect: None,
+            game_rect_local: None,
         };
         app.ensure_character();
         app.live.set_capture_fps(app.prefs.capture_fps);
@@ -1433,6 +1440,13 @@ impl App {
             Some(kind) => kind,
             None => ViewKind::Search,
         }
+    }
+
+    /// Record the game monitor's rect in canvas points (see the
+    /// `game_rect_local` field). Set by the main loop whenever the
+    /// display layout or the game's monitor may have changed.
+    pub fn set_game_rect_local(&mut self, rect: Option<egui::Rect>) {
+        self.game_rect_local = rect;
     }
 
     pub fn set_single_view(&mut self, kind: ViewKind) {

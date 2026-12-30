@@ -25,7 +25,7 @@ use glutin::{
 };
 use raw_window_handle::HasWindowHandle;
 use winit::{
-    dpi::{LogicalSize, PhysicalPosition},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
     monitor::MonitorHandle,
@@ -198,9 +198,13 @@ fn main() {
     let initial_app = App::load();
     let initial_bounds = initial_app.saved_bounds();
     let (event_loop, window, mut surface, gl_context, config) = create_window(initial_bounds);
-    // Canvas (and marker layer below) follow the game's monitor.
-    let mut canvas_rect = game_monitor_rect(&window, initial_app.game_window_title());
-    apply_logical_rect(&window, canvas_rect);
+    // The canvas spans the whole virtual desktop (every monitor),
+    // so the shell panel can be dragged onto a secondary display
+    // while the game runs on the primary. The marker layer below
+    // still follows the game's monitor (`marker_rect`, synced in
+    // the poll below). `canvas_rect` is in physical pixels.
+    let mut canvas_rect = virtual_desktop_rect(&window);
+    apply_physical_rect(&window, canvas_rect);
     let event_proxy = event_loop.create_proxy();
     let _tray = platform::start_tray(event_proxy.clone());
     let gl = Arc::new(unsafe {
@@ -241,6 +245,14 @@ fn main() {
     );
     let mut images = hunger_overlay_native::ui_images::UiImages::default();
     let mut app = initial_app;
+    app.set_game_rect_local(game_rect_local(
+        &window,
+        canvas_rect,
+        app.game_window_title(),
+    ));
+    // Logical rect the marker window was last synced to (None =
+    // never synced; the first poll applies the game's monitor).
+    let mut marker_rect: Option<hunger_overlay_native::window_bounds::Rect> = None;
     let marker_bounds = window
         .current_monitor()
         .map(|monitor| {
@@ -593,14 +605,22 @@ fn main() {
                     if last_game_window_check.elapsed() >= Duration::from_secs(2) {
                         let title = app.game_window_title().to_string();
                         app.set_game_window_found(platform::find_window_title(&title));
-                        // Follow the game to another monitor (canvas
-                        // and marker layer both move; the marker
+                        // The canvas always spans the virtual
+                        // desktop (it resized/repositioned only when
+                        // the display layout changes, so the shell
+                        // can rest on any monitor); the marker layer
+                        // follows the game to its monitor (its
                         // surface resizes via its Resized event).
-                        let desired = game_monitor_rect(&window, &title);
-                        if desired != canvas_rect {
-                            canvas_rect = desired;
-                            apply_logical_rect(&window, desired);
-                            apply_logical_rect(&marker_window, desired);
+                        let desired_canvas = virtual_desktop_rect(&window);
+                        if desired_canvas != canvas_rect {
+                            canvas_rect = desired_canvas;
+                            apply_physical_rect(&window, desired_canvas);
+                        }
+                        app.set_game_rect_local(game_rect_local(&window, canvas_rect, &title));
+                        let desired_marker = game_monitor_rect(&window, &title);
+                        if marker_rect != Some(desired_marker) {
+                            marker_rect = Some(desired_marker);
+                            apply_logical_rect(&marker_window, desired_marker);
                         }
                         last_game_window_check = Instant::now();
                     }
@@ -2154,6 +2174,77 @@ fn apply_logical_rect(window: &Window, rect: hunger_overlay_native::window_bound
     ));
 }
 
+/// Move/size a window to a physical-pixel rect (the canvas, whose
+/// rect spans monitors that may sit at negative coordinates and
+/// different scales — a single logical conversion cannot express
+/// it, and the framebuffer is device pixels either way).
+fn apply_physical_rect(window: &Window, rect: hunger_overlay_native::window_bounds::Rect) {
+    window.set_outer_position(PhysicalPosition::new(rect.x, rect.y));
+    let _ = window.request_inner_size(PhysicalSize::new(
+        rect.width.max(1) as u32,
+        rect.height.max(1) as u32,
+    ));
+}
+
+fn physical_monitor_rect(monitor: &MonitorHandle) -> hunger_overlay_native::window_bounds::Rect {
+    let position = monitor.position();
+    let size = monitor.size();
+    hunger_overlay_native::window_bounds::Rect {
+        x: position.x,
+        y: position.y,
+        width: size.width as i32,
+        height: size.height as i32,
+    }
+}
+
+/// Physical rect covering every connected monitor (the virtual
+/// desktop bounding box), inset by 1px. The transparent canvas
+/// spans this so the shell panel inside it can be dragged onto
+/// any display; with one monitor it is that monitor's rect, as
+/// before. Mixed-DPI setups share the canvas window's single DPI
+/// (DWM bitmap-scales the mismatched region), the usual spanning
+/// window trade-off.
+fn virtual_desktop_rect(window: &Window) -> hunger_overlay_native::window_bounds::Rect {
+    use hunger_overlay_native::window_bounds::{inset_by_one, union_of};
+    let rects: Vec<_> = window
+        .available_monitors()
+        .map(|monitor| physical_monitor_rect(&monitor))
+        .collect();
+    union_of(&rects).map(inset_by_one).unwrap_or_else(|| {
+        inset_by_one(
+            window
+                .primary_monitor()
+                .map(|monitor| physical_monitor_rect(&monitor))
+                .unwrap_or(hunger_overlay_native::window_bounds::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                }),
+        )
+    })
+}
+
+/// The game monitor's rect in canvas points (canvas physical
+/// origin/size → egui points via the canvas window's scale), for
+/// keeping the loose quick-map picture over the game while the
+/// shell rests on another display.
+fn game_rect_local(
+    window: &Window,
+    canvas_physical: hunger_overlay_native::window_bounds::Rect,
+    game_title: &str,
+) -> Option<Rect> {
+    let game = game_monitor_rects(window, game_title).0;
+    let scale = window.scale_factor().max(0.01) as f32;
+    Some(Rect::from_min_size(
+        Pos2::new(
+            (game.x - canvas_physical.x) as f32 / scale,
+            (game.y - canvas_physical.y) as f32 / scale,
+        ),
+        Vec2::new(game.width as f32 / scale, game.height as f32 / scale),
+    ))
+}
+
 fn monitor_areas(
     window: &Window,
 ) -> (
@@ -2224,9 +2315,11 @@ fn create_window(
     });
     eprintln!("OpenGL context (HUNGER Overlay): {gl_version}");
     // The panel is a fullscreen canvas: floating windows live
-    // inside it (see App::draw_canvas), so the OS window itself is
-    // fixed to the primary monitor and not resizable. The legacy
-    // saved panel bounds now seed the launcher window's rect.
+    // inside it (see App::draw_canvas). The OS window starts on
+    // the primary monitor (sized for the GL surface) and is then
+    // stretched over the whole virtual desktop by the caller, so
+    // the panel can be dragged onto a secondary display. The
+    // legacy saved panel bounds seed nothing here.
     let (_areas, primary) = monitor_areas(&window);
     let _ = saved_bounds;
     apply_logical_rect(&window, primary);
@@ -2234,48 +2327,58 @@ fn create_window(
     (event_loop, window, surface, context, config)
 }
 
-/// Logical rect of the monitor the named game window sits on
-/// (by its centre), falling back to the primary monitor. The
-/// canvas (and marker layer) follow the game to secondary
-/// displays instead of being pinned to the primary.
-fn game_monitor_rect(
+/// `(physical, logical)` rect of the monitor the named game
+/// window sits on (by its centre), falling back to the primary
+/// monitor, both inset by 1px (a borderless topmost window exactly
+/// covering the monitor reads as exclusive fullscreen to the
+/// game/DWM; 2px smaller avoids exact-cover detection at no
+/// visual cost). The marker layer follows the game with the
+/// logical rect; the canvas no longer follows it (it spans every
+/// monitor — see `virtual_desktop_rect`).
+fn game_monitor_rects(
     window: &Window,
     game_title: &str,
-) -> hunger_overlay_native::window_bounds::Rect {
-    // Inset by 1px per side: a borderless topmost window exactly
-    // covering the monitor reads as exclusive fullscreen to the
-    // game/DWM (flip-model conflicts, black screens); 2px smaller
-    // avoids exact-cover detection at no visual cost.
-    fn inset1(
-        mut r: hunger_overlay_native::window_bounds::Rect,
-    ) -> hunger_overlay_native::window_bounds::Rect {
-        r.x += 1;
-        r.y += 1;
-        r.width = (r.width - 2).max(1);
-        r.height = (r.height - 2).max(1);
-        r
-    }
+) -> (
+    hunger_overlay_native::window_bounds::Rect,
+    hunger_overlay_native::window_bounds::Rect,
+) {
+    use hunger_overlay_native::window_bounds::inset_by_one;
+    let both = |monitor: &MonitorHandle| {
+        (
+            inset_by_one(physical_monitor_rect(monitor)),
+            inset_by_one(logical_monitor_rect(monitor)),
+        )
+    };
     if let Some((gx, gy, gw, gh)) = platform::find_window_rect(game_title) {
         let (cx, cy) = (gx + gw / 2, gy + gh / 2);
         for monitor in window.available_monitors() {
             let p = monitor.position();
             let s = monitor.size();
             if cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32 {
-                return inset1(logical_monitor_rect(&monitor));
+                return both(&monitor);
             }
         }
     }
-    inset1(
-        window
-            .primary_monitor()
-            .map(|monitor| logical_monitor_rect(&monitor))
-            .unwrap_or(hunger_overlay_native::window_bounds::Rect {
+    window
+        .primary_monitor()
+        .map(|monitor| both(&monitor))
+        .unwrap_or_else(|| {
+            let fallback = hunger_overlay_native::window_bounds::Rect {
                 x: 0,
                 y: 0,
                 width: 1920,
                 height: 1080,
-            }),
-    )
+            };
+            (inset_by_one(fallback), inset_by_one(fallback))
+        })
+}
+
+/// Logical rect of the game's monitor (see `game_monitor_rects`).
+fn game_monitor_rect(
+    window: &Window,
+    game_title: &str,
+) -> hunger_overlay_native::window_bounds::Rect {
+    game_monitor_rects(window, game_title).1
 }
 
 fn logical_monitor_rect(monitor: &MonitorHandle) -> hunger_overlay_native::window_bounds::Rect {
