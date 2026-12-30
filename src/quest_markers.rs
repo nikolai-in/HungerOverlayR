@@ -2504,14 +2504,86 @@ fn resolve_quest_group_item(
     objective_label: &str,
 ) -> Option<(String, String)> {
     let text = objective_label.to_lowercase();
-    let named_in_text =
-        |e: &ItemSpotEntry| !e.label.is_empty() && text.contains(&e.label.to_lowercase());
-    // (1) Item named in the objective text (longest label wins).
+    // Whole-phrase hit position (bounded by non-alphanumerics), so
+    // "Ham" can't match inside "Hammer". Objective text pluralises
+    // ("Fresh Eggs" for Fresh Egg), so a trailing plural suffix
+    // after the phrase — or its absence in the label — still counts.
+    let phrase_pos = |label: &str| -> Option<usize> {
+        let needle = label.to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let singular = if let Some(s) = needle.strip_suffix("ies").filter(|s| s.len() > 2) {
+            format!("{s}y")
+        } else if (needle.ends_with("ches") || needle.ends_with("shes")) && needle.len() > 4 {
+            needle[..needle.len() - 2].to_string()
+        } else if needle.ends_with("es")
+            && needle.len() > 3
+            && matches!(needle.as_bytes()[needle.len() - 3], b's' | b'x' | b'z')
+        {
+            needle[..needle.len() - 2].to_string()
+        } else if needle.ends_with('s') && !needle.ends_with("ss") && needle.len() > 2 {
+            needle[..needle.len() - 1].to_string()
+        } else {
+            needle.clone()
+        };
+        let mut best: Option<usize> = None;
+        for cand in [needle.as_str(), singular.as_str()] {
+            let mut from = 0;
+            while let Some(rel) = text[from..].find(cand) {
+                let start = from + rel;
+                let end = start + cand.len();
+                let before_ok = text[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric());
+                let rest = &text[end..];
+                let after_ok = {
+                    let after = rest.strip_prefix("es").or_else(|| rest.strip_prefix('s'));
+                    match rest.chars().next() {
+                        None => true,
+                        Some(c) if !c.is_alphanumeric() => true,
+                        _ => after
+                            .is_some_and(|a| a.chars().next().is_none_or(|c| !c.is_alphanumeric())),
+                    }
+                };
+                if before_ok && after_ok {
+                    best = Some(best.map_or(start, |b| b.min(start)));
+                    break;
+                }
+                from = start + 1;
+            }
+        }
+        best
+    };
+    let named_in_text = |e: &ItemSpotEntry| phrase_pos(&e.label).is_some();
+    // (1) Item named in the objective text. The first named item is
+    // the objective's object ("Find 5x Grey Ham for Louis" is about
+    // the ham, not the lore note "For Louis" a longest-match picks);
+    // at the same position the longest label wins ("Heavy
+    // Ammunition" over "Ammunition"), then canonical/active entries
+    // over spotless twins ("heavy-ammunition" over its "-2" copy).
     if let Some((slug, entry)) = data
         .items
         .iter()
-        .filter(|(_, e)| e.img.is_some() && named_in_text(e))
-        .max_by_key(|(_, e)| e.label.chars().count())
+        .filter(|(_, e)| e.img.is_some())
+        .filter_map(|(slug, e)| {
+            phrase_pos(&e.label).map(|pos| {
+                let active = !e.drops.is_empty() || e.spots.values().any(|v| !v.is_empty());
+                (
+                    (
+                        pos,
+                        std::cmp::Reverse(e.label.chars().count()),
+                        std::cmp::Reverse(active),
+                        slug.clone(),
+                    ),
+                    slug,
+                    e,
+                )
+            })
+        })
+        .min_by_key(|(rank, _, _)| rank.clone())
+        .map(|(_, slug, e)| (slug, e))
     {
         return entry.img.as_ref().map(|img| (slug.clone(), img.clone()));
     }
