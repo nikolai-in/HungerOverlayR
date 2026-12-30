@@ -370,8 +370,9 @@ impl App {
             }
             resp.on_hover_text("Off: show only the dungeon fills (overworld background hidden).");
         }
-        // Presets: built-in dungeon groups (dungeon maps only) plus
-        // user pin presets, shareable as JSON via the clipboard.
+        // Presets: built-in dungeon groups (dungeon maps only) and
+        // the spawn-points group (overworld maps), plus user pin
+        // presets, shareable as JSON via the clipboard.
         self.ensure_map_presets();
         {
             let builtin: Vec<(String, Vec<String>)> = if selected_is_dungeon {
@@ -383,7 +384,11 @@ impl App {
                     })
                     .unwrap_or_default()
             } else {
-                Vec::new()
+                self.map
+                    .markers
+                    .as_ref()
+                    .map(|markers| crate::quest_markers::spawn_preset(markers, &self.map.selected))
+                    .unwrap_or_default()
             };
             let user_presets: Vec<MapPreset> = self.map.presets.clone().unwrap_or_default();
             enum PresetAction {
@@ -749,7 +754,7 @@ impl App {
                 }
             }
             if self.prefs.map_pins.is_empty() {
-                text_disabled(ui, "No pins yet — search below to add one.");
+                text_disabled(ui, "No pins yet — use a preset above or search below.");
             }
             ui.add_space(6.0);
             ui.add(

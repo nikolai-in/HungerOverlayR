@@ -849,6 +849,22 @@ pub fn dungeon_presets(data: &QuestMarkersData, slug: &str) -> Vec<(String, Vec<
     out
 }
 
+/// Built-in spawn-points preset for an overworld map: the
+/// HungerMine raid-spawn pin as a toggleable group, when the map
+/// has spawn points. Empty otherwise.
+pub fn spawn_preset(data: &QuestMarkersData, slug: &str) -> Vec<(String, Vec<String>)> {
+    let has_spots = data
+        .containers
+        .get(RAID_SPAWN_PIN)
+        .and_then(|c| c.spots.get(slug))
+        .is_some_and(|v| !v.is_empty());
+    if has_spots {
+        vec![("Spawn points".to_string(), vec![RAID_SPAWN_PIN.to_string()])]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Strip a trailing site count suffix ("Barrel Lathe (x3)") from a
 /// POI title used as a created entry's label.
 fn strip_count_suffix(title: &str) -> String {
@@ -2968,6 +2984,131 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn spawn_preset_only_when_map_has_spawn_points() {
+        let mut data = QuestMarkersData::default();
+        assert!(spawn_preset(&data, "sarlat-farm").is_empty());
+        data.containers.insert(
+            RAID_SPAWN_PIN.to_string(),
+            ContainerEntry {
+                label: "Spawn points".to_string(),
+                img: None,
+                spots: BTreeMap::from([(
+                    "sarlat-farm".to_string(),
+                    vec![PointXY {
+                        x: 10,
+                        y: 20,
+                        elev_cm: None,
+                        poi_type: None,
+                    }],
+                )]),
+            },
+        );
+        let presets = spawn_preset(&data, "sarlat-farm");
+        assert_eq!(
+            presets,
+            vec![("Spawn points".to_string(), vec![RAID_SPAWN_PIN.to_string()])]
+        );
+        assert!(spawn_preset(&data, "jacques-bridge").is_empty());
+    }
+
+    #[test]
+    fn hungermine_place_pins_project_spawns_extractions_and_dungeon_entries() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ho-mine-place-pins-{unique}"));
+        fs::create_dir_all(dir.join("maps")).unwrap();
+        // Affine swaps axes: px = y, py = x.
+        fs::write(
+            dir.join("map-textures.json"),
+            r#"{"Map01":{"affine":{"px":[0,1,0],"py":[1,0,0]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("maps").join("Map01.json"),
+            r#"{"pointsList":[
+                {"type":"raid-spawn","class":"BP_RaidSpawn","location":{"x":10,"y":20,"z":0}},
+                {"type":"extraction","class":"BP_Extraction","location":{"x":30,"y":40,"z":0}},
+                {"type":"loot-spawner","class":"Loot_Box_01a_Spawner","location":{"x":1,"y":2,"z":0}}
+            ]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("maps").join("routes.json"),
+            r#"{"the-undercroft":{"stops":[
+                {"kind":"entrance","cm":[50,60,0]},
+                {"kind":"chest","cm":[70,80,0]}
+            ]}}"#,
+        )
+        .unwrap();
+
+        let mut data = QuestMarkersData {
+            maps: vec![
+                MapInfo {
+                    key: "Map01".to_string(),
+                    slug: "sarlat-farm".to_string(),
+                    ..Default::default()
+                },
+                MapInfo {
+                    key: "the-undercroft".to_string(),
+                    slug: "the-undercroft".to_string(),
+                    name: "The Undercroft".to_string(),
+                    parent: Some("sarlat-farm".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        load_hungermine_place_pins(&dir, &mut data);
+
+        let spawns = data
+            .containers
+            .get(RAID_SPAWN_PIN)
+            .expect("spawn points entry");
+        assert_eq!(spawns.label, "Spawn points");
+        let spots = &spawns.spots["sarlat-farm"];
+        assert_eq!(spots.len(), 1);
+        assert_eq!((spots[0].x, spots[0].y), (20, 10));
+
+        let extractions = data
+            .containers
+            .get(EXTRACTION_PIN)
+            .expect("extractions entry");
+        assert_eq!(extractions.label, "Extractions");
+        let spots = &extractions.spots["sarlat-farm"];
+        assert_eq!(spots.len(), 1);
+        assert_eq!((spots[0].x, spots[0].y), (40, 30));
+
+        // Loot spawners are the container-drops loader's business.
+        assert!(!data.containers.contains_key("loot-box-01a-spawner"));
+
+        let entry_pin = dungeon_entry_pin("the-undercroft");
+        let entry = data.containers.get(&entry_pin).expect("dungeon entry");
+        assert_eq!(entry.label, "Dungeon entry — The Undercroft");
+        let spots = &entry.spots["sarlat-farm"];
+        assert_eq!(spots.len(), 1);
+        assert_eq!((spots[0].x, spots[0].y), (60, 50));
+
+        // The new pins flow through pin_info/pinned_for like any
+        // container pin (sidebar list, presets, in-game gold pins).
+        let pins = vec![
+            RAID_SPAWN_PIN.to_string(),
+            EXTRACTION_PIN.to_string(),
+            entry_pin,
+        ];
+        for pin in &pins {
+            assert!(is_place_pin(pin), "{pin}");
+            assert!(pin_info(&data, pin).is_some(), "{pin}");
+        }
+        assert_eq!(pinned_for(&data, "sarlat-farm", &pins, 0.0, 60.0).len(), 3);
+        // Not on the dungeon chart itself.
+        assert!(pinned_for(&data, "the-undercroft", &pins, 0.0, 60.0).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn item_spots_drop_sources_and_worth_looting() {
         let maps = vec![MapInfo {
             key: "Map02".to_string(),
