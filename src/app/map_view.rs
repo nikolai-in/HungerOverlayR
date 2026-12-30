@@ -125,20 +125,22 @@ impl App {
                 _ => return,
             }
         };
+        let fs = self.prefs.font_scale.clamp(0.75, 1.75);
         ui.horizontal(|ui| {
-            let label = if self.map_pinned(&pin) {
+            let pinned = self.map_pinned(&pin);
+            let label = if pinned {
                 "Unpin from map"
             } else {
                 "Pin on map"
             };
-            if ui.button(label).clicked() {
+            if self.bar_button(ui, label, pinned, fs).clicked() {
                 self.toggle_map_pin(&pin);
             }
             // Per-item disable (e.g. already collected), for item pins.
             if let Some(slug) = pin.strip_prefix("item:") {
                 let hidden = self.map_hidden(slug);
                 let hide_label = if hidden { "Show pins" } else { "Hide pins" };
-                let hide_resp = ui.button(hide_label);
+                let hide_resp = self.bar_button(ui, hide_label, hidden, fs);
                 if hide_resp.clone().clicked() {
                     self.toggle_map_hidden(slug);
                 }

@@ -289,6 +289,51 @@ impl App {
         clicked
     }
 
+    /// Labelled button with a visible raised frame. egui's plain
+    /// button fill matches the detail card surface (`CARD_BG`), so
+    /// a `ui.button` there reads as bare text; this paints a
+    /// lighter fill + border (gold-tinted when `active`, e.g. a
+    /// pin that is currently on) so it reads as a button with
+    /// hover feedback.
+    pub(super) fn bar_button(&self, ui: &mut Ui, label: &str, active: bool, fs: f32) -> Response {
+        let font = FontId::new(13.0 * fs, FontFamily::Proportional);
+        let text_w = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        let h = 32.0 * fs;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_w + 24.0 * fs, h), Sense::click());
+        let painter = ui.painter().clone();
+        let bg = if active {
+            PILL_BG
+        } else if resp.hovered() {
+            [0.149, 0.157, 0.180, 1.0] // CARD_STROKE surface, lighter on hover
+        } else {
+            [0.122, 0.129, 0.149, 1.0] // one step above the card surface
+        };
+        let rounding = CornerRadius::same(radius(fs, 6.0));
+        painter.rect_filled(rect, rounding, c32(bg));
+        painter.rect_stroke(
+            rect,
+            rounding,
+            Stroke::new(1.0, c32(if active { GOLD } else { CARD_STROKE })),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font,
+            if active {
+                c32(GOLD)
+            } else {
+                c32([0.949, 0.949, 0.941, 1.0])
+            },
+        );
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
     /// Draw the single-pane shell (or the loose quick-map picture
     /// when the quick map is active while hidden/holding).
     pub(super) fn draw_shell(
