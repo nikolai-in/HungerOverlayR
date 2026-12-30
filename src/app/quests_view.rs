@@ -177,11 +177,16 @@ impl App {
                 )
                 .id_salt("section-givers")
                 .show(ui, |ui| {
-                    // Per-giver progress: portrait plus Story and
-                    // Repeatable bars (done/total each).
+                    // Per-giver progress: portrait plus Story, Daily
+                    // and Monthly bars (done/total each, counted
+                    // separately). Weekly quests and legacy data's
+                    // uncategorised standalone repeatables are
+                    // excluded from giver progress entirely.
                     let fs = self.prefs.font_scale.clamp(0.75, 1.75);
-                    let mut givers: BTreeMap<String, (String, Option<String>, (usize, usize), (usize, usize))> =
-                        BTreeMap::new();
+                    let mut givers: BTreeMap<
+                        String,
+                        (String, Option<String>, [(usize, usize); 3]),
+                    > = BTreeMap::new();
                     for q in &quests {
                         let name = q
                             .giver_name
@@ -190,18 +195,30 @@ impl App {
                             .unwrap_or("Unknown");
                         let entry = givers
                             .entry(q.giver.clone().unwrap_or_else(|| name.to_string()))
-                            .or_insert_with(|| (name.to_string(), q.giver.clone(), (0, 0), (0, 0)));
-                        let cat = if q.record_type.as_deref() == Some("Standalone") {
-                            &mut entry.3
-                        } else {
-                            &mut entry.2
+                            .or_insert_with(|| {
+                                (name.to_string(), q.giver.clone(), [(0, 0); 3])
+                            });
+                        let cat_idx = match q.kind.as_deref() {
+                            Some("story") => Some(0),
+                            Some("daily") => Some(1),
+                            Some("monthly") => Some(2),
+                            Some(_) => None,
+                            None if q.record_type.as_deref().is_some_and(|t| t != "Standalone") => {
+                                Some(0)
+                            }
+                            None => None,
                         };
-                        cat.1 += 1;
-                        if done.contains(q.id.as_str()) {
-                            cat.0 += 1;
+                        if let Some(cat_idx) = cat_idx {
+                            entry.2[cat_idx].1 += 1;
+                            if done.contains(q.id.as_str()) {
+                                entry.2[cat_idx].0 += 1;
+                            }
                         }
                     }
-                    for (_, (name, slug, story, repeat)) in givers {
+                    for (_, (name, slug, cats)) in givers {
+                        if cats.iter().all(|&(_, total)| total == 0) {
+                            continue;
+                        }
                         ui.horizontal(|ui| {
                             let (slot, _) = ui.allocate_exact_size(
                                 Vec2::splat(48.0 * fs),
@@ -214,17 +231,25 @@ impl App {
                                     ui,
                                     fs,
                                     "Story",
-                                    story.0,
-                                    story.1,
+                                    cats[0].0,
+                                    cats[0].1,
                                     [0.96, 0.79, 0.4, 1.0],
                                 );
                                 giver_progress_bar(
                                     ui,
                                     fs,
-                                    "Repeatable",
-                                    repeat.0,
-                                    repeat.1,
+                                    "Daily",
+                                    cats[1].0,
+                                    cats[1].1,
                                     [0.4, 0.75, 0.95, 1.0],
+                                );
+                                giver_progress_bar(
+                                    ui,
+                                    fs,
+                                    "Monthly",
+                                    cats[2].0,
+                                    cats[2].1,
+                                    [0.7, 0.55, 0.95, 1.0],
                                 );
                             });
                         });
