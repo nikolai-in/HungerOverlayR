@@ -790,7 +790,11 @@ impl App {
                             if small_btn(ui, format!("Pin##pin-add-{ns}")).clicked() {
                                 add_pin = Some(ns.clone());
                             }
-                            ui.label(format!("{} (container)", container.label));
+                            if crate::quest_markers::is_place_pin(ns) {
+                                ui.label(&container.label);
+                            } else {
+                                ui.label(format!("{} (container)", container.label));
+                            }
                         });
                         shown += 1;
                     }

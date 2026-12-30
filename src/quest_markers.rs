@@ -376,6 +376,7 @@ pub fn load_quest_markers(
     // map-texture affines. Absent files are fine (legacy installs).
     if db.is_some_and(|d| d.source_is_mine) {
         load_hungermine_container_drops(data_dir, &mut data);
+        load_hungermine_place_pins(data_dir, &mut data);
     }
     Some(data)
 }
@@ -1604,6 +1605,25 @@ fn spawner_class_label(class: &str) -> String {
         .join(" ")
 }
 
+/// Pin id for the HungerMine raid-spawn (player spawn point) spots:
+/// a pseudo-container entry (see `load_hungermine_place_pins`), so
+/// it flows through the ordinary container-pin paths (sidebar pin
+/// list/search, presets, in-game gold pins).
+pub const RAID_SPAWN_PIN: &str = "raid-spawn-points";
+/// Pin id for the HungerMine extraction spots (pseudo-container,
+/// like `RAID_SPAWN_PIN`).
+pub const EXTRACTION_PIN: &str = "extraction-points";
+/// Pin id for one dungeon's entry spot on its parent overworld map
+/// (pseudo-container, like `RAID_SPAWN_PIN`).
+pub fn dungeon_entry_pin(slug: &str) -> String {
+    format!("dungeon-entry-{slug}")
+}
+
+/// Whether a pin id is one of the place pins above.
+pub fn is_place_pin(pin: &str) -> bool {
+    pin == RAID_SPAWN_PIN || pin == EXTRACTION_PIN || pin.starts_with("dungeon-entry-")
+}
+
 /// Merge HungerMine spawner-class loot into the marker indexes:
 /// container entries keyed by spawner-class slug with spots
 /// projected from world cm through the map-texture affines onto the
@@ -1733,6 +1753,128 @@ fn load_hungermine_container_drops(data_dir: &Path, data: &mut QuestMarkersData)
             drops: Vec::new(),
         });
         entry.drops.push(ItemDrop { ns, chance });
+    }
+}
+
+/// Merge HungerMine place points into the marker indexes as
+/// pseudo-container entries, pinnable like any container:
+///
+/// - `raid-spawn` points (player spawn points) → `RAID_SPAWN_PIN`
+/// - `extraction` points → `EXTRACTION_PIN`
+/// - each dungeon route's `entrance` stop (world cm from the
+///   route sidecar, projected through the parent overworld map's
+///   texture affine) → one `dungeon_entry_pin` per dungeon, with
+///   its spot on the parent map
+///
+/// Spots are projected from world cm through the same map-texture
+/// affines as the container drops. Tolerant: missing files leave
+/// `data` untouched.
+fn load_hungermine_place_pins(data_dir: &Path, data: &mut QuestMarkersData) {
+    let read = |rel: &str| -> Option<String> { fs::read_to_string(data_dir.join(rel)).ok() };
+    let Some(textures_json) = read("map-textures.json") else {
+        return;
+    };
+    let Ok(textures): Result<BTreeMap<String, MineMapTextures>, _> =
+        serde_json::from_str(&textures_json)
+    else {
+        return;
+    };
+    let project = |tex: &MineMapTextures, x: f64, y: f64| {
+        let [a, b, c] = tex.affine.px;
+        let [d, e, f] = tex.affine.py;
+        (
+            (a * x + b * y + c).round() as i32,
+            (d * x + e * y + f).round() as i32,
+        )
+    };
+    let add_spot =
+        |data: &mut QuestMarkersData, ns: &str, label: &str, slug: &str, pt: (i32, i32)| {
+            let entry = data.containers.entry(ns.to_string()).or_insert_with(|| {
+                ContainerEntry {
+                    label: label.to_string(),
+                    img: None,
+                    spots: BTreeMap::new(),
+                }
+            });
+            entry
+                .spots
+                .entry(slug.to_string())
+                .or_default()
+                .push(PointXY {
+                    x: pt.0,
+                    y: pt.1,
+                    elev_cm: None,
+                    poi_type: None,
+                });
+        };
+    // Spawn points + extractions, per HungerMine map file.
+    for (map_name, tex) in &textures {
+        let Some(map_slug) = data
+            .maps
+            .iter()
+            .find(|m| m.key == *map_name)
+            .map(|m| m.slug.clone())
+        else {
+            continue;
+        };
+        let Some(map_json) = read(&format!("maps/{map_name}.json")) else {
+            continue;
+        };
+        let Ok(map_file): Result<MineMapFile, _> = serde_json::from_str(&map_json) else {
+            continue;
+        };
+        for p in &map_file.points_list {
+            let (ns, label) = match p.kind.as_str() {
+                "raid-spawn" => (RAID_SPAWN_PIN, "Spawn points"),
+                "extraction" => (EXTRACTION_PIN, "Extractions"),
+                _ => continue,
+            };
+            let pt = project(tex, p.location.x, p.location.y);
+            add_spot(data, ns, label, &map_slug, pt);
+        }
+    }
+    // Dungeon entries: route entrance stops on the parent overworld.
+    let routes: RawRoutes = read("maps/routes.json")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if routes.is_empty() {
+        return;
+    }
+    let dungeons: Vec<(String, String, String)> = data
+        .maps
+        .iter()
+        .filter_map(|m| {
+            m.parent
+                .as_ref()
+                .map(|parent| (m.slug.clone(), m.name.clone(), parent.clone()))
+        })
+        .collect();
+    for (slug, name, parent) in dungeons {
+        let Some(route) = routes.get(&slug) else {
+            continue;
+        };
+        let Some(entrance) = route
+            .stops
+            .iter()
+            .find(|s| s.kind == "entrance" && s.cm.len() >= 2)
+        else {
+            continue;
+        };
+        let Some((parent_key, parent_slug)) = data
+            .maps
+            .iter()
+            .find(|m| m.slug == parent)
+            .map(|m| (m.key.clone(), m.slug.clone()))
+        else {
+            continue;
+        };
+        let Some(tex) = textures.get(&parent_key) else {
+            continue;
+        };
+        let pt = project(tex, entrance.cm[0], entrance.cm[1]);
+        let ns = dungeon_entry_pin(&slug);
+        let label = format!("Dungeon entry — {name}");
+        add_spot(data, &ns, &label, &parent_slug, pt);
     }
 }
 
