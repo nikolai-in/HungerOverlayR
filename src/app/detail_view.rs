@@ -223,20 +223,18 @@ impl App {
                         continue;
                     }
                     let pin = crate::quest_markers::item_pin(slug);
-                    let pin_label = if self.map_pinned(&pin) {
-                        "Unpin item"
-                    } else {
-                        "Pin item"
-                    };
+                    let pinned = self.map_pinned(&pin);
+                    let pin_label = if pinned { "Unpin item" } else { "Pin item" };
+                    let fs = self.prefs.font_scale.clamp(0.75, 1.75);
                     ui.horizontal(|ui| {
-                        let pin_resp = small_btn_fit(ui, format!("{pin_label}##obj-pin-{i}-{slug}"));
+                        let pin_resp = self.bar_button(ui, pin_label, pinned, fs);
                         if pin_resp.clicked() {
                             self.toggle_map_pin(&pin);
                         }
                         pin_resp.on_hover_text("Toggle only this item's map pin.");
                         let hidden = self.map_hidden(slug);
                         let hide_label = if hidden { "Show pins" } else { "Hide pins" };
-                        let hide_resp = small_btn_fit(ui, format!("{hide_label}##obj-hide-{i}-{slug}"));
+                        let hide_resp = self.bar_button(ui, hide_label, hidden, fs);
                         if hide_resp.clicked() {
                             self.toggle_map_hidden(slug);
                         }
