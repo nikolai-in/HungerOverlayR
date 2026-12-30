@@ -115,6 +115,16 @@ fn parse_mine_item_icons(items_json: &str, icons_json: &str) -> HashMap<String, 
     let icons: HashMap<String, String> = serde_json::from_str(icons_json).unwrap_or_default();
     let items: Vec<serde_json::Value> = serde_json::from_str(items_json).unwrap_or_default();
     let mut out = HashMap::new();
+    // Duplicate names share both slug styles; keep the canonical
+    // variant's icon (same ranking mine_db uses for record slugs)
+    // instead of whichever twin comes first/last in the file.
+    let mut ranks: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    let mut consider = |key: String, rel: String, rank: (usize, usize, usize)| {
+        if ranks.get(&key).is_none_or(|&best| rank > best) {
+            ranks.insert(key.clone(), rank);
+            out.insert(key, rel);
+        }
+    };
     for it in &items {
         let Some(slug) = it.get("slug").and_then(|v| v.as_str()) else {
             continue;
@@ -130,12 +140,13 @@ fn parse_mine_item_icons(items_json: &str, icons_json: &str) -> HashMap<String, 
             .get(tex)
             .cloned()
             .unwrap_or_else(|| format!("icons/{tex}.png"));
-        out.insert(slug.to_string(), rel.clone());
-        if let Some(name) = it.get("name").and_then(|v| v.as_str()) {
-            let legacy = crate::mine_db::legacy_slug(name);
-            if !legacy.is_empty() {
-                out.entry(legacy).or_insert(rel);
-            }
+        let name = it.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+        let id = it.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+        let rank = crate::mine_db::item_icon_rank(name, Some(tex), id);
+        consider(slug.to_string(), rel.clone(), rank);
+        let legacy = crate::mine_db::legacy_slug(name);
+        if !legacy.is_empty() {
+            consider(legacy, rel, rank);
         }
     }
     out

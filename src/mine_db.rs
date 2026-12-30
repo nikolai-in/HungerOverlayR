@@ -480,6 +480,33 @@ pub fn legacy_slug(name: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+/// How well an item variant fits being the canonical holder of a
+/// shared legacy slug (duplicate names in items.json: a tutorial
+/// variant, a mechanism placeholder reusing another item's texture,
+/// or an icon-less epic twin). Higher is better: name words found
+/// in the texture name, then a non-tutorial asset id, then simply
+/// having a texture. Map points and legacy ids were written against
+/// the real item, so e.g. `blackened-striker` must be the rare
+/// weapon (texture `…BlackenedStriker`), not the mech variant whose
+/// texture is a saffron flower.
+pub(crate) fn item_icon_rank(name: &str, texture: Option<&str>, id: &str) -> (usize, usize, usize) {
+    let tex: String = texture
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let overlap = legacy_slug(name)
+        .split('-')
+        .filter(|w| w.len() >= 3 && tex.contains(w))
+        .count();
+    (
+        overlap,
+        usize::from(!id.starts_with("Tutorial_")),
+        usize::from(texture.is_some()),
+    )
+}
+
 fn humanize(s: &str) -> String {
     words_of(s)
         .iter()
@@ -929,15 +956,43 @@ pub fn load_from_dir(dir: &Path) -> Option<Database> {
         unique_id(fallback, used)
     }
     {
+        // Duplicate names share one legacy slug; the canonical
+        // variant (see item_icon_rank) claims it first so map/icon
+        // lookups written against the real item don't land on a
+        // tutorial/mechanism/icon-less twin. Non-duplicates keep
+        // file order, exactly as a plain sequential pass would.
+        let rank_of = |it: &MineItem| {
+            item_icon_rank(
+                &it.name,
+                it.icon.as_ref().and_then(|ic| ic.texture.as_deref()),
+                &it.id,
+            )
+        };
+        let mut winners: HashMap<String, (usize, (usize, usize, usize))> = HashMap::new();
+        for (i, it) in ctx.items.iter().enumerate() {
+            let legacy = legacy_slug(&it.name);
+            let rank = rank_of(it);
+            if winners.get(&legacy).is_none_or(|&(_, best)| rank > best) {
+                winners.insert(legacy, (i, rank));
+            }
+        }
         let mut used = HashSet::new();
+        let mut by_index: Vec<Option<String>> = vec![None; ctx.items.len()];
+        for (i, it) in ctx.items.iter().enumerate() {
+            if winners.get(&legacy_slug(&it.name)).is_some_and(|&(wi, _)| wi == i) {
+                by_index[i] = Some(unique_slug(legacy_slug(&it.name), &it.slug, &mut used));
+            }
+        }
         ctx.item_slug = ctx
             .items
             .iter()
-            .map(|it| {
-                (
-                    it.id.clone(),
-                    unique_slug(legacy_slug(&it.name), &it.slug, &mut used),
-                )
+            .enumerate()
+            .map(|(i, it)| {
+                let slug = match &by_index[i] {
+                    Some(s) => s.clone(),
+                    None => unique_slug(legacy_slug(&it.name), &it.slug, &mut used),
+                };
+                (it.id.clone(), slug)
             })
             .collect();
         let mut used = HashSet::new();
