@@ -199,9 +199,9 @@ impl App {
         });
         let image_path = map.image.clone();
         let entries = self.build_map_entries(markers, &slug);
-        // Item thumbnails next to markers at high zoom (when the
-        // show-images setting is on).
-        let show_images = self.prefs.show_marker_images && self.map.zoom >= 2.0;
+        // Item icons replacing the markers themselves at every zoom
+        // (when the sidebar's item-images option is on).
+        let show_images = self.prefs.show_marker_images;
         let mut entry_tex: Vec<Option<TextureId>> = Vec::with_capacity(entries.len());
         for e in &entries {
             let tex = if show_images {
@@ -632,11 +632,15 @@ impl App {
             self.save_prefs();
         }
         let mut show_images_sb = self.prefs.show_marker_images;
-        if ui.checkbox(&mut show_images_sb, "Item images").changed() {
+        let resp = ui.checkbox(&mut show_images_sb, "Item icons");
+        if resp.changed() {
             self.prefs.show_marker_images = show_images_sb;
             self.live_badges_dirty = true;
             self.save_prefs();
         }
+        resp.on_hover_text(
+            "Replace map markers with the item's icon at any zoom (Map tab and in-game overlay). Markers without a resolved item icon keep their usual shape.",
+        );
         let mut show_legends = self.prefs.show_legends;
         if ui.checkbox(&mut show_legends, "Legends").changed() {
             self.prefs.show_legends = show_legends;
@@ -1093,7 +1097,26 @@ impl App {
                     img_min.x + e.x as f32 / map_w * img_size.x,
                     img_min.y + e.y as f32 / map_h * img_size.y,
                 );
-                if e.pin {
+                if let Some(tex) = tex {
+                    // Item icons (when enabled) replace the marker
+                    // itself: a dark-backed chip centred on the spot.
+                    let side = 30.0 * m;
+                    let bg = Rect::from_center_size(p, Vec2::splat(side));
+                    let backdrop_a = if e.dimmed { 0.5 } else { 0.85 };
+                    painter.rect_filled(
+                        bg,
+                        CornerRadius::same(5),
+                        c32([0.08, 0.08, 0.08, backdrop_a]),
+                    );
+                    let fg = Rect::from_center_size(p, Vec2::splat(side - 3.0 * m));
+                    let tint_a = if e.dimmed { 0.55 } else { 1.0 };
+                    painter.image(
+                        *tex,
+                        fg,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        c32([1.0, 1.0, 1.0, tint_a]),
+                    );
+                } else if e.pin {
                     painter.circle_filled(p, 8.0 * m, c32([0.08, 0.08, 0.08, 0.9]));
                     painter.circle_filled(p, 6.0 * m, c32([0.96, 0.79, 0.4, 1.0]));
                     painter.circle_filled(p, (2.5 * m).max(1.5), c32([0.1, 0.1, 0.1, 1.0]));
@@ -1129,26 +1152,9 @@ impl App {
                         Color32::WHITE,
                     );
                 }
-                if let Some(tex) = tex {
-                    let bg = Rect::from_min_max(
-                        Pos2::new(p.x + 9.0 * m, p.y - 14.0 * m),
-                        Pos2::new(p.x + 38.0 * m, p.y + 15.0 * m),
-                    );
-                    painter.rect_filled(bg, CornerRadius::same(4), c32([0.08, 0.08, 0.08, 0.85]));
-                    let fg = Rect::from_min_max(
-                        Pos2::new(p.x + 10.5 * m, p.y - 12.5 * m),
-                        Pos2::new(p.x + 36.5 * m, p.y + 13.5 * m),
-                    );
-                    painter.image(
-                        *tex,
-                        fg,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
                 if hovered {
                     if let Some(mp) = pointer_pos {
-                        if (mp.x - p.x).hypot(mp.y - p.y) < 14.0 * m {
+                        if (mp.x - p.x).hypot(mp.y - p.y) < 16.0 * m {
                             hover_text = Some(e.label.clone());
                         }
                     }

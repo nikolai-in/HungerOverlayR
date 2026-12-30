@@ -455,15 +455,6 @@ impl App {
                     self.save_prefs();
                 }
             }
-            let mut show_marker_images = self.prefs.show_marker_images;
-            if ui
-                .checkbox(&mut show_marker_images, "Show item image on map markers")
-                .changed()
-            {
-                self.prefs.show_marker_images = show_marker_images;
-                self.live_badges_dirty = true;
-                self.save_prefs();
-            }
             let mut show_item_prices = self.prefs.show_item_prices;
             if ui
                 .checkbox(&mut show_item_prices, "Show item prices")

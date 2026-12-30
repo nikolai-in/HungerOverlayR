@@ -1591,28 +1591,25 @@ fn draw_markers_on(
     for quest in &frame.quests {
         let center = Pos2::new(quest.frame_x as f32 * sx, quest.frame_y as f32 * sy);
         // Compact markers with no text labels; the legend maps numbers to
-        // quests, and the optional item image sits beside the marker.
+        // quests. With item icons on, a resolved item icon replaces
+        // the marker itself (centred chip); unresolved markers draw
+        // as usual. Returns true when the icon was drawn.
         let radius = (display_size.y * 0.009).max(7.0);
-        let mut draw_image = |painter: &egui::Painter| {
+        let mut draw_image = |painter: &egui::Painter| -> bool {
             if !frame.show_marker_images {
-                return;
+                return false;
             }
             let img_mo = if quest.dimmed { mo * 0.45 } else { mo };
             let Some((rgba, iw, ih)) = &quest.image_rgba else {
-                return;
+                return false;
             };
             if *iw == 0 || *ih == 0 {
-                return;
+                return false;
             }
             let side = (radius * 3.0).clamp(20.0, 36.0);
             let scale = side / (*iw).max(*ih) as f32;
             let (w, h) = (*iw as f32 * scale, *ih as f32 * scale);
-            let flip = center.x > display_size.x * 0.62;
-            let min = if flip {
-                Pos2::new(center.x - radius - 6.0 - w, center.y - h / 2.0)
-            } else {
-                Pos2::new(center.x + radius + 6.0, center.y - h / 2.0)
-            };
+            let min = Pos2::new(center.x - w / 2.0, center.y - h / 2.0);
             let max = Pos2::new(min.x + w, min.y + h);
             painter.rect_filled(
                 Rect::from_min_max(
@@ -1642,7 +1639,11 @@ fn draw_markers_on(
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 c32a([1.0, 1.0, 1.0, img_mo]),
             );
+            true
         };
+        if draw_image(painter) {
+            continue;
+        }
         if quest.number == 0 {
             // Map Pin spot (item/container): small outlined gold dot.
             painter.circle_filled(
@@ -1660,7 +1661,6 @@ fn draw_markers_on(
                 radius * 0.28,
                 c32a(with_alpha([0.12, 0.09, 0.02, 1.0], mo)),
             );
-            draw_image(painter);
             continue;
         }
         let palette = hunger_overlay_native::quest_markers::PALETTE;
@@ -1697,7 +1697,6 @@ fn draw_markers_on(
             font.clone(),
             c32a([1.0, 1.0, 1.0, mo]),
         );
-        draw_image(painter);
     }
 
     // Hover tooltip for the in-game map marker under the cursor
