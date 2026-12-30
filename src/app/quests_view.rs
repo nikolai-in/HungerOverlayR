@@ -177,21 +177,58 @@ impl App {
                 )
                 .id_salt("section-givers")
                 .show(ui, |ui| {
-                    let mut givers: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                    // Per-giver progress: portrait plus Story and
+                    // Repeatable bars (done/total each).
+                    let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+                    let mut givers: BTreeMap<String, (String, Option<String>, (usize, usize), (usize, usize))> =
+                        BTreeMap::new();
                     for q in &quests {
                         let name = q
                             .giver_name
                             .as_deref()
                             .or(q.giver.as_deref())
                             .unwrap_or("Unknown");
-                        let entry = givers.entry(name.to_string()).or_default();
-                        entry.1 += 1;
+                        let entry = givers
+                            .entry(q.giver.clone().unwrap_or_else(|| name.to_string()))
+                            .or_insert_with(|| (name.to_string(), q.giver.clone(), (0, 0), (0, 0)));
+                        let cat = if q.record_type.as_deref() == Some("Standalone") {
+                            &mut entry.3
+                        } else {
+                            &mut entry.2
+                        };
+                        cat.1 += 1;
                         if done.contains(q.id.as_str()) {
-                            entry.0 += 1;
+                            cat.0 += 1;
                         }
                     }
-                    for (giver, (n_done, total)) in givers {
-                        bullet_text(ui, format!("{giver}: {n_done}/{total}"));
+                    for (_, (name, slug, story, repeat)) in givers {
+                        ui.horizontal(|ui| {
+                            let (slot, _) = ui.allocate_exact_size(
+                                Vec2::splat(48.0 * fs),
+                                Sense::hover(),
+                            );
+                            self.giver_portrait(ui, images, db, slug.as_deref(), &name, slot);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(name.clone()).strong());
+                                giver_progress_bar(
+                                    ui,
+                                    fs,
+                                    "Story",
+                                    story.0,
+                                    story.1,
+                                    [0.96, 0.79, 0.4, 1.0],
+                                );
+                                giver_progress_bar(
+                                    ui,
+                                    fs,
+                                    "Repeatable",
+                                    repeat.0,
+                                    repeat.1,
+                                    [0.4, 0.75, 0.95, 1.0],
+                                );
+                            });
+                        });
+                        ui.add_space(8.0 * fs);
                     }
                 });
             });
@@ -225,6 +262,67 @@ impl App {
             // Detail renders beside the quest tree (see
             // quests_single in shell_view).
             self.search_state.selected = Some(index);
+        }
+    }
+
+    /// Paint a quest giver's portrait fitted into `rect` (NPC
+    /// record by giver slug, falling back to a name match), or an
+    /// initial-letter avatar when no portrait is available.
+    fn giver_portrait(
+        &self,
+        ui: &mut Ui,
+        images: &mut UiImages,
+        db: &Database,
+        slug: Option<&str>,
+        name: &str,
+        rect: Rect,
+    ) {
+        let record = slug
+            .and_then(|s| db.record_by_path(&format!("/npcs/{s}")).map(|(_, r)| r))
+            .or_else(|| {
+                slug.and_then(|s| {
+                    db.records
+                        .iter()
+                        .find(|r| r.section == "npcs" && r.id.eq_ignore_ascii_case(s))
+                })
+            })
+            .or_else(|| self.character_record(slug.unwrap_or_default()))
+            .or_else(|| {
+                db.records.iter().find(|r| {
+                    r.section == "npcs" && r.title.eq_ignore_ascii_case(name)
+                })
+            });
+        let ctx = ui.ctx().clone();
+        let tex = record
+            .and_then(|r| r.image.as_deref())
+            .and_then(|path| images.get(&ctx, &self.data_dir, path, 128));
+        let drawn = tex.is_some_and(|tex| {
+            images.size_of(tex).is_some_and(|size| {
+                let dest = crate::ui_images::fitted_rect(size, rect);
+                ui.painter().image(
+                    tex,
+                    dest,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                true
+            })
+        });
+        if !drawn {
+            let painter = ui.painter().clone();
+            painter.circle_filled(
+                rect.center(),
+                rect.width() / 2.0,
+                c32([0.20, 0.153, 0.059, 1.0]),
+            );
+            let initial = name.chars().next().unwrap_or('?').to_string().to_uppercase();
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                initial.as_str(),
+                FontId::new(16.0, FontFamily::Proportional),
+                c32([0.89, 0.714, 0.333, 1.0]),
+            );
         }
     }
 
@@ -407,4 +505,52 @@ impl App {
             }
         }
     }
+}
+
+/// One labelled progress bar (`done/total`) for a quest giver row;
+/// skipped when the category has no quests for this giver.
+fn giver_progress_bar(
+    ui: &mut Ui,
+    fs: f32,
+    label: &str,
+    done: usize,
+    total: usize,
+    color: [f32; 4],
+) {
+    if total == 0 {
+        return;
+    }
+    ui.horizontal(|ui| {
+        let (label_rect, _) =
+            ui.allocate_exact_size(Vec2::new(64.0 * fs, 16.0 * fs), Sense::hover());
+        ui.painter().text(
+            Pos2::new(label_rect.min.x, label_rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::new(11.0 * fs, FontFamily::Proportional),
+            c32([0.62, 0.65, 0.70, 1.0]),
+        );
+        let count_w = 46.0 * fs;
+        let bar_w = (ui.available_width() - count_w).max(40.0 * fs);
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0 * fs), Sense::hover());
+        let painter = ui.painter().clone();
+        painter.rect_filled(bar, CornerRadius::same(3), c32([0.13, 0.14, 0.17, 1.0]));
+        if done > 0 {
+            let frac = done as f32 / total as f32;
+            painter.rect_filled(
+                Rect::from_min_size(bar.min, Vec2::new(bar_w * frac, bar.height())),
+                CornerRadius::same(3),
+                c32(color),
+            );
+        }
+        let (count_rect, _) =
+            ui.allocate_exact_size(Vec2::new(count_w, 16.0 * fs), Sense::hover());
+        painter.text(
+            Pos2::new(count_rect.min.x, count_rect.center().y),
+            Align2::LEFT_CENTER,
+            format!("{done}/{total}"),
+            FontId::new(11.0 * fs, FontFamily::Proportional),
+            c32([0.62, 0.65, 0.70, 1.0]),
+        );
+    });
 }
