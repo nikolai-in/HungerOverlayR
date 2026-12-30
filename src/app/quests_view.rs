@@ -183,6 +183,16 @@ impl App {
                     // uncategorised standalone repeatables are
                     // excluded from giver progress entirely.
                     let fs = self.prefs.font_scale.clamp(0.75, 1.75);
+                    // Bar width is measured once here and capped —
+                    // never derived per-bar from the row's remaining
+                    // width. In a content-sized panel that feeds
+                    // back (each bar widens the panel, giving the
+                    // next bar more width), ratcheting the panel
+                    // out to its limit. Fixed overhead per giver
+                    // row: portrait 48 + label 64 + count 46 +
+                    // inter-widget spacing ≈ 24 (all × fs).
+                    let bar_w =
+                        (ui.available_width() - 182.0 * fs).clamp(40.0 * fs, 200.0 * fs);
                     let mut givers: BTreeMap<
                         String,
                         (String, Option<String>, [(usize, usize); 3]),
@@ -230,6 +240,7 @@ impl App {
                                 giver_progress_bar(
                                     ui,
                                     fs,
+                                    bar_w,
                                     "Story",
                                     cats[0].0,
                                     cats[0].1,
@@ -238,6 +249,7 @@ impl App {
                                 giver_progress_bar(
                                     ui,
                                     fs,
+                                    bar_w,
                                     "Daily",
                                     cats[1].0,
                                     cats[1].1,
@@ -246,6 +258,7 @@ impl App {
                                 giver_progress_bar(
                                     ui,
                                     fs,
+                                    bar_w,
                                     "Monthly",
                                     cats[2].0,
                                     cats[2].1,
@@ -533,10 +546,14 @@ impl App {
 }
 
 /// One labelled progress bar (`done/total`) for a quest giver row;
-/// skipped when the category has no quests for this giver.
+/// skipped when the category has no quests for this giver. `bar_w`
+/// is fixed by the caller (panel width at the section, capped) —
+/// never derived from this row's remaining width, which feeds
+/// back into the panel's content-driven width and ratchets it out.
 fn giver_progress_bar(
     ui: &mut Ui,
     fs: f32,
+    bar_w: f32,
     label: &str,
     done: usize,
     total: usize,
@@ -556,7 +573,6 @@ fn giver_progress_bar(
             c32([0.62, 0.65, 0.70, 1.0]),
         );
         let count_w = 46.0 * fs;
-        let bar_w = (ui.available_width() - count_w).max(40.0 * fs);
         let (bar, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0 * fs), Sense::hover());
         let painter = ui.painter().clone();
         painter.rect_filled(bar, CornerRadius::same(3), c32([0.13, 0.14, 0.17, 1.0]));
