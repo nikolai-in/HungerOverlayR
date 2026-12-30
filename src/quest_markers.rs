@@ -1908,6 +1908,28 @@ pub fn item_pin(slug: &str) -> String {
     format!("item:{slug}")
 }
 
+/// Colour for a pin by its position in the pin list (golden-angle
+/// hues, so successive pins stay well separated however many are
+/// pinned — unlike the 10-colour quest palette, which wraps).
+/// Used for the plain pin dots drawn when item icons are off or a
+/// pin has no resolvable icon.
+pub fn pin_color(idx: usize) -> [f32; 4] {
+    let h = (idx as f32 * 137.508) % 360.0 / 60.0;
+    let (s, l) = (0.7_f32, 0.55_f32);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match h.floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r + m, g + m, b + m, 1.0]
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinInfo {
     pub kind: String, // "item" | "box"

@@ -1645,7 +1645,8 @@ fn draw_markers_on(
             continue;
         }
         if quest.number == 0 {
-            // Map Pin spot (item/container): small outlined gold dot.
+            // Map Pin spot (item/container): small outlined dot in
+            // this pin's own colour (see quest_markers::pin_color).
             painter.circle_filled(
                 center,
                 radius * 0.7 + 1.5,
@@ -1654,7 +1655,10 @@ fn draw_markers_on(
             painter.circle_filled(
                 center,
                 radius * 0.7,
-                c32a(with_alpha([0.96, 0.79, 0.4, 1.0], mo)),
+                c32a(with_alpha(
+                    hunger_overlay_native::quest_markers::pin_color(quest.pin_idx),
+                    mo,
+                )),
             );
             painter.circle_filled(
                 center,
@@ -1758,7 +1762,10 @@ fn draw_marker_tooltip(
         let suffix = if quest.dimmed { " (next stage)" } else { "" };
         (color, format!("{}. {}{}", quest.number, quest.label, suffix))
     } else {
-        ([0.96, 0.79, 0.4, 1.0], quest.label.clone())
+        (
+            hunger_overlay_native::quest_markers::pin_color(quest.pin_idx),
+            quest.label.clone(),
+        )
     };
     let sub: Option<String> = if quest.count > 1 {
         Some(format!("{} spots", quest.count))
@@ -2031,7 +2038,7 @@ fn draw_quest_legend(
     }
     let mut seen_pins = std::collections::HashSet::new();
     for q in frame.quests.iter().filter(|q| q.number == 0) {
-        if !seen_pins.insert(q.label.clone()) {
+        if !seen_pins.insert((q.label.clone(), q.pin_idx)) {
             continue;
         }
         let text = if q.count > 1 {
@@ -2039,7 +2046,10 @@ fn draw_quest_legend(
         } else {
             q.label.clone()
         };
-        lines.push(([0.96, 0.79, 0.4, 1.0], text));
+        lines.push((
+            hunger_overlay_native::quest_markers::pin_color(q.pin_idx),
+            text,
+        ));
     }
     const MAX_LINES: usize = 12;
     let total = lines.len();

@@ -248,6 +248,9 @@ struct MapEntry {
     y: f64,
     pin: bool,
     n: usize,
+    /// Position in the pin list for pins (colours the fallback dot
+    /// when no item icon is shown); unused for quest steps.
+    pin_idx: usize,
     dimmed: bool,
     label: String,
     img: Option<String>,

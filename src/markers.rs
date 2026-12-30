@@ -327,6 +327,11 @@ pub struct QuestMarker {
     /// instead of the quest's palette colour.
     #[serde(default)]
     pub dimmed: bool,
+    /// For map pins (`number == 0`): position in the pin list, used
+    /// to colour each pin's dot differently (see
+    /// `quest_markers::pin_color`). Unused for quest markers.
+    #[serde(default)]
+    pub pin_idx: usize,
 }
 
 /// Where the on-screen legends are anchored (Settings). `Default` keeps

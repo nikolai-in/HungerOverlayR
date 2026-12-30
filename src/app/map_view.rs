@@ -524,7 +524,7 @@ impl App {
                 if resp.clone().clicked() {
                     action = Some(PresetAction::Save);
                 }
-                resp.on_hover_text("Save the current gold pins (not quest markers) as a preset.");
+                resp.on_hover_text("Save the current pins (not quest markers) as a preset.");
                 let resp = small_btn(ui, "Import##preset-import");
                 if resp.clone().clicked() {
                     action = Some(PresetAction::Import);
@@ -627,7 +627,7 @@ impl App {
             self.save_prefs();
         }
         let mut show_pins = self.prefs.show_gold_pins;
-        if ui.checkbox(&mut show_pins, "Gold pins").changed() {
+        if ui.checkbox(&mut show_pins, "Pins").changed() {
             self.prefs.show_gold_pins = show_pins;
             self.save_prefs();
         }
@@ -667,8 +667,8 @@ impl App {
             self.save_prefs();
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new("●").color(c32([0.96, 0.79, 0.4, 1.0])));
-            ui.label("Map Pin");
+            ui.label(RichText::new("●").color(c32(crate::quest_markers::pin_color(0))));
+            ui.label("Map Pin (own colour per pin)");
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("●").color(c32(crate::quest_markers::PALETTE[0])));
@@ -741,7 +741,10 @@ impl App {
                             remove_label = info.label.clone();
                         }
                         remove_resp.on_hover_text("Remove pin…");
-                        ui.label(RichText::new("●").color(c32([0.96, 0.79, 0.4, 1.0])));
+                        ui.label(
+                            RichText::new("●")
+                                .color(c32(crate::quest_markers::pin_color(idx))),
+                        );
                         let label_resp = if spots > 0 {
                             ui.label(format!("{} ({spots})", info.label))
                         } else {
@@ -892,6 +895,7 @@ impl App {
                 y: group.y,
                 pin: false,
                 n: group.n,
+                pin_idx: 0,
                 dimmed: group.dimmed,
                 label: format!(
                     "{}. {} ({}{})",
@@ -920,6 +924,12 @@ impl App {
                 y: group.y,
                 pin: true,
                 n: 0,
+                pin_idx: self
+                    .prefs
+                    .map_pins
+                    .iter()
+                    .position(|p| p == &group.pin)
+                    .unwrap_or(0),
                 dimmed: false,
                 label: format!(
                     "{}\n{}",
@@ -1117,8 +1127,9 @@ impl App {
                         c32([1.0, 1.0, 1.0, tint_a]),
                     );
                 } else if e.pin {
+                    let color = crate::quest_markers::pin_color(e.pin_idx);
                     painter.circle_filled(p, 8.0 * m, c32([0.08, 0.08, 0.08, 0.9]));
-                    painter.circle_filled(p, 6.0 * m, c32([0.96, 0.79, 0.4, 1.0]));
+                    painter.circle_filled(p, 6.0 * m, c32(color));
                     painter.circle_filled(p, (2.5 * m).max(1.5), c32([0.1, 0.1, 0.1, 1.0]));
                 } else {
                     let (color, outline_a) = if e.dimmed {

@@ -582,8 +582,9 @@ impl Supervisor {
                     (slug, scaled)
                 }
             };
-            // Map Pin groups first (small gold dots, number 0), quest markers
-            // on top — same ordering as upstream questOverlay.
+            // Map Pin groups first (small coloured dots, number 0; each
+            // pin coloured by its list position), quest markers on top —
+            // same ordering as upstream questOverlay.
             let mut out: Vec<QuestMarker> = Vec::new();
             for g in crate::quest_markers::pinned_for(data, &slug, pins, min_chance, 60.0) {
                 // Disabled (hidden) item pins draw nothing.
@@ -605,6 +606,7 @@ impl Supervisor {
                     count: g.spots.len() as i32,
                     image_rgba,
                     dimmed: false,
+                    pin_idx: pins.iter().position(|p| p == &g.pin).unwrap_or(0),
                 });
             }
             let numbered = crate::quest_markers::active_quests(Some(data), pinned, tracked, done);
@@ -641,6 +643,7 @@ impl Supervisor {
                     count: g.spots.len() as i32,
                     image_rgba,
                     dimmed: g.dimmed,
+                    pin_idx: 0,
                 });
             }
             // Player position from the red triangle marker on the map
