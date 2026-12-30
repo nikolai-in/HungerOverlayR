@@ -332,6 +332,33 @@ impl<'a> CellSampler<'a> {
     }
 }
 
+/// Weighted-mean brightness of the cell relative to the matched
+/// icon (same weights Pearson scoring uses; the shared weight sum
+/// cancels, so this is just the ratio of weighted channel sums).
+/// Pearson correlation is invariant to brightness scaling, so a
+/// dim empty-slot placeholder silhouette can correlate strongly
+/// with a real icon — but at a fraction of its brightness, while
+/// a real item renders at roughly the icon's own brightness.
+fn weighted_brightness_ratio(cell: &[f32], icon: &PreparedIcon) -> f64 {
+    let (mut sx, mut sy) = (0.0f64, 0.0f64);
+    for q in 0..(N * N) {
+        let k = icon.w[q] as f64;
+        if k == 0.0 {
+            continue;
+        }
+        sx += k * (cell[q * 3] as f64 + cell[q * 3 + 1] as f64 + cell[q * 3 + 2] as f64);
+        sy += k
+            * (icon.vec[q * 3] as f64
+                + icon.vec[q * 3 + 1] as f64
+                + icon.vec[q * 3 + 2] as f64);
+    }
+    if sy <= 0.0 {
+        1.0
+    } else {
+        sx / sy
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum CellMatch {
     Empty,
@@ -340,6 +367,10 @@ pub enum CellMatch {
         score: f64,
         second: Option<usize>,
         margin: f64,
+        /// Cell-vs-icon weighted brightness ratio (see
+        /// `weighted_brightness_ratio`); ~1.0 for real items,
+        /// well below 0.5 for dim placeholder silhouettes.
+        brightness_ratio: f64,
     },
 }
 
@@ -399,5 +430,6 @@ pub fn match_cell(frame: &Frame<'_>, cell: Cell, icons: &[PreparedIcon], top: us
         score: best_s,
         second: second.map(|(i, _)| i),
         margin: best_s - second_score,
+        brightness_ratio: weighted_brightness_ratio(&bs.a, &icons[best_i]),
     }
 }

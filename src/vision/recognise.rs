@@ -21,6 +21,22 @@ pub fn accepted(score: f64, margin: f64) -> bool {
     (score >= 0.93 && margin >= 0.02) || (score >= 0.84 && margin >= 0.10)
 }
 
+/// Minimum cell-vs-icon brightness ratio for an accepted match to
+/// count as a real item. Empty equipment/toolbelt slots render a
+/// dim grey placeholder silhouette per slot type; Pearson scoring
+/// is brightness-invariant, so e.g. the hip-bag placeholder
+/// correlates with the Ragged Sack icon and used to be accepted
+/// (wrong price badge on an empty slot). On the stash replay
+/// frame the placeholders sit at ratio <= 0.47 while every
+/// accepted real item is >= 0.92 (the game renders the same
+/// sprite the icon files were sampled from), so 0.65 separates
+/// them with wide margin on both sides. (The game-data
+/// `T_UI_Icon_Equipment_*` textures are not usable as negative
+/// templates: the in-slot renderings are simplified faint
+/// silhouettes that correlate with them at <= 0.71, overlapping
+/// real cells — measured on the stash replay frame.)
+const MIN_BRIGHTNESS_RATIO: f64 = 0.65;
+
 fn cell_samples(frame: &Frame<'_>, c: Cell) -> Vec<f32> {
     sample_box(
         frame,
@@ -209,23 +225,37 @@ impl Recogniser {
                 score,
                 second,
                 margin,
+                brightness_ratio,
             } => {
                 let ic = &index.icons[best];
                 let ok = accepted(score, margin);
-                let status = if ok {
+                let status = if ok && brightness_ratio >= MIN_BRIGHTNESS_RATIO {
                     if ic.items.len() == 1 {
                         CellStatus::Item
                     } else {
                         CellStatus::Shared
                     }
+                } else if ok {
+                    // Correlation accepted it, but the cell is a dim
+                    // placeholder silhouette, not a real item: report
+                    // empty so no badge/teach crop is produced. (A
+                    // merely unaccepted dim cell stays Unknown above
+                    // so genuinely unknown dark items can still be
+                    // taught.)
+                    CellStatus::Empty
                 } else {
                     CellStatus::Unknown
+                };
+                let (image, items) = if status == CellStatus::Empty {
+                    (None, Vec::new())
+                } else {
+                    (Some(ic.image.clone()), ic.items.clone())
                 };
                 RecognisedCell {
                     cell,
                     status,
-                    image: Some(ic.image.clone()),
-                    items: ic.items.clone(),
+                    image,
+                    items,
                     score,
                     margin,
                     runner_up: second.map(|s| index.icons[s].image.clone()),
