@@ -1063,6 +1063,16 @@ impl App {
                     bottom: (7.0 * fs) as i8,
                 }),
         );
+        // Typing in the global search moves to the Search view
+        // (this runs before the content area below, so the same
+        // frame already shows the results). Clearing the query
+        // stays put — only a non-empty edit navigates.
+        if resp.changed()
+            && !self.search_state.query.trim().is_empty()
+            && self.single_view() != ViewKind::Search
+        {
+            self.set_single_view(ViewKind::Search);
+        }
         self.shell_field_rect = Some(Rect::from_min_max(
             Pos2::new(icon_resp.rect.min.x, resp.rect.min.y),
             resp.rect.max,
